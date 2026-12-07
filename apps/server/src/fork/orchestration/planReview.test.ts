@@ -338,7 +338,9 @@ it.effect("returns a null full view without a plan and refuses a foreign cursor"
       "not a plan_full cursor",
     );
     expect(
-      yield* flipMessage(getPlanFull({ rootThreadId: ROOT, planId, cursor: "pf1:plan_other:1:0" })),
+      yield* flipMessage(
+        getPlanFull({ rootThreadId: ROOT, planId, cursor: "pf2:plan_other:1:1:0" }),
+      ),
     ).toContain("call plan_full again without cursor");
   }).pipe(Effect.provide(env(world())));
 });
@@ -360,7 +362,9 @@ it.effect("pages plan_full with meta on page one only and a stable cursor", () =
     expect(first.full!.page).toMatchObject({ offset: 0, total: 7 });
     expect(first.review).toMatchObject({ state: "unreviewed" });
     const plan = (yield* store.plans.get(planId))!;
-    expect(first.nextCursor).toBe(`pf1:${planId}:${plan.structuralRevision}:3`);
+    expect(first.nextCursor).toBe(
+      `pf2:${planId}:${plan.structuralRevision}:${plan.nextDecision}:3`,
+    );
 
     const second = yield* getPlanFull({
       rootThreadId: ROOT,
@@ -376,13 +380,30 @@ it.effect("pages plan_full with meta on page one only and a stable cursor", () =
     expect(last.full!.nodes.map((node) => node.nodeId)).toEqual(["n6"]);
     expect(last.nextCursor).toBeNull();
 
+    // Concurrent decision_add (even with low sortKey) invalidates the cursor without dropping plan approval.
+    yield* addPlanDecision({
+      rootThreadId: ROOT,
+      callerId: ROOT,
+      canGate: true,
+      planId,
+      question: "Mid-page decision?",
+      sortKey: 0,
+    });
+    expect(
+      yield* flipMessage(getPlanFull({ rootThreadId: ROOT, cursor: second.nextCursor!, limit: 3 })),
+    ).toContain("call plan_full again without cursor");
+
+    const refreshed = yield* getPlanFull({ rootThreadId: ROOT, planId, limit: 3 });
+    expect(refreshed.nextCursor).not.toBeNull();
     yield* addPlanNode({
       rootThreadId: ROOT,
       planId,
       node: { nodeId: "late", title: "L", kind: "build" },
     });
     expect(
-      yield* flipMessage(getPlanFull({ rootThreadId: ROOT, cursor: second.nextCursor!, limit: 3 })),
+      yield* flipMessage(
+        getPlanFull({ rootThreadId: ROOT, cursor: refreshed.nextCursor!, limit: 3 }),
+      ),
     ).toContain("call plan_full again without cursor");
   }).pipe(Effect.provide(env(world())));
 });

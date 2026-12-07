@@ -3917,9 +3917,52 @@ describe("plan review gate on manual bind", () => {
           );
           expect(slotErr).toContain('Review slot "slot-a" is already busy on running node "r1"');
 
-          // 5. File overlap conflict: lane2 running on src/b.ts, lane1 failed and overlaps src/b.ts -> rejected on failed -> running.
+          // 4b. Clearing reviewSlot: null together with pending -> running must NOT trip the stale slot conflict.
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r2", status: "pending" });
+          const clearedSlot = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "r2",
+            reviewSlot: null,
+            status: "running",
+            threadId: CHILD2,
+          });
+          expect(clearedSlot.node.status).toBe("running");
+          expect(clearedSlot.node.reviewSlot).toBeNull();
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r2", status: "done" });
+
+          // 5. expectedRevision staleness and MAX_LAUNCH_COUNT on failed -> running.
           yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r1", status: "done" });
           yield* approvePlanForTest(ROOT, planId);
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane1",
+            status: "running",
+            threadId: CHILD,
+            baseRef: baseSha,
+          });
+          const failedLane1 = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane1",
+            status: "failed",
+            notes: "lane1 failed",
+          });
+          const staleErr = yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane1",
+              expectedRevision: failedLane1.node.revision - 1,
+              status: "running",
+              threadId: CHILD,
+              baseRef: baseSha,
+            }),
+          );
+          expect(staleErr).toContain("Node changed since you read it.");
+
+          // Hit MAX_LAUNCH_COUNT (20) on lane1 -> failed -> running must refuse.
           yield* updatePlanNode({
             rootThreadId: ROOT,
             planId,
@@ -3933,28 +3976,36 @@ describe("plan review gate on manual bind", () => {
             planId,
             nodeId: "lane1",
             status: "failed",
-            notes: "lane1 failed",
+            notes: "fail 2",
           });
-          yield* updatePlanNode({
-            rootThreadId: ROOT,
-            planId,
-            nodeId: "lane2",
-            status: "running",
-            threadId: CHILD2,
-            baseRef: baseSha,
-          });
-          const overlapErr = yield* flipMessage(
+          for (let attempt = 3; attempt <= 20; attempt += 1) {
+            yield* updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane1",
+              status: "running",
+              threadId: CHILD,
+              baseRef: baseSha,
+            });
+            yield* updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane1",
+              status: "failed",
+              notes: `fail ${attempt}`,
+            });
+          }
+          const maxLaunchErr = yield* flipMessage(
             updatePlanNode({
               rootThreadId: ROOT,
               planId,
               nodeId: "lane1",
-              ownedFiles: ["src/b.ts"],
               status: "running",
               threadId: CHILD,
               baseRef: baseSha,
             }),
           );
-          expect(overlapErr).toContain("file_collision");
+          expect(maxLaunchErr).toContain('Node "lane1" is not ready to start.');
         }).pipe(Effect.provide(Layer.mergeAll(env(world), projectLayer)));
       }).pipe(
         Effect.provide(

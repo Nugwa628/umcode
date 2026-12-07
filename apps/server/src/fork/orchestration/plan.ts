@@ -2524,9 +2524,9 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
                 `Thread ${linkOf(manualBindInfo.threadId)} is already bound to running node "${threadHolder.nodeId}" of plan ${threadHolder.planId}; finish or reset it first.`,
               );
             }
-            const effectiveReviewSlot =
-              currentSnap.nodes.find((n) => n.nodeId === node.nodeId)?.reviewSlot ??
-              node.reviewSlot;
+            const effectiveReviewSlot = (
+              currentSnap.nodes.find((n) => n.nodeId === node.nodeId) ?? node
+            ).reviewSlot;
             if (effectiveReviewSlot !== null) {
               const slotHolder = currentSnap.nodes.find(
                 (other) =>
