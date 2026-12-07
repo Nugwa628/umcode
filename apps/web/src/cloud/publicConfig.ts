@@ -94,19 +94,23 @@ export function resolveRelayTracingConfig() {
     : null;
 }
 
+// The production Clerk instance allowlists only these desktop origins and rejects any other scheme
+// (such as a rebranded build's) with origin_invalid. Those builds link with `connect link` instead.
+const CLERK_PRODUCTION_DESKTOP_PROTOCOLS = new Set(["t3code:", "t3code-dev:"]);
+
 export function hasCloudPublicConfig(): boolean {
   const config = resolveCloudPublicConfig();
   if (!config.clerkPublishableKey || !config.clerkJwtTemplate || !config.relayUrl) {
     return false;
   }
 
-  // Electron has its own auth runtime; development keys also support private browser origins.
-  if (
-    typeof window === "undefined" ||
-    window.desktopBridge !== undefined ||
-    !config.clerkPublishableKey.startsWith("pk_live_")
-  ) {
+  // Development keys also support private browser and desktop origins.
+  if (typeof window === "undefined" || !config.clerkPublishableKey.startsWith("pk_live_")) {
     return true;
+  }
+
+  if (window.desktopBridge !== undefined) {
+    return CLERK_PRODUCTION_DESKTOP_PROTOCOLS.has(window.location.protocol);
   }
 
   try {

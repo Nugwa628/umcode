@@ -69,8 +69,19 @@ describe("hasCloudPublicConfig", () => {
       expect(hasCloudPublicConfig()).toBe(expected);
     });
 
-    it("keeps production keys available in the Electron auth shell", () => {
-      vi.stubGlobal("window", { location: new URL("file:///app/index.html"), desktopBridge: {} });
+    it.each([
+      ["t3code://app/", true],
+      ["t3code-dev://app/", true],
+      ["umcode://app/", false],
+    ])("enables production auth only on allowlisted desktop origins: %s", (origin, expected) => {
+      vi.stubGlobal("window", { location: new URL(origin), desktopBridge: {} });
+
+      expect(hasCloudPublicConfig()).toBe(expected);
+    });
+
+    it("keeps development keys available on any desktop origin", () => {
+      vi.stubEnv("VITE_CLERK_PUBLISHABLE_KEY", "pk_test_example");
+      vi.stubGlobal("window", { location: new URL("umcode-dev://app/"), desktopBridge: {} });
 
       expect(hasCloudPublicConfig()).toBe(true);
     });
