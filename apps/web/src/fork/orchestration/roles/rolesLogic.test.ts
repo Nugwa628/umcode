@@ -11,6 +11,7 @@ import type {
 import {
   applyRoleEdit,
   checkGuidelineDraft,
+  defaultEffortOf,
   effortOf,
   entryState,
   guidelinesBadge,
@@ -23,6 +24,7 @@ import {
   sectionStatus,
   sectionTarget,
   sharedBadge,
+  setEntryEffort,
   sharedStamp,
   showUseDefault,
   toggleDisabled,
@@ -568,5 +570,110 @@ describe("reasoningDescriptor", () => {
     expect(effortOf(entry("claude", "m"), descriptor)).toBeNull();
     expect(withEffort(descriptor!, "max")).toEqual([{ id: "effort", value: "max" }]);
     expect(withEffort(descriptor!, null)).toBeUndefined();
+  });
+
+  it("resolves the default level from the current value, else the flagged default", () => {
+    const current = reasoningDescriptor(
+      providerOf({ slug: "m", descriptors: [select("effort", { currentValue: "max" })] }),
+      "m",
+    );
+    expect(defaultEffortOf(current)).toEqual({ value: "max", label: "Max" });
+    const flagged = reasoningDescriptor(
+      providerOf({
+        slug: "m",
+        descriptors: [
+          select("effort", {
+            currentValue: "gone",
+            options: [
+              { id: "high", label: "High", isDefault: true },
+              { id: "max", label: "Max" },
+            ],
+          }),
+        ],
+      }),
+      "m",
+    );
+    expect(defaultEffortOf(flagged)).toEqual({ value: "high", label: "High" });
+    const none = reasoningDescriptor(
+      providerOf({ slug: "m", descriptors: [select("effort")] }),
+      "m",
+    );
+    expect(defaultEffortOf(none)).toBeNull();
+    expect(defaultEffortOf(null)).toBeNull();
+  });
+
+  it("sets and clears only the reasoning option, keeping unrelated ones", () => {
+    const descriptor = reasoningDescriptor(
+      providerOf({ slug: "m", descriptors: [select("effort")] }),
+      "m",
+    )!;
+    const other = { id: "fast", value: true };
+    expect(setEntryEffort(undefined, descriptor, "max")).toEqual([{ id: "effort", value: "max" }]);
+    expect(setEntryEffort([other, { id: "effort", value: "high" }], descriptor, "max")).toEqual([
+      other,
+      { id: "effort", value: "max" },
+    ]);
+    expect(setEntryEffort([other, { id: "effort", value: "high" }], descriptor, null)).toEqual([
+      other,
+    ]);
+    expect(setEntryEffort([{ id: "effort", value: "high" }], descriptor, null)).toBeUndefined();
+    expect(setEntryEffort(undefined, descriptor, null)).toBeUndefined();
+  });
+});
+
+describe("setEntryOptions", () => {
+  const high = [{ id: "effort", value: "high" }];
+  const [a, b] = [entry("a", "m", { options: high }), entry("b")] as [
+    RoleChainEntry,
+    RoleChainEntry,
+  ];
+  const role = (chain: ReadonlyArray<RoleChainEntry>): RoleConfigView => ({
+    slug: "reviewer",
+    label: "Reviewer",
+    kind: "core",
+    glyph: "scan-eye",
+    tint: "amber",
+    inheritsFrom: null,
+    upstreamRole: "review",
+    chain,
+    effectiveChain: [],
+    overridden: false,
+    rootChain: null,
+    rootRevision: 4,
+    maxConcurrent: null,
+    poolName: null,
+    canDelegate: false,
+    sortKey: 0,
+    revision: 7,
+    guidelines: { bytes: 0, sources: [], revision: 0 },
+  });
+  const set = (target: RoleChainEntry, index: number, options: typeof high | undefined) =>
+    ({ kind: "setEntryOptions", entry: target, index, options }) as const;
+
+  it("updates the matched entry's options", () => {
+    expect(applyRoleEdit(role([a, b]), "global", set(b, 1, high))?.request.chain).toEqual([
+      a,
+      { ...b, options: high },
+    ]);
+  });
+
+  it("clears back to Default by omitting the options key", () => {
+    const chain = applyRoleEdit(role([a, b]), "global", set(a, 0, undefined))?.request.chain;
+    expect(chain).toEqual([entry("a", "m"), b]);
+    expect(chain?.[0]).not.toHaveProperty("options");
+    const emptied = applyRoleEdit(role([a, b]), "global", set(a, 0, []))?.request.chain;
+    expect(emptied?.[0]).not.toHaveProperty("options");
+  });
+
+  it("is a no-op when the options are unchanged", () => {
+    expect(applyRoleEdit(role([a, b]), "global", set(a, 0, [...high]))).toBeNull();
+    expect(applyRoleEdit(role([a, b]), "global", set(b, 1, undefined))).toBeNull();
+  });
+
+  it("follows the entry when another editor moved it, and drops it when it is gone", () => {
+    expect(
+      applyRoleEdit(role([b, a]), "global", set(a, 0, undefined), true)?.request.chain,
+    ).toEqual([b, entry("a", "m")]);
+    expect(applyRoleEdit(role([b]), "global", set(a, 0, undefined), true)).toBeNull();
   });
 });

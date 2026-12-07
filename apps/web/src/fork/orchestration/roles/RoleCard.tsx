@@ -18,7 +18,16 @@ import type { ModelEsque } from "~/components/chat/providerIconUtils";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
-import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "~/components/ui/menu";
+import {
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuRadioItemIndicator,
+  MenuSeparator,
+  MenuTrigger,
+} from "~/components/ui/menu";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { Switch } from "~/components/ui/switch";
 import { cn } from "~/lib/utils";
@@ -29,6 +38,7 @@ import type {
   CooldownView,
   RoleChainEntry,
   RoleConfigView,
+  RoleOption,
   RoleRoute,
 } from "../wire";
 import { AddFallback } from "./AddFallback";
@@ -43,6 +53,7 @@ import {
   type ChainScope,
   CHIP_VARIANT,
   chainView,
+  defaultEffortOf,
   effortOf,
   entryState,
   guidelinesBadge,
@@ -54,6 +65,7 @@ import {
   type RoleLimits,
   routeSummary,
   rowLabel,
+  setEntryEffort,
 } from "./rolesLogic";
 
 export interface RoleCardActions {
@@ -93,21 +105,127 @@ function stableKeys(chain: ReadonlyArray<RoleChainEntry>) {
   });
 }
 
-function EntryIdentity({
+const DEFAULT_EFFORT = "default";
+const DEFAULT_RADIO = "__umcode-default__";
+
+function EffortLevel({
+  descriptor,
+  value,
+  label,
+}: {
+  readonly descriptor: Parameters<typeof resolveEffortGlyph>[0];
+  readonly value: string;
+  readonly label: string;
+}) {
+  const glyph = resolveEffortGlyph(descriptor, value);
+  return (
+    <>
+      {glyph === null || glyph.special !== null ? null : (
+        <EffortGlyph count={glyph.count} filled={glyph.filled} size="xs" />
+      )}
+      {label}
+    </>
+  );
+}
+
+function EffortChip({
   entry,
-  provider,
-  instance,
+  index,
+  descriptor,
+  modelName,
+  onSelect,
 }: {
   readonly entry: RoleChainEntry;
+  readonly index: number;
+  readonly descriptor: NonNullable<ReturnType<typeof reasoningDescriptor>>;
+  readonly modelName: string;
+  readonly onSelect: ((options: ReadonlyArray<RoleOption> | undefined) => void) | null;
+}) {
+  const effort = effortOf(entry, descriptor);
+  const defaultEffort = defaultEffortOf(descriptor);
+  const defaultText = defaultEffort === null ? "Default" : `Default · ${defaultEffort.label}`;
+  const content =
+    effort === null ? (
+      defaultText
+    ) : (
+      <EffortLevel descriptor={descriptor} value={effort.value} label={effort.label} />
+    );
+  const marker = effort?.value ?? DEFAULT_EFFORT;
+  if (onSelect === null) {
+    return (
+      <span
+        data-umcode-effort={marker}
+        className={cn(
+          "inline-flex h-5 shrink-0 items-center gap-1.5 rounded-sm border px-1.5 text-2xs",
+          effort === null ? "border-transparent text-muted-foreground" : "text-foreground/80",
+        )}
+      >
+        {content}
+      </span>
+    );
+  }
+  return (
+    <Menu>
+      <MenuTrigger
+        data-umcode-effort={marker}
+        aria-label={`Reasoning effort for ${rowLabel(index)} ${modelName}`}
+        render={<Button variant={effort === null ? "ghost-muted" : "outline"} size="micro" />}
+      >
+        {content}
+      </MenuTrigger>
+      <MenuPopup align="end">
+        <MenuRadioGroup
+          value={effort === null ? DEFAULT_RADIO : effort.value}
+          onValueChange={(next) =>
+            onSelect(
+              setEntryEffort(entry.options, descriptor, next === DEFAULT_RADIO ? null : next),
+            )
+          }
+        >
+          <MenuRadioItem value={DEFAULT_RADIO}>
+            <span className="flex items-center justify-between gap-3">
+              {defaultEffort === null ? "Default" : `Default (${defaultEffort.label})`}
+              <MenuRadioItemIndicator />
+            </span>
+          </MenuRadioItem>
+          {descriptor.options.map((option) => (
+            <MenuRadioItem key={option.id} value={option.id}>
+              <span className="flex items-center justify-between gap-3">
+                <span className="flex items-center gap-1.5">
+                  <EffortLevel descriptor={descriptor} value={option.id} label={option.label} />
+                </span>
+                <MenuRadioItemIndicator />
+              </span>
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+      </MenuPopup>
+    </Menu>
+  );
+}
+
+function EntryIdentity({
+  entry,
+  index,
+  provider,
+  instance,
+  onSelectOptions,
+}: {
+  readonly entry: RoleChainEntry;
+  readonly index: number;
   readonly provider: ServerProvider | undefined;
   readonly instance: ProviderInstanceEntry | undefined;
+  readonly onSelectOptions: ((options: ReadonlyArray<RoleOption> | undefined) => void) | null;
 }) {
   const descriptor = reasoningDescriptor(provider, entry.model);
-  const effort = effortOf(entry, descriptor);
-  const glyph =
-    descriptor === null || effort === null ? null : resolveEffortGlyph(descriptor, effort.value);
+  const lowered = entry.model.toLowerCase();
   const modelName =
-    provider?.models.find((model) => model.slug === entry.model)?.name ?? entry.model;
+    (
+      provider?.models.find((model) => model.slug === entry.model) ??
+      provider?.models.find((model) =>
+        model.aliases?.some((alias) => alias.toLowerCase() === lowered),
+      )
+    )?.name ?? entry.model;
   return (
     <>
       {instance === undefined ? null : (
@@ -126,16 +244,14 @@ function EntryIdentity({
         </span>{" "}
         {modelName}
       </span>
-      {effort === null ? null : (
-        <span
-          data-umcode-effort={effort.value}
-          className="inline-flex shrink-0 items-center gap-1 rounded-sm border px-1 text-2xs text-muted-foreground"
-        >
-          {glyph === null || glyph.special !== null ? null : (
-            <EffortGlyph count={glyph.count} filled={glyph.filled} size="xs" />
-          )}
-          {effort.label}
-        </span>
+      {descriptor === null ? null : (
+        <EffortChip
+          entry={entry}
+          index={index}
+          descriptor={descriptor}
+          modelName={modelName}
+          onSelect={onSelectOptions}
+        />
       )}
     </>
   );
@@ -502,7 +618,17 @@ export function RoleCard(props: CardProps) {
                 <span className="w-16 shrink-0 text-2xs text-muted-foreground">
                   {rowLabel(index)}
                 </span>
-                <EntryIdentity entry={entry} provider={provider} instance={instance} />
+                <EntryIdentity
+                  entry={entry}
+                  index={index}
+                  provider={provider}
+                  instance={instance}
+                  onSelectOptions={
+                    canEditChain
+                      ? (options) => void commit({ kind: "setEntryOptions", entry, index, options })
+                      : null
+                  }
+                />
                 <SharedTooltipTrigger
                   render={<Badge size="sm" variant={CHIP_VARIANT[state.tone]} tabIndex={0} />}
                   label={state.detail ?? state.text}
@@ -540,7 +666,13 @@ export function RoleCard(props: CardProps) {
                 <span className="w-16 shrink-0 text-2xs text-muted-foreground">
                   {rowLabel(rows.length + index)}
                 </span>
-                <EntryIdentity entry={entry} provider={provider} instance={instance} />
+                <EntryIdentity
+                  entry={entry}
+                  index={rows.length + index}
+                  provider={provider}
+                  instance={instance}
+                  onSelectOptions={null}
+                />
                 <Badge size="sm" variant="outline">
                   from {roles.find((candidate) => candidate.slug === from)?.label ?? from}
                 </Badge>
