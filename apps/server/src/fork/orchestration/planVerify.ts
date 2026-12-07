@@ -865,6 +865,7 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
   const policyFiles: Array<PolicyScanFile> = [];
 
   if (textCandidates.length > 0) {
+    const oversizedOldPaths = new Set<string>();
     const preflightOids: Array<string> = [];
     const preflightSet = new Set<string>();
     const addPreflightOid = (oid: string) => {
@@ -921,8 +922,10 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
               code: "scan_incomplete",
               path: candidate.path,
               size: newMeta.size,
-              detail: `New blob for ${candidate.path} (${newMeta.size} B) exceeds ${PLAN_LIMITS.maxVerifyFileBytes} B limit.`,
+              detail: `New blob for ${candidate.path} (${newMeta.size} B) exceeds ${PLAN_LIMITS.maxVerifyFileBytes} B limit. Split/refactor this oversized file into smaller modules instead of disabling plan_policy.`,
             });
+            totalBytes += newMeta.size;
+            continue;
           }
           totalBytes += newMeta.size;
 
@@ -938,15 +941,10 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
               continue;
             }
             if (oldMeta.size > PLAN_LIMITS.maxVerifyFileBytes) {
-              scanBlocked = true;
-              state.policyErrors.push({
-                code: "scan_incomplete",
-                path: candidate.path,
-                size: oldMeta.size,
-                detail: `Old blob for ${candidate.path} (${oldMeta.size} B) exceeds ${PLAN_LIMITS.maxVerifyFileBytes} B limit.`,
-              });
+              oversizedOldPaths.add(candidate.path);
+            } else {
+              totalBytes += oldMeta.size;
             }
-            totalBytes += oldMeta.size;
           }
         }
 
@@ -1009,7 +1007,7 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
             }
             const lines = splitTextLines(text);
             let addedLines: "all" | ReadonlyArray<number>;
-            if (!candidate.isRegularToRegularModify) {
+            if (!candidate.isRegularToRegularModify || oversizedOldPaths.has(candidate.path)) {
               addedLines = "all";
             } else if (candidate.oldOid === candidate.newOid || !candidate.needsAddedLines) {
               addedLines = [];

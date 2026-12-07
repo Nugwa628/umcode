@@ -701,7 +701,7 @@ describe("planVerify git integration", () => {
   );
 
   it.live(
-    "enforces 512 KiB per-file (new and old blob) and 4 MiB total scan budgets via scan_incomplete",
+    "enforces 512 KiB per-file refactor ratchet and 4 MiB total scan budgets via scan_incomplete",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -709,7 +709,7 @@ describe("planVerify git integration", () => {
           const path = yield* Path.Path;
           const policy: Policy = {
             rules: [{ id: "check", description: "Check", pattern: "NOPE", scope: "added_lines" }],
-            builtins: [],
+            builtins: ["no_multiline_comments"],
           };
 
           const repo1 = yield* makeTempRepo;
@@ -725,29 +725,72 @@ describe("planVerify git integration", () => {
             makeVerifyInput(repo1.dir, repo1.baseSha, { policy }),
           );
           expect(hugeNew.ok).toBe(false);
-          expect(hugeNew.policyErrors).toContainEqual(
+          expect(hugeNew.policyErrors).toEqual([
             expect.objectContaining({
               code: "scan_incomplete",
               path: "src/huge.ts",
               size: 513 * 1024,
+              detail: expect.stringContaining(
+                "Split/refactor this oversized file into smaller modules",
+              ),
             }),
-          );
+          ]);
 
           const shaWithHuge = yield* gitExec(repo1.dir, ["rev-parse", "HEAD"]);
+          yield* fs.writeFile(
+            path.join(repo1.dir, "src/huge.ts"),
+            new Uint8Array(513 * 1024).fill(0x62),
+          );
+          yield* gitExec(repo1.dir, ["add", "."]);
+          yield* gitExec(repo1.dir, ["commit", "-m", "modify 513 KiB file while staying >512 KiB"]);
+
+          const hugeModified = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo1.dir, shaWithHuge, { policy }),
+          );
+          expect(hugeModified.ok).toBe(false);
+          expect(hugeModified.policyErrors).toEqual([
+            expect.objectContaining({
+              code: "scan_incomplete",
+              path: "src/huge.ts",
+              size: 513 * 1024,
+              detail: expect.stringContaining(
+                "Split/refactor this oversized file into smaller modules",
+              ),
+            }),
+          ]);
+
           yield* fs.writeFileString(path.join(repo1.dir, "src/huge.ts"), "small = 1\n");
           yield* gitExec(repo1.dir, ["add", "."]);
           yield* gitExec(repo1.dir, ["commit", "-m", "shrink 513 KiB old blob to 10 B"]);
 
-          const hugeOld = yield* verifyCheckoutDiff(
+          const hugeOldClean = yield* verifyCheckoutDiff(
             makeVerifyInput(repo1.dir, shaWithHuge, { policy }),
           );
-          expect(hugeOld.ok).toBe(false);
-          expect(hugeOld.policyErrors).toContainEqual(
-            expect.objectContaining({
-              code: "scan_incomplete",
-              path: "src/huge.ts",
-              size: 513 * 1024,
-            }),
+          expect(hugeOldClean.ok).toBe(true);
+          expect(hugeOldClean.policyErrors).toEqual([]);
+          expect(hugeOldClean.violations).toEqual([]);
+
+          yield* fs.writeFileString(
+            path.join(repo1.dir, "src/huge.ts"),
+            "/* multi\nline */\nconst x = 'NOPE'\n",
+          );
+          yield* gitExec(repo1.dir, ["add", "."]);
+          yield* gitExec(repo1.dir, ["commit", "-m", "shrink 513 KiB old blob with violations"]);
+
+          const hugeOldViolating = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo1.dir, shaWithHuge, { policy }),
+          );
+          expect(hugeOldViolating.ok).toBe(false);
+          expect(hugeOldViolating.policyErrors).toEqual([]);
+          expect(hugeOldViolating.violations).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ ruleId: "check", path: "src/huge.ts", line: 3 }),
+              expect.objectContaining({
+                ruleId: "no_multiline_comments",
+                path: "src/huge.ts",
+                line: 1,
+              }),
+            ]),
           );
 
           const repo2 = yield* makeTempRepo;
