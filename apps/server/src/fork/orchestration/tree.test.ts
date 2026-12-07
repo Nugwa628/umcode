@@ -419,7 +419,7 @@ it.effect("a bloat flag carries its tokens and items and ignores malformed numbe
 });
 
 it.effect(
-  "rolls own and child progress up and leaves out a todo assigned to a child that reports its own",
+  "reports each node's own progress independently without rolling child todos into parents",
   () => {
     const fake = new FakeWorld();
     fake.add("root");
@@ -500,20 +500,21 @@ it.effect(
         childrenTotal: 0,
       });
       expect(byId.get("lead")?.progress).toEqual({
-        done: 3,
-        total: 5,
+        done: 1,
+        total: 3,
         ownDone: 1,
         ownTotal: 3,
-        childrenDone: 2,
-        childrenTotal: 2,
+        childrenDone: 0,
+        childrenTotal: 0,
       });
+      // Root counts both of its own todos (including the one assigned to lead), without rolling up lead/leaf.
       expect(byId.get("root")?.progress).toEqual({
-        done: 3,
-        total: 6,
+        done: 0,
+        total: 2,
         ownDone: 0,
-        ownTotal: 1,
-        childrenDone: 3,
-        childrenTotal: 5,
+        ownTotal: 2,
+        childrenDone: 0,
+        childrenTotal: 0,
       });
       const idleNode = byId.get("idle")!;
       expect("progress" in idleNode).toBe(false);
@@ -644,14 +645,15 @@ it.effect("drops a deleted child and its progress on the next build", () => {
       focus: "all",
       progress: true,
     });
-    expect(before.nodes.find((node) => node.threadId === "root")?.progress).toEqual({
+    expect(before.nodes.find((node) => node.threadId === "child")?.progress).toEqual({
       done: 2,
       total: 3,
-      ownDone: 0,
-      ownTotal: 0,
-      childrenDone: 2,
-      childrenTotal: 3,
+      ownDone: 2,
+      ownTotal: 3,
+      childrenDone: 0,
+      childrenTotal: 0,
     });
+    expect("progress" in before.nodes.find((node) => node.threadId === "root")!).toBe(false);
 
     yield* handleStoredEvent({
       sequence: 1,
@@ -877,23 +879,31 @@ it.effect(
         childrenDone: 0,
         childrenTotal: 0,
       });
-      // Non-root Lead still rolls up its own completed worker from 2h ago (1/1 + 0/1 = 1/2).
+      // Non-root Lead and its worker each keep only their own progress (no child rollup).
       expect(byId.get("live-lead")?.progress).toEqual({
-        done: 1,
-        total: 2,
+        done: 0,
+        total: 1,
         ownDone: 0,
         ownTotal: 1,
-        childrenDone: 1,
-        childrenTotal: 1,
+        childrenDone: 0,
+        childrenTotal: 0,
       });
-      // Root sums only its own open + recent todo (1/2) plus recent-done (1/1) and live-lead (1/2) = 3/5.
+      expect(byId.get("old-worker")?.progress).toEqual({
+        done: 1,
+        total: 1,
+        ownDone: 1,
+        ownTotal: 1,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+      // Root sums only its own open + recent todo (1/2); no child progress feeds into root.
       expect(byId.get("root")?.progress).toEqual({
-        done: 3,
-        total: 5,
+        done: 1,
+        total: 2,
         ownDone: 1,
         ownTotal: 2,
-        childrenDone: 2,
-        childrenTotal: 3,
+        childrenDone: 0,
+        childrenTotal: 0,
       });
     }).pipe(Effect.provide(env(fake)));
   },
@@ -1072,14 +1082,22 @@ it.effect(
         focus: "all",
         progress: true,
       });
-      // Only root-cutoff (1/1) + at-cutoff (1/1) = 2/2; past-cutoff and +10m future timestamps are excluded.
+      // Root counts only its own exact-cutoff todo (1/1); +10m future timestamps and child todos are excluded.
       expect(tree.nodes.find((n) => n.threadId === "root")?.progress).toEqual({
-        done: 2,
-        total: 2,
+        done: 1,
+        total: 1,
         ownDone: 1,
         ownTotal: 1,
-        childrenDone: 1,
-        childrenTotal: 1,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+      expect(tree.nodes.find((n) => n.threadId === "at-cutoff")?.progress).toEqual({
+        done: 1,
+        total: 1,
+        ownDone: 1,
+        ownTotal: 1,
+        childrenDone: 0,
+        childrenTotal: 0,
       });
     }).pipe(Effect.provide(env(fake)));
   },
@@ -1213,14 +1231,258 @@ it.effect(
       expect(pickedIds.has("legacy-unpicked")).toBe(false);
       expect(pickedIds.has("bg-unpicked")).toBe(false);
 
-      // Root rolls up bg-unpicked (1/2) even though unpicked, and excludes legacy-branch (3/3).
-      expect(tree.nodes.find((n) => n.threadId === "root")?.progress).toEqual({
-        done: 1,
-        total: 2,
+      // Root has no own todos, and unpicked children do not feed into root progress.
+      expect("progress" in tree.nodes.find((n) => n.threadId === "root")!).toBe(false);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "prefers a live or newer native todo list over an untouched 0/N self t3_todos checklist on non-root nodes",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    fake.child("root", "live-worker", "task-live-worker");
+    fake.child("root", "finished-worker", "task-finished-worker");
+    fake.child("root", "resumed-worker", "task-resumed-worker");
+    fake.child("root", "active-todo-worker", "task-active-todo-worker");
+    fake.child("root", "delegating-lead", "task-delegating-lead");
+
+    fake.records.set("live-worker", {
+      plans: [
+        {
+          id: "plan-live",
+          threadId: "live-worker",
+          runId: "run-live",
+          kind: "todo_list",
+          status: "active",
+          steps: [
+            { text: "1", status: "completed" },
+            { text: "2", status: "completed" },
+            { text: "3", status: "completed" },
+            { text: "4", status: "completed" },
+            { text: "5", status: "running" },
+          ],
+        },
+      ],
+      runs: [{ id: "run-live", ordinal: 1, status: "running", completedAt: null }],
+    });
+    fake.records.set("finished-worker", {
+      plans: [
+        {
+          id: "plan-finished",
+          threadId: "finished-worker",
+          runId: "run-finished",
+          kind: "todo_list",
+          status: "completed",
+          steps: [
+            { text: "1", status: "completed" },
+            { text: "2", status: "completed" },
+            { text: "3", status: "completed" },
+          ],
+        },
+      ],
+      runs: [
+        {
+          id: "run-finished",
+          ordinal: 1,
+          status: "completed",
+          completedAt: DateTime.makeUnsafe("2026-12-05T10:15:00.000Z"),
+        },
+      ],
+    });
+    fake.records.set("resumed-worker", {
+      plans: [
+        {
+          id: "plan-old",
+          threadId: "resumed-worker",
+          runId: "run-old",
+          kind: "todo_list",
+          status: "completed",
+          steps: [
+            { text: "old 1", status: "completed" },
+            { text: "old 2", status: "completed" },
+          ],
+        },
+      ],
+      runs: [
+        {
+          id: "run-old",
+          ordinal: 1,
+          status: "completed",
+          completedAt: DateTime.makeUnsafe("2026-12-05T10:00:00.000Z"),
+        },
+      ],
+    });
+    fake.records.set("active-todo-worker", {
+      plans: [
+        {
+          id: "plan-ignored",
+          threadId: "active-todo-worker",
+          runId: "run-ignored",
+          kind: "todo_list",
+          status: "active",
+          steps: [
+            { text: "1", status: "completed" },
+            { text: "2", status: "completed" },
+            { text: "3", status: "completed" },
+            { text: "4", status: "completed" },
+          ],
+        },
+      ],
+      runs: [{ id: "run-ignored", ordinal: 1, status: "running", completedAt: null }],
+    });
+    fake.records.set("delegating-lead", {
+      plans: [
+        {
+          id: "plan-lead-ignored",
+          threadId: "delegating-lead",
+          runId: "run-lead-ignored",
+          kind: "todo_list",
+          status: "active",
+          steps: [
+            { text: "1", status: "completed" },
+            { text: "2", status: "completed" },
+          ],
+        },
+      ],
+      runs: [{ id: "run-lead-ignored", ordinal: 1, status: "running", completedAt: null }],
+    });
+
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      resetTreeCacheForTests();
+      yield* TestClock.setTime(Date.parse("2026-12-05T12:00:00.000Z"));
+
+      for (const id of [
+        "live-worker",
+        "finished-worker",
+        "resumed-worker",
+        "active-todo-worker",
+        "delegating-lead",
+      ] as const) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId: `task-${id}`,
+          source: "delegate",
+        });
+      }
+
+      const fivePending = [
+        { id: "c1", text: "1", done: false },
+        { id: "c2", text: "2", done: false },
+        { id: "c3", text: "3", done: false },
+        { id: "c4", text: "4", done: false },
+        { id: "c5", text: "5", done: false },
+      ];
+      yield* store.todos.write(
+        todoRow({
+          threadId: "live-worker",
+          id: "w-live",
+          title: "Untouched self checklist",
+          updatedAt: "2026-12-05T11:55:00.000Z",
+          checklist: fivePending,
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "finished-worker",
+          id: "w-finished",
+          title: "Untouched self checklist from before run finished",
+          updatedAt: "2026-12-05T10:05:00.000Z",
+          checklist: fivePending,
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "resumed-worker",
+          id: "w-resumed",
+          title: "Fresh checklist created after old run completed",
+          updatedAt: "2026-12-05T11:59:00.000Z",
+          checklist: fivePending,
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "active-todo-worker",
+          id: "w-active",
+          title: "Active t3_todos checklist",
+          status: "in_progress",
+          updatedAt: "2026-12-05T11:55:00.000Z",
+          checklist: [
+            { id: "c1", text: "1", done: true },
+            { id: "c2", text: "2", done: false },
+            { id: "c3", text: "3", done: false },
+          ],
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "delegating-lead",
+          id: "l-delegated",
+          title: "Delegated lane",
+          status: "in_progress",
+          ownerThreadId: "live-worker",
+          updatedAt: "2026-12-05T11:55:00.000Z",
+        }),
+      );
+
+      const tree = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      const byId = new Map(tree.nodes.map((node) => [node.threadId as string, node]));
+
+      // Live run overrides untouched 0/5 self checklist -> 4/5.
+      expect(byId.get("live-worker")?.progress).toEqual({
+        done: 4,
+        total: 5,
+        ownDone: 4,
+        ownTotal: 5,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+      // Run that completed after the untouched self checklist keeps 3/3 even 2h later.
+      expect(byId.get("finished-worker")?.progress).toEqual({
+        done: 3,
+        total: 3,
+        ownDone: 3,
+        ownTotal: 3,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+      // Old run completed before fresh 0/5 self checklist does NOT resurrect -> keeps 0/5.
+      expect(byId.get("resumed-worker")?.progress).toEqual({
+        done: 0,
+        total: 5,
         ownDone: 0,
-        ownTotal: 0,
-        childrenDone: 1,
-        childrenTotal: 2,
+        ownTotal: 5,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+      // t3_todos with progress (1/3) stays authoritative over native.
+      expect(byId.get("active-todo-worker")?.progress).toEqual({
+        done: 1,
+        total: 3,
+        ownDone: 1,
+        ownTotal: 3,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+      // Delegated 0/1 t3_todos on a lead stays authoritative over native.
+      expect(byId.get("delegating-lead")?.progress).toEqual({
+        done: 0,
+        total: 1,
+        ownDone: 0,
+        ownTotal: 1,
+        childrenDone: 0,
+        childrenTotal: 0,
       });
     }).pipe(Effect.provide(env(fake)));
   },

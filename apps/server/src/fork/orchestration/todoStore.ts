@@ -337,9 +337,10 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
   ): StoreResult<
     ReadonlyArray<{
       readonly threadId: string;
-      readonly ownerThreadId: string | null;
       readonly done: number;
       readonly total: number;
+      readonly hasDelegated: boolean;
+      readonly latestUpdatedAt: string | null;
     }>
   > => {
     if (threadIds.length === 0) return Effect.succeed([]);
@@ -350,17 +351,20 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
       "Could not count todo progress.",
       sql<{
         readonly thread_id: string;
-        readonly owner_thread_id: string | null;
         readonly done: number;
         readonly total: number;
+        readonly has_delegated: number;
+        readonly latest_updated_at: string | null;
       }>`
-        SELECT thread_id, owner_thread_id,
+        SELECT thread_id,
           SUM(CASE WHEN json_array_length(checklist_json) > 0 THEN json_array_length(checklist_json) ELSE 1 END) AS total,
           SUM(CASE
             WHEN status = 'done' THEN CASE WHEN json_array_length(checklist_json) > 0 THEN json_array_length(checklist_json) ELSE 1 END
             WHEN json_array_length(checklist_json) > 0 THEN
               (SELECT count(*) FROM json_each(checklist_json) WHERE json_extract(value, '$.done') = 1)
-            ELSE 0 END) AS done
+            ELSE 0 END) AS done,
+          MAX(CASE WHEN owner_thread_id IS NOT NULL THEN 1 ELSE 0 END) AS has_delegated,
+          MAX(updated_at) AS latest_updated_at
         FROM fork_orch_todos
         WHERE thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))
           AND status <> 'dropped'
@@ -374,14 +378,15 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
               AND (${recentClosedUntil} IS NULL OR closed_at <= ${recentClosedUntil})
             )
           )
-        GROUP BY thread_id, owner_thread_id
+        GROUP BY thread_id
       `.pipe(
         Effect.map((rows) =>
           rows.map((r) => ({
             threadId: r.thread_id,
-            ownerThreadId: r.owner_thread_id,
             done: Number(r.done),
             total: Number(r.total),
+            hasDelegated: Number(r.has_delegated) === 1,
+            latestUpdatedAt: r.latest_updated_at,
           })),
         ),
       ),

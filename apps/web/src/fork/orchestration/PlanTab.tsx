@@ -47,6 +47,7 @@ import {
   resolvePlanDecisionAtom,
   setPlanReviewAtom,
 } from "./clientAtoms";
+import { NodeGraphCanvas } from "./NodeGraphCanvas";
 import {
   buildPlanTree,
   layoutPlanDag,
@@ -759,6 +760,9 @@ function GateAndFindingsBar({
   );
 }
 
+const PLAN_DAG_ORIENTATION_HYSTERESIS_PX = 24;
+const PLAN_DAG_CONTROLS_BAR_HEIGHT = 36;
+
 function PlanDagGraph({
   planView,
   selectedNodeId,
@@ -771,24 +775,33 @@ function PlanDagGraph({
   readonly onSelectNode: (nodeId: PlanNodeId) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(0);
+  const [orientation, setOrientation] = useState<"horizontal" | "vertical">("vertical");
   const markerId = useId();
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observes container width for vertical vs horizontal DAG layout
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const update = () => setWidth(container.getBoundingClientRect().width);
+    const update = () => {
+      const nextWidth = container.getBoundingClientRect().width;
+      setOrientation((current) => {
+        if (current === "horizontal") {
+          return nextWidth < PLAN_DAG_HORIZONTAL_MIN_WIDTH - PLAN_DAG_ORIENTATION_HYSTERESIS_PX
+            ? "vertical"
+            : "horizontal";
+        }
+        return nextWidth >= PLAN_DAG_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
+      });
+    };
     update();
     return observeResize(container, update);
   }, []);
 
-  const orientation = width >= PLAN_DAG_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
   const layout = layoutPlanDag(planView, orientation);
   const readyNodeIds = readyPlanNodeIds(planView);
 
   return (
-    <div ref={containerRef} className="flex w-full min-w-0 flex-col gap-2 overflow-x-auto">
+    <div ref={containerRef} className="flex w-full min-w-0 flex-col gap-2">
       {layout.hasCycles ? (
         <p className="text-xs text-warning-foreground" data-umcode-plan-cycle-notice>
           Cycle detected; back-edges shown dashed.
@@ -797,152 +810,165 @@ function PlanDagGraph({
       {layout.nodes.length === 0 ? (
         <p className="text-xs text-muted-foreground">No nodes in this plan yet.</p>
       ) : (
-        <svg
-          role="img"
-          aria-label="Plan dependency graph"
-          width={layout.width}
-          height={layout.height}
-          viewBox={`0 0 ${layout.width} ${layout.height}`}
-          data-orientation={layout.orientation}
-          className="max-w-none text-muted-foreground"
+        <NodeGraphCanvas
+          variant="embedded"
+          label="Plan dependency graph canvas"
+          resetKey={`${planView.plan?.planId ?? ""}:${layout.orientation}`}
+          fitAnchor={layout.orientation === "vertical" ? { x: 0.5, y: 0 } : { x: 0, y: 0.5 }}
+          content={{ width: layout.width, height: layout.height }}
+          className="overflow-hidden rounded-lg border border-border/60"
+          style={{
+            height: Math.min(Math.max(layout.height + PLAN_DAG_CONTROLS_BAR_HEIGHT, 240), 560),
+          }}
         >
-          <defs>
-            <marker
-              id={markerId}
-              viewBox="0 0 10 10"
-              refX="9"
-              refY="5"
-              markerWidth="7"
-              markerHeight="7"
-              orient="auto-start-reverse"
-            >
-              <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
-            </marker>
-          </defs>
-          {layout.edges.map((edge) => (
-            <path
-              key={edge.id}
-              d={edge.path}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={1.5}
-              strokeDasharray={edge.isBackEdge ? "4 3" : undefined}
-              markerEnd={`url(#${markerId})`}
-              data-umcode-plan-edge={edge.isBackEdge ? "back" : "forward"}
-            />
-          ))}
-          {layout.nodes.map((placed) => {
-            const { node } = placed;
-            const selected = selectedNodeId === node.nodeId;
-            const ready = readyNodeIds.has(node.nodeId);
-            const tone = planNodeTone(node.status, node.kind, ready);
-            const openCount = openFindingsByNode.get(node.nodeId) ?? 0;
-            const statusLabel = planStatusLabel(node, ready);
-            const chips = planCardChips(node, statusLabel, openCount);
-            let chipX = 12 + planChipWidth(statusLabel) + PLAN_CARD_CHIP_GAP;
-            const tooltip = [
-              `${node.title} (${node.nodeId})`,
-              `${NODE_KIND_LABEL[node.kind]} · ${statusLabel}`,
-              ...(node.reviewSlot ? [`slot ${node.reviewSlot}`] : []),
-              ...(openCount > 0 ? [`${openCount} open findings`] : []),
-            ].join("\n");
-            return (
-              <g
-                key={node.nodeId}
-                transform={`translate(${placed.x} ${placed.y})`}
-                data-umcode-plan-dag-node={node.nodeId}
-                data-umcode-plan-dag-ready={ready ? "true" : undefined}
-                role="button"
-                tabIndex={0}
-                aria-label={`${node.title} (${node.kind}, ${statusLabel})`}
-                className="cursor-pointer outline-none"
-                onClick={() => onSelectNode(node.nodeId)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    onSelectNode(node.nodeId);
-                  }
-                }}
+          <svg
+            role="img"
+            aria-label="Plan dependency graph"
+            width={layout.width}
+            height={layout.height}
+            viewBox={`0 0 ${layout.width} ${layout.height}`}
+            data-orientation={layout.orientation}
+            className="max-w-none text-muted-foreground"
+          >
+            <defs>
+              <marker
+                id={markerId}
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
               >
-                <title>{tooltip}</title>
-                <rect
-                  width={PLAN_NODE_WIDTH}
-                  height={PLAN_NODE_HEIGHT}
-                  rx={10}
-                  className={cn(tone.card, selected && "stroke-primary")}
-                  strokeWidth={selected ? 2 : 1}
-                />
-                <rect
-                  x={0}
-                  y={10}
-                  width={3}
-                  height={PLAN_NODE_HEIGHT - 20}
-                  rx={1.5}
-                  className={tone.accent}
-                  data-umcode-plan-node-accent={ready ? "ready" : node.status}
-                />
-                <text x={12} y={21} fontSize={12} fontWeight={600} className="fill-foreground">
-                  {clipText(node.title, 21)}
-                </text>
-                <text x={12} y={35} fontSize={10} className="fill-muted-foreground">
-                  {clipText(`${NODE_KIND_LABEL[node.kind]} · ${node.nodeId}`, 26)}
-                </text>
-                <rect
-                  x={12}
-                  y={42}
-                  width={planChipWidth(statusLabel)}
-                  height={PLAN_CARD_PILL_HEIGHT}
-                  rx={PLAN_CARD_PILL_HEIGHT / 2}
-                  className={tone.pill}
-                />
-                <text
-                  x={12 + planChipWidth(statusLabel) / 2}
-                  y={53}
-                  fontSize={10}
-                  fontWeight={600}
-                  textAnchor="middle"
-                  className={tone.pillText}
-                  data-umcode-plan-node-status
+                <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+              </marker>
+            </defs>
+            {layout.edges.map((edge) => (
+              <path
+                key={edge.id}
+                d={edge.path}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.5}
+                strokeDasharray={edge.isBackEdge ? "4 3" : undefined}
+                markerEnd={`url(#${markerId})`}
+                data-umcode-plan-edge={edge.isBackEdge ? "back" : "forward"}
+              />
+            ))}
+            {layout.nodes.map((placed) => {
+              const { node } = placed;
+              const selected = selectedNodeId === node.nodeId;
+              const ready = readyNodeIds.has(node.nodeId);
+              const tone = planNodeTone(node.status, node.kind, ready);
+              const openCount = openFindingsByNode.get(node.nodeId) ?? 0;
+              const statusLabel = planStatusLabel(node, ready);
+              const chips = planCardChips(node, statusLabel, openCount);
+              let chipX = 12 + planChipWidth(statusLabel) + PLAN_CARD_CHIP_GAP;
+              const tooltip = [
+                `${node.title} (${node.nodeId})`,
+                `${NODE_KIND_LABEL[node.kind]} · ${statusLabel}`,
+                ...(node.reviewSlot ? [`slot ${node.reviewSlot}`] : []),
+                ...(openCount > 0 ? [`${openCount} open findings`] : []),
+              ].join("\n");
+              return (
+                <g
+                  key={node.nodeId}
+                  transform={`translate(${placed.x} ${placed.y})`}
+                  data-umcode-plan-dag-node={node.nodeId}
+                  data-umcode-plan-dag-ready={ready ? "true" : undefined}
+                  data-node-graph-node=""
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`${node.title} (${node.kind}, ${statusLabel})`}
+                  className="cursor-pointer outline-none"
+                  onClick={() => onSelectNode(node.nodeId)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onSelectNode(node.nodeId);
+                    }
+                  }}
                 >
-                  {statusLabel}
-                </text>
-                {chips.map((chip) => {
-                  const x = chipX;
-                  chipX += chip.width + PLAN_CARD_CHIP_GAP;
-                  return (
-                    <g key={chip.key} data-umcode-plan-node-chip={chip.key}>
-                      <rect
-                        x={x}
-                        y={42}
-                        width={chip.width}
-                        height={PLAN_CARD_PILL_HEIGHT}
-                        rx={PLAN_CARD_PILL_HEIGHT / 2}
-                        className={
-                          chip.key === "findings"
-                            ? "fill-warning/15"
-                            : "fill-transparent stroke-border"
-                        }
-                      />
-                      <text
-                        x={x + chip.width / 2}
-                        y={53}
-                        fontSize={10}
-                        textAnchor="middle"
-                        className={
-                          chip.key === "findings"
-                            ? "fill-warning-foreground"
-                            : "fill-muted-foreground"
-                        }
-                      >
-                        {chip.text}
-                      </text>
-                    </g>
-                  );
-                })}
-              </g>
-            );
-          })}
-        </svg>
+                  <title>{tooltip}</title>
+                  <rect
+                    width={PLAN_NODE_WIDTH}
+                    height={PLAN_NODE_HEIGHT}
+                    rx={10}
+                    className={cn(tone.card, selected && "stroke-primary")}
+                    strokeWidth={selected ? 2 : 1}
+                  />
+                  <rect
+                    x={0}
+                    y={10}
+                    width={3}
+                    height={PLAN_NODE_HEIGHT - 20}
+                    rx={1.5}
+                    className={tone.accent}
+                    data-umcode-plan-node-accent={ready ? "ready" : node.status}
+                  />
+                  <text x={12} y={21} fontSize={12} fontWeight={600} className="fill-foreground">
+                    {clipText(node.title, 21)}
+                  </text>
+                  <text x={12} y={35} fontSize={10} className="fill-muted-foreground">
+                    {clipText(`${NODE_KIND_LABEL[node.kind]} · ${node.nodeId}`, 26)}
+                  </text>
+                  <rect
+                    x={12}
+                    y={42}
+                    width={planChipWidth(statusLabel)}
+                    height={PLAN_CARD_PILL_HEIGHT}
+                    rx={PLAN_CARD_PILL_HEIGHT / 2}
+                    className={tone.pill}
+                  />
+                  <text
+                    x={12 + planChipWidth(statusLabel) / 2}
+                    y={53}
+                    fontSize={10}
+                    fontWeight={600}
+                    textAnchor="middle"
+                    className={tone.pillText}
+                    data-umcode-plan-node-status
+                  >
+                    {statusLabel}
+                  </text>
+                  {chips.map((chip) => {
+                    const x = chipX;
+                    chipX += chip.width + PLAN_CARD_CHIP_GAP;
+                    return (
+                      <g key={chip.key} data-umcode-plan-node-chip={chip.key}>
+                        <rect
+                          x={x}
+                          y={42}
+                          width={chip.width}
+                          height={PLAN_CARD_PILL_HEIGHT}
+                          rx={PLAN_CARD_PILL_HEIGHT / 2}
+                          className={
+                            chip.key === "findings"
+                              ? "fill-warning/15"
+                              : "fill-transparent stroke-border"
+                          }
+                        />
+                        <text
+                          x={x + chip.width / 2}
+                          y={53}
+                          fontSize={10}
+                          textAnchor="middle"
+                          className={
+                            chip.key === "findings"
+                              ? "fill-warning-foreground"
+                              : "fill-muted-foreground"
+                          }
+                        >
+                          {chip.text}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </g>
+              );
+            })}
+          </svg>
+        </NodeGraphCanvas>
       )}
     </div>
   );

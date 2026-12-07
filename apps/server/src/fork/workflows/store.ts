@@ -783,6 +783,13 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const now = Effect.map(DateTime.now, DateTime.formatIso);
 
+  yield* Effect.gen(function* () {
+    yield* sql.unsafe("PRAGMA busy_timeout = 5000");
+    yield* sql.unsafe("PRAGMA journal_mode = WAL");
+    yield* sql.unsafe("PRAGMA synchronous = NORMAL");
+    yield* sql.unsafe("PRAGMA temp_store = MEMORY");
+  }).pipe(Effect.mapError(storeError("Could not configure workflows.sqlite.")));
+
   yield* sql
     .withTransaction(
       Effect.gen(function* () {

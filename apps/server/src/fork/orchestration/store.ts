@@ -1180,6 +1180,10 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   const now = Effect.map(DateTime.now, DateTime.formatIso);
 
   yield* Effect.gen(function* () {
+    yield* sql.unsafe("PRAGMA busy_timeout = 5000");
+    yield* sql.unsafe("PRAGMA journal_mode = WAL");
+    yield* sql.unsafe("PRAGMA synchronous = NORMAL");
+    yield* sql.unsafe("PRAGMA temp_store = MEMORY");
     yield* sql.unsafe("PRAGMA foreign_keys = ON");
     yield* sql.unsafe("PRAGMA recursive_triggers = ON");
     const [fk] = yield* sql.unsafe<{ readonly foreign_keys: number }>("PRAGMA foreign_keys");

@@ -296,6 +296,12 @@ parentPort.on("message", (request) => {
     try {
       iterator?.return();
     } catch {}
+    // A failed COMMIT (e.g. SQLITE_BUSY) leaves the transaction open; roll it back so the next BEGIN works.
+    if (db !== undefined && /^\\s*COMMIT\\b/i.test(sql)) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+    }
     // A failed iterator can report its previous SQLite error when the statement is reused.
     statements.delete(sql);
     parentPort.postMessage({ id, error: { operation, ...describe(error) } });
@@ -917,6 +923,16 @@ const make = Effect.fn("makeWithDatabase")(function* (
       executeUnprepared(sql, params, rowTransform) {
         const effect = prepare(sql).pipe(
           Effect.flatMap((statement) => runStatement(statement, params ?? [])),
+          Effect.tapError(() =>
+            /^\s*COMMIT\b/i.test(sql)
+              ? Effect.sync(() => {
+                  // A failed COMMIT (e.g. SQLITE_BUSY) leaves the transaction open; roll it back so the next BEGIN works.
+                  try {
+                    db.exec("ROLLBACK");
+                  } catch {}
+                })
+              : Effect.void,
+          ),
         );
         return rowTransform ? Effect.map(effect, rowTransform) : effect;
       },

@@ -7,7 +7,7 @@ import { num } from "./bloat.ts";
 import { linkOf } from "./context.ts";
 import { MAX_WALK_HOPS } from "./membershipCache.ts";
 import { readNativeProgress } from "./nativePlan.ts";
-import { PROGRESS_FUTURE_SKEW_MS, PROGRESS_RECENT_MS, rollupProgress } from "./progress.ts";
+import { computeNodeProgress, PROGRESS_FUTURE_SKEW_MS, PROGRESS_RECENT_MS } from "./progress.ts";
 import { routeOf } from "./roles/intake.ts";
 import { liveRoleView } from "./roles/store.ts";
 import type { QuestionRow } from "./questionStore.ts";
@@ -190,15 +190,9 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     request.progress === true
       ? yield* buildProgress({
           store,
-          threads,
           rootThreadId: request.rootThreadId,
-          members,
-          byThread,
-          children,
           picked,
           builtNodes,
-          records,
-          asked,
         })
       : null;
   const nodes =
@@ -214,28 +208,11 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
 
 const buildProgress = Effect.fn("OrchTree.progress")(function* (input: {
   readonly store: OrchStore["Service"];
-  readonly threads: Threads;
   readonly rootThreadId: string;
-  readonly members: ReadonlyArray<MemberRow>;
-  readonly byThread: ReadonlyMap<string, MemberRow>;
-  readonly children: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly picked: ReadonlyArray<string>;
   readonly builtNodes: ReadonlyArray<OpsTreeNode>;
-  readonly records: ReadonlyMap<string, string>;
-  readonly asked: ReadonlyMap<string, QuestionRow>;
 }) {
-  const {
-    store,
-    threads,
-    rootThreadId,
-    members,
-    byThread,
-    children,
-    picked,
-    builtNodes,
-    records,
-    asked,
-  } = input;
+  const { store, rootThreadId, picked, builtNodes } = input;
   const now = yield* DateTime.now;
   const recentCutoff = DateTime.subtract(now, { milliseconds: PROGRESS_RECENT_MS });
   const recentUpper = DateTime.add(now, { milliseconds: PROGRESS_FUTURE_SKEW_MS });
@@ -243,188 +220,71 @@ const buildProgress = Effect.fn("OrchTree.progress")(function* (input: {
   const recentUpperMs = DateTime.toEpochMillis(recentUpper);
   const recentSinceIso = DateTime.formatIso(recentCutoff);
   const recentUntilIso = DateTime.formatIso(recentUpper);
-  const rootOpenOwners = new Set<string>();
-  for (const todo of yield* store.todos.list(rootThreadId, true)) {
-    if (todo.ownerThreadId !== null) rootOpenOwners.add(todo.ownerThreadId);
-  }
+
   const nodeById = new Map(builtNodes.map((node) => [node.threadId as string, node] as const));
   const isRecentIso = (iso: string | null): boolean => {
     if (iso === null) return false;
     const ms = Date.parse(iso);
     return Number.isFinite(ms) && ms >= recentCutoffMs && ms <= recentUpperMs;
   };
-  const isKnownMemberLiveOrRecent = (row: MemberRow): boolean | undefined => {
-    if (asked.get(row.threadId)?.blocking === true) return true;
-    const node = nodeById.get(row.threadId);
-    if (row.endedAt !== null) {
-      if (isRecentIso(row.endedAt)) return true;
-      if (node !== undefined) {
-        return node.status === "waiting" || node.activeBackground > 0;
-      }
-      return undefined;
-    }
-    if (node !== undefined) {
-      // Legacy terminal rows without endedAt fall back to createdAt so ancient stopped nodes do not inflate root.
-      if (TERMINAL_STATUS.has(node.status) && node.activeBackground === 0) {
-        return isRecentIso(row.createdAt);
-      }
-      return true;
-    }
-    return undefined;
-  };
-  const includedRootChildren = new Set<string>();
-  const undecidedByRootChild = new Map<string, Array<MemberRow>>();
-  for (const childId of children.get(rootThreadId) ?? []) {
-    if (rootOpenOwners.has(childId)) {
-      includedRootChildren.add(childId);
-      continue;
-    }
-    const stack = [childId];
-    const seen = new Set<string>(stack);
-    const undecided: Array<MemberRow> = [];
-    let included = false;
-    while (stack.length > 0) {
-      const id = stack.pop()!;
-      const row = byThread.get(id);
-      if (row !== undefined) {
-        const verdict = isKnownMemberLiveOrRecent(row);
-        if (verdict === true) {
-          included = true;
-          break;
-        }
-        if (verdict === undefined) undecided.push(row);
-      }
-      for (const nextId of children.get(id) ?? []) {
-        if (seen.has(nextId)) continue;
-        seen.add(nextId);
-        stack.push(nextId);
-      }
-    }
-    if (included) {
-      includedRootChildren.add(childId);
-    } else if (undecided.length > 0) {
-      undecidedByRootChild.set(childId, undecided);
-    }
-  }
+  const isNodeActivelyLive = (node: OpsTreeNode | undefined): boolean =>
+    node !== undefined &&
+    (node.status === "starting" ||
+      node.status === "working" ||
+      node.status === "waiting" ||
+      node.activeBackground > 0 ||
+      isRecentIso(node.endedAt));
 
-  // Resolve unpicked candidates so eligibility does not depend on the 200-node display cut.
-  if (undecidedByRootChild.size > 0) {
-    const allUndecided = [...undecidedByRootChild.values()].flat();
-    const extraRecords = new Map(records);
-    const missingOwners = new Map<string, Array<string>>();
-    for (const row of allUndecided) {
-      if (row.endedAt !== null || row.taskId === null || extraRecords.has(row.taskId)) continue;
-      const list = missingOwners.get(row.parentThreadId) ?? [];
-      list.push(row.taskId);
-      missingOwners.set(row.parentThreadId, list);
-    }
-    yield* Effect.forEach(
-      missingOwners,
-      ([owner, taskIds]) =>
-        threads
-          .getThreadRecords(ThreadId.make(owner), ["subagents"], {
-            subagentIds: taskIds.map((task) => NodeId.make(task)),
-          })
-          .pipe(
-            Effect.map(({ subagents }) => {
-              for (const task of subagents) extraRecords.set(task.id, task.status);
-            }),
-            Effect.ignore,
-          ),
-      { concurrency: 8, discard: true },
-    );
-    const extraFacts = new Map(
-      yield* Effect.forEach(
-        allUndecided,
-        (row) =>
-          Effect.map(readShellFacts(threads, row.threadId), (f) => [row.threadId, f] as const),
-        { concurrency: 8 },
-      ),
-    );
-    for (const [rootChildId, rows] of undecidedByRootChild) {
-      const live = rows.some((row) => {
-        const facts = extraFacts.get(row.threadId) ?? null;
-        if (facts === null) return false;
-        if (row.endedAt !== null) return facts.activeBackground > 0;
-        const status = resolveNodeStatus({
-          taskStatus: row.taskId === null ? undefined : extraRecords.get(row.taskId),
-          ended: false,
-          facts,
-          openQuestion: asked.get(row.threadId) ?? null,
-        });
-        if (TERMINAL_STATUS.has(status) && facts.activeBackground === 0) {
-          return isRecentIso(row.createdAt);
-        }
-        return true;
-      });
-      if (live) includedRootChildren.add(rootChildId);
-    }
-  }
-
-  const relevantIds = new Set<string>();
-  const collectRelevant = (startId: string) => {
-    if (relevantIds.has(startId)) return;
-    const stack = [startId];
-    relevantIds.add(startId);
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      for (const childId of children.get(current) ?? []) {
-        if (current === rootThreadId && !includedRootChildren.has(childId)) continue;
-        if (relevantIds.has(childId)) continue;
-        relevantIds.add(childId);
-        stack.push(childId);
-      }
-    }
-  };
-  for (const id of picked) collectRelevant(id);
-
-  const progressIds = [...relevantIds];
-  const units = yield* store.todos.progressUnits(progressIds, {
+  const units = yield* store.todos.progressUnits(picked, {
     rootThreadId,
     recentClosedSince: recentSinceIso,
     recentClosedUntil: recentUntilIso,
   });
-  const withTodos = new Set(units.map((u) => u.threadId));
-  const rootNode = nodeById.get(rootThreadId);
+  const todoByThread = new Map(units.map((u) => [u.threadId, u] as const));
+  const pickedSet = new Set(picked);
   // Never fall back to native plans once root has t3_todos history; scope native-only roots to the list's owning run.
   const rootHasTodoHistory =
-    withTodos.has(rootThreadId) ||
-    (relevantIds.has(rootThreadId) && (yield* store.todos.hasNonDroppedTodo(rootThreadId)));
-  const rootActivelyLive =
-    rootNode !== undefined &&
-    (rootNode.status === "starting" ||
-      rootNode.status === "working" ||
-      rootNode.status === "waiting" ||
-      rootNode.activeBackground > 0 ||
-      isRecentIso(rootNode.endedAt));
+    todoByThread.has(rootThreadId) ||
+    (pickedSet.has(rootThreadId) && (yield* store.todos.hasNonDroppedTodo(rootThreadId)));
   const rootNativeScope = {
-    recentSinceMs: recentCutoffMs,
-    recentUntilMs: recentUpperMs,
-    allowRunless: rootActivelyLive,
+    minCompletedAtMs: recentCutoffMs,
+    maxCompletedAtMs: recentUpperMs,
+    allowRunless: isNodeActivelyLive(nodeById.get(rootThreadId)),
   } as const;
+
+  const nativeTargets: Array<readonly [string, Parameters<typeof readNativeProgress>[1]]> = [];
+  for (const id of picked) {
+    const todo = todoByThread.get(id);
+    if (id === rootThreadId) {
+      if (!rootHasTodoHistory) nativeTargets.push([id, rootNativeScope]);
+      continue;
+    }
+    if (todo === undefined) {
+      nativeTargets.push([id, undefined]);
+    } else if (todo.done === 0 && !todo.hasDelegated) {
+      const updatedMs =
+        todo.latestUpdatedAt === null || todo.latestUpdatedAt === undefined
+          ? Number.POSITIVE_INFINITY
+          : Date.parse(todo.latestUpdatedAt);
+      nativeTargets.push([
+        id,
+        {
+          minCompletedAtMs: Number.isFinite(updatedMs) ? updatedMs : Number.POSITIVE_INFINITY,
+          allowRunless: isNodeActivelyLive(nodeById.get(id)),
+        },
+      ]);
+    }
+  }
+
   const native = new Map(
     yield* Effect.forEach(
-      progressIds.filter(
-        (id) => !withTodos.has(id) && (id !== rootThreadId || !rootHasTodoHistory),
-      ),
-      (id) =>
-        Effect.map(
-          id === rootThreadId ? readNativeProgress(id, rootNativeScope) : readNativeProgress(id),
-          (p) => [id, p] as const,
-        ),
+      nativeTargets,
+      ([id, scope]) => Effect.map(readNativeProgress(id, scope), (p) => [id, p] as const),
       { concurrency: 8 },
     ),
   );
-  return rollupProgress({
-    rootThreadId,
-    members: members
-      .filter((row) => relevantIds.has(row.threadId))
-      .map((row) => ({
-        threadId: row.threadId,
-        parentThreadId: row.parentThreadId,
-        includeInParent:
-          row.parentThreadId === rootThreadId ? includedRootChildren.has(row.threadId) : true,
-      })),
+  return computeNodeProgress({
+    threadIds: picked,
     todoUnits: units,
     native,
   });

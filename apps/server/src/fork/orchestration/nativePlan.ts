@@ -19,9 +19,9 @@ const TERMINAL_RUN_STATUS: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
   "rolled_back",
 ]);
 
-export interface RootNativeProgressScope {
-  readonly recentSinceMs: number;
-  readonly recentUntilMs: number;
+export interface NativeProgressScope {
+  readonly minCompletedAtMs: number;
+  readonly maxCompletedAtMs?: number;
   readonly allowRunless: boolean;
 }
 
@@ -37,9 +37,9 @@ const runCompletedAtMs = (
   return null;
 };
 
-const isNativeProgressEligibleForRoot = (
+const isNativeProgressEligibleForScope = (
   entry: NativeProgressEntry,
-  scope: RootNativeProgressScope,
+  scope: NativeProgressScope,
 ): boolean => {
   if (entry.runOwned !== true) return scope.allowRunless;
   const status = entry.owningRunStatus ?? null;
@@ -48,8 +48,8 @@ const isNativeProgressEligibleForRoot = (
   const completedAtMs = entry.owningRunCompletedAtMs ?? null;
   return (
     completedAtMs !== null &&
-    completedAtMs >= scope.recentSinceMs &&
-    completedAtMs <= scope.recentUntilMs
+    completedAtMs >= scope.minCompletedAtMs &&
+    (scope.maxCompletedAtMs === undefined || completedAtMs <= scope.maxCompletedAtMs)
   );
 };
 
@@ -187,14 +187,14 @@ const readNativeProgressUncached = Effect.fn("OrchNativePlan.read")(function* (t
 /** Cached in nativeProgressCache; never fails (a failed read returns null and is not cached). */
 export const readNativeProgress = (
   threadId: string,
-  rootScope?: RootNativeProgressScope,
+  scope?: NativeProgressScope,
 ): Effect.Effect<UnitCount | null, never, ThreadManagementService.ThreadManagementService> =>
   nativeProgressCache
     .get(threadId, readNativeProgressUncached(threadId), () => true)
     .pipe(
       Effect.map((entry): UnitCount | null => {
         if (entry === null) return null;
-        if (rootScope !== undefined && !isNativeProgressEligibleForRoot(entry, rootScope)) {
+        if (scope !== undefined && !isNativeProgressEligibleForScope(entry, scope)) {
           return null;
         }
         return { done: entry.done, total: entry.total };

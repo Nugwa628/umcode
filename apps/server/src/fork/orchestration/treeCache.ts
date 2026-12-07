@@ -18,9 +18,10 @@ export interface NativeProgressEntry extends UnitCount {
 
 export interface TodoUnits {
   readonly threadId: string;
-  readonly ownerThreadId: string | null;
   readonly done: number;
   readonly total: number;
+  readonly hasDelegated?: boolean;
+  readonly latestUpdatedAt?: string | null;
 }
 
 export interface ThreadCache<V> {

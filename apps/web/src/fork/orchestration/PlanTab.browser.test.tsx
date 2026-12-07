@@ -1,7 +1,7 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
@@ -916,6 +916,208 @@ describe("PlanTab DAG default and v10 plan surfaces", () => {
       "ready",
     );
     expect(localStorage.getItem("umcode:orch:plan-view")).toContain("tree");
+  });
+
+  it("isolates Ctrl+wheel zoom, pans when dragging a DAG node, and preserves node clicks and keyboard activation", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("a", { status: "done", doneVia: "report", sortKey: 1 }),
+        node("b", { status: "pending", sortKey: 2 }),
+        node("c", { status: "pending", sortKey: 3 }),
+        node("d", { status: "pending", sortKey: 4 }),
+      ],
+      edges: [
+        { nodeId: "b", dependsOn: "a" },
+        { nodeId: "c", dependsOn: "b" },
+        { nodeId: "d", dependsOn: "c" },
+      ],
+    });
+    using _stub = installStub(plan);
+    await page.viewport(900, 700);
+    await using _screen = await mountPlan(nextThread("dag-canvas-usability"));
+
+    await expect.element(page.getByRole("img", { name: "Plan dependency graph" })).toBeVisible();
+    const viewport = document.querySelector<HTMLElement>("[data-node-graph-viewport]")!;
+    const canvas = document.querySelector<HTMLElement>("[data-node-graph]")!;
+    const readout = page.getByRole("button", { name: "Reset zoom to 100%" });
+
+    // Plain wheel is not prevented (native scroll / page scroll chaining stays intact).
+    const plainWheel = new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaY: 40,
+    });
+    viewport.dispatchEvent(plainWheel);
+    expect(plainWheel.defaultPrevented).toBe(false);
+
+    // Ctrl+wheel zooms only the DAG canvas and does not bubble out.
+    let outerWheelCount = 0;
+    const outer = canvas.parentElement!;
+    const onOuterWheel = () => {
+      outerWheelCount += 1;
+    };
+    outer.addEventListener("wheel", onOuterWheel);
+    try {
+      await userEvent.click(readout);
+      await expect.poll(() => readout.element().textContent).toBe("100%");
+      const vpRect = viewport.getBoundingClientRect();
+      const ctrlWheel = new WheelEvent("wheel", {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        deltaY: -100,
+        clientX: vpRect.left + 80,
+        clientY: vpRect.top + 80,
+      });
+      viewport.dispatchEvent(ctrlWheel);
+      expect(ctrlWheel.defaultPrevented).toBe(true);
+      expect(outerWheelCount).toBe(0);
+      await expect
+        .poll(() => Number.parseInt(readout.element().textContent ?? "0", 10))
+        .toBeGreaterThan(100);
+    } finally {
+      outer.removeEventListener("wheel", onOuterWheel);
+    }
+
+    // Zoom to max (200%) so horizontal pan is guaranteed, then drag starting on node "b".
+    const zoomIn = page.getByRole("button", { name: "Zoom in" });
+    while (!(zoomIn.element() as HTMLButtonElement).disabled) {
+      await userEvent.click(zoomIn);
+    }
+    await expect.poll(() => viewport.scrollWidth > viewport.clientWidth).toBe(true);
+    viewport.scrollLeft = 60;
+    const beforeScrollLeft = viewport.scrollLeft;
+
+    const nodeB = document.querySelector<SVGGElement>('[data-umcode-plan-dag-node="b"]')!;
+    const nodeRect = nodeB.getBoundingClientRect();
+    const startX = Math.round(nodeRect.left + 20);
+    const startY = Math.round(nodeRect.top + 20);
+
+    await act(async () => {
+      nodeB.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          pointerId: 21,
+          pointerType: "mouse",
+          clientX: startX,
+          clientY: startY,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          pointerId: 21,
+          pointerType: "mouse",
+          clientX: startX - 24,
+          clientY: startY,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          pointerId: 21,
+          pointerType: "mouse",
+          clientX: startX - 24,
+          clientY: startY,
+        }),
+      );
+      nodeB.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+    });
+
+    expect(viewport.scrollLeft).toBeGreaterThan(beforeScrollLeft);
+    expect(document.querySelector('[data-umcode-plan-drawer="b"]')).toBeNull();
+
+    // Keyboard activation (Enter) on the focused SVG node still opens its drawer immediately.
+    await act(async () => {
+      nodeB.focus();
+      nodeB.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.querySelector('[data-umcode-plan-drawer="b"]')).not.toBeNull();
+
+    // A normal click on another node also opens its drawer cleanly.
+    await clickDagNode("c");
+    expect(document.querySelector('[data-umcode-plan-drawer="c"]')).not.toBeNull();
+  });
+
+  it("holds DAG orientation steady across the 480px hysteresis band", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("a", { status: "done", doneVia: "report", sortKey: 1 }),
+        node("b", { status: "pending", sortKey: 2 }),
+      ],
+      edges: [{ nodeId: "b", dependsOn: "a" }],
+    });
+    using _stub = installStub(plan);
+    const rootRef = ref(nextThread("dag-hysteresis"));
+    await page.viewport(800, 700);
+    const host = document.createElement("div");
+    host.style.width = "600px";
+    document.body.append(host);
+    try {
+      await using _screen = await render(
+        <PlanTab shown={rootRef} panelRef={rootRef} root={rootRef} />,
+        { container: host },
+      );
+
+      const svg = () =>
+        host.querySelector<SVGSVGElement>('svg[aria-label="Plan dependency graph"]');
+      const measuredContainer = () =>
+        svg()!.closest<HTMLElement>("[data-node-graph]")!.parentElement!;
+
+      await expect.poll(() => svg()?.getAttribute("data-orientation")).toBe("horizontal");
+
+      const resizeAndAwaitObserver = async (
+        targetHostWidth: number,
+        predicate: (measuredWidth: number) => boolean,
+      ) => {
+        const container = measuredContainer();
+        await new Promise<void>((resolve) => {
+          const observer = new ResizeObserver(() => {
+            if (predicate(container.getBoundingClientRect().width)) {
+              observer.disconnect();
+              resolve();
+            }
+          });
+          observer.observe(container);
+          host.style.width = `${targetHostWidth}px`;
+        });
+        await act(async () => undefined);
+      };
+
+      const chrome = 600 - measuredContainer().getBoundingClientRect().width;
+
+      // Narrow the observed DAG container explicitly inside [456, 479] (the hysteresis band).
+      await resizeAndAwaitObserver(Math.round(468 + chrome), (w) => w >= 456 && w < 480);
+      const bandWidthFromHorizontal = measuredContainer().getBoundingClientRect().width;
+      expect(bandWidthFromHorizontal).toBeGreaterThanOrEqual(456);
+      expect(bandWidthFromHorizontal).toBeLessThan(480);
+      expect(svg()?.getAttribute("data-orientation")).toBe("horizontal");
+
+      // Narrow below 456px to cross the lower hysteresis edge into vertical orientation.
+      await resizeAndAwaitObserver(Math.round(440 + chrome), (w) => w < 456);
+      await expect.poll(() => svg()?.getAttribute("data-orientation")).toBe("vertical");
+
+      // Widen back into [456, 479] from vertical: stays vertical until >= 480px.
+      await resizeAndAwaitObserver(Math.round(468 + chrome), (w) => w >= 456 && w < 480);
+      const bandWidthFromVertical = measuredContainer().getBoundingClientRect().width;
+      expect(bandWidthFromVertical).toBeGreaterThanOrEqual(456);
+      expect(bandWidthFromVertical).toBeLessThan(480);
+      expect(svg()?.getAttribute("data-orientation")).toBe("vertical");
+
+      // Widen to >= 480px: switches back to horizontal.
+      await resizeAndAwaitObserver(Math.round(496 + chrome), (w) => w >= 480);
+      await expect.poll(() => svg()?.getAttribute("data-orientation")).toBe("horizontal");
+    } finally {
+      host.remove();
+    }
   });
 
   it("renders an old-server view without v10 fields exactly as before", async () => {

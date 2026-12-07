@@ -120,14 +120,3 @@ export function layoutAgentTree(
     edges,
   };
 }
-
-/** The scale that shows the whole tree in the viewport, never above 100%. */
-export function fitScale(
-  layout: Pick<AgentTreeLayout, "width" | "height">,
-  viewport: { readonly width: number; readonly height: number },
-): number {
-  if (layout.width <= 0 || layout.height <= 0 || viewport.width <= 0 || viewport.height <= 0) {
-    return 1;
-  }
-  return Math.min(1, viewport.width / layout.width, viewport.height / layout.height);
-}

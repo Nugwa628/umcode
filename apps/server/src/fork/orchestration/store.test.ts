@@ -24,6 +24,7 @@ import { QUESTION_MIGRATION } from "./questionStore.ts";
 import {
   KNOWN_VERSION,
   layerFile,
+  layerFromSql,
   layerMemory,
   OrchConflict,
   OrchStale,
@@ -1751,4 +1752,28 @@ it.effect("checks the revision when a seeded default is edited", () =>
       });
     }),
   ),
+);
+
+it.effect("opens file-backed orchestration.sqlite in WAL mode with busy_timeout", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "fork-orch-wal-" });
+    const filename = path.join(directory, "orchestration.sqlite");
+
+    const settings = yield* Effect.gen(function* () {
+      yield* OrchStore;
+      const sql = yield* SqlClient.SqlClient;
+      const [mode] = yield* sql.unsafe<{ readonly journal_mode: string }>("PRAGMA journal_mode");
+      const [timeout] = yield* sql.unsafe<{ readonly timeout: number }>("PRAGMA busy_timeout");
+      return {
+        journalMode: mode?.journal_mode?.toLowerCase(),
+        busyTimeout: timeout?.timeout,
+      };
+    }).pipe(
+      Effect.provide(Layer.provideMerge(layerFromSql(), NodeSqliteClient.layer({ filename }))),
+    );
+
+    expect(settings).toEqual({ journalMode: "wal", busyTimeout: 5000 });
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

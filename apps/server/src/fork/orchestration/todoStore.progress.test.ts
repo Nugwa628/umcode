@@ -94,7 +94,15 @@ it.effect("counts plain todos with empty checklists as 0/1 when open and 1/1 whe
       yield* store.todos.write(makeTodo("thread-a", "t3", { status: "done" }));
 
       const rows = yield* store.todos.progressUnits(["thread-a"]);
-      expect(rows).toEqual([{ threadId: "thread-a", ownerThreadId: null, done: 1, total: 3 }]);
+      expect(rows).toEqual([
+        {
+          threadId: "thread-a",
+          done: 1,
+          total: 3,
+          hasDelegated: false,
+          latestUpdatedAt: NOW,
+        },
+      ]);
     }),
   ),
 );
@@ -128,25 +136,28 @@ it.effect("counts checklist items for open todos and marks done todos fully comp
       const byThread = new Map(rows.map((r) => [r.threadId, r]));
       expect(byThread.get("thread-open")).toEqual({
         threadId: "thread-open",
-        ownerThreadId: null,
         done: 2,
         total: 3,
+        hasDelegated: false,
+        latestUpdatedAt: NOW,
       });
       expect(byThread.get("thread-done")).toEqual({
         threadId: "thread-done",
-        ownerThreadId: null,
         done: 3,
         total: 3,
+        hasDelegated: false,
+        latestUpdatedAt: NOW,
       });
     }),
   ),
 );
 
-it.effect("groups by (threadId, ownerThreadId) across multiple threads in one batch call", () =>
+it.effect("aggregates per threadId with hasDelegated and latestUpdatedAt in one batch call", () =>
   inMemory(
     Effect.gen(function* () {
       const store = yield* OrchStore;
-      // thread-1: unassigned (1/2), child-a (2/4), child-b (1/1)
+      const later = "2026-12-05T12:05:00.000Z";
+      // thread-1: unassigned (1/2) + child-a (2/4) + child-b (1/1) = 4/7, delegated
       yield* store.todos.write(makeTodo("thread-1", "t1", { status: "done", ownerThreadId: null }));
       yield* store.todos.write(
         makeTodo("thread-1", "t2", { status: "pending", ownerThreadId: null }),
@@ -155,6 +166,7 @@ it.effect("groups by (threadId, ownerThreadId) across multiple threads in one ba
         makeTodo("thread-1", "t3", {
           status: "in_progress",
           ownerThreadId: "child-a",
+          updatedAt: later,
           checklist: [
             { id: "c1", text: "a1", done: true },
             { id: "c2", text: "a2", done: false },
@@ -173,19 +185,9 @@ it.effect("groups by (threadId, ownerThreadId) across multiple threads in one ba
         makeTodo("thread-1", "t6", { status: "dropped", ownerThreadId: "child-b" }),
       );
 
-      // thread-2: unassigned (0/1), child-a (2/2)
+      // thread-2: unassigned only (0/1)
       yield* store.todos.write(
         makeTodo("thread-2", "t1", { status: "pending", ownerThreadId: null }),
-      );
-      yield* store.todos.write(
-        makeTodo("thread-2", "t2", {
-          status: "done",
-          ownerThreadId: "child-a",
-          checklist: [
-            { id: "c1", text: "b1", done: false },
-            { id: "c2", text: "b2", done: false },
-          ],
-        }),
       );
 
       // thread-other: not requested, should not appear
@@ -194,17 +196,22 @@ it.effect("groups by (threadId, ownerThreadId) across multiple threads in one ba
       );
 
       const rows = yield* store.todos.progressUnits(["thread-1", "thread-2", "thread-empty"]);
-      const sorted = [...rows].sort((a, b) =>
-        `${a.threadId}:${a.ownerThreadId ?? ""}`.localeCompare(
-          `${b.threadId}:${b.ownerThreadId ?? ""}`,
-        ),
-      );
+      const sorted = [...rows].sort((a, b) => a.threadId.localeCompare(b.threadId));
       expect(sorted).toEqual([
-        { threadId: "thread-1", ownerThreadId: null, done: 1, total: 2 },
-        { threadId: "thread-1", ownerThreadId: "child-a", done: 2, total: 4 },
-        { threadId: "thread-1", ownerThreadId: "child-b", done: 1, total: 1 },
-        { threadId: "thread-2", ownerThreadId: null, done: 0, total: 1 },
-        { threadId: "thread-2", ownerThreadId: "child-a", done: 2, total: 2 },
+        {
+          threadId: "thread-1",
+          done: 4,
+          total: 7,
+          hasDelegated: true,
+          latestUpdatedAt: later,
+        },
+        {
+          threadId: "thread-2",
+          done: 0,
+          total: 1,
+          hasDelegated: false,
+          latestUpdatedAt: NOW,
+        },
       ]);
     }),
   ),
@@ -247,24 +254,27 @@ it.effect(
         const byThread = new Map(scoped.map((r) => [r.threadId, r]));
         expect(byThread.get("root")).toEqual({
           threadId: "root",
-          ownerThreadId: null,
           done: 1,
           total: 2,
+          hasDelegated: false,
+          latestUpdatedAt: NOW,
         });
         expect(byThread.get("lead")).toEqual({
           threadId: "lead",
-          ownerThreadId: null,
           done: 1,
           total: 2,
+          hasDelegated: false,
+          latestUpdatedAt: NOW,
         });
 
         const unscoped = yield* store.todos.progressUnits(["root", "lead"]);
         const unscopedByThread = new Map(unscoped.map((r) => [r.threadId, r]));
         expect(unscopedByThread.get("root")).toEqual({
           threadId: "root",
-          ownerThreadId: null,
           done: 3,
           total: 4,
+          hasDelegated: false,
+          latestUpdatedAt: NOW,
         });
       }),
     ),
@@ -301,7 +311,15 @@ it.effect("enforces exact 60s lower bound, upper future bound, and hasNonDropped
         recentClosedSince: cutoff,
         recentClosedUntil: until,
       });
-      expect(rows).toEqual([{ threadId: "root", ownerThreadId: null, done: 1, total: 1 }]);
+      expect(rows).toEqual([
+        {
+          threadId: "root",
+          done: 1,
+          total: 1,
+          hasDelegated: false,
+          latestUpdatedAt: NOW,
+        },
+      ]);
     }),
   ),
 );

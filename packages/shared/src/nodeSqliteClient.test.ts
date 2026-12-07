@@ -1048,3 +1048,43 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
     }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect.each([false, true] as const)(
+  "rolls back an open transaction when COMMIT fails with SQLITE_BUSY (writerWorker=%s)",
+  (writerWorker) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-commit-busy-" });
+      const filename = path.join(directory, "state.sqlite");
+      const reader = yield* Effect.acquireRelease(
+        Effect.sync(() => new NodeSqlite.DatabaseSync(filename)),
+        (db) =>
+          Effect.sync(() => {
+            if (db.isTransaction) db.exec("ROLLBACK");
+            db.close();
+          }),
+      );
+      reader.exec("PRAGMA journal_mode = DELETE; CREATE TABLE items(name TEXT NOT NULL)");
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql.unsafe("PRAGMA busy_timeout = 0");
+
+        // Hold a SHARED lock on a rollback-journal DB so BEGIN IMMEDIATE succeeds and COMMIT hits SQLITE_BUSY.
+        reader.exec("BEGIN");
+        reader.prepare("SELECT COUNT(*) FROM items").get();
+
+        const failure = yield* Effect.flip(
+          sql.withTransaction(sql`INSERT INTO items VALUES ('blocked')`),
+        );
+        assert.equal(failure.reason._tag, "LockTimeoutError");
+
+        reader.exec("COMMIT");
+
+        // Without rolling back on failed COMMIT, the next transaction fails with "cannot start a transaction within a transaction".
+        yield* sql.withTransaction(sql`INSERT INTO items VALUES ('recovered')`);
+        assert.deepEqual(yield* sql`SELECT name FROM items`.values, [["recovered"]]);
+      }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker })));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

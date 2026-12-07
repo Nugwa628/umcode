@@ -834,10 +834,112 @@ describe("OrchestratorWorkspace", () => {
     await expect.poll(() => readout.element().textContent).toBe("100%");
     await userEvent.click(page.getByRole("button", { name: "Zoom in" }));
     await expect.poll(() => readout.element().textContent).toBe("120%");
-    await userEvent.click(page.getByRole("button", { name: "Fit tree to view" }));
+    await userEvent.click(page.getByRole("button", { name: "Fit to view" }));
     await expect
       .poll(() => Number.parseInt(readout.element().textContent ?? "0", 10))
       .toBeLessThanOrEqual(100);
+  });
+
+  it("pans without opening an agent when dragging a tree card and isolates Ctrl+wheel zoom", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = stub.tree.map((entry) =>
+      (entry as { threadId: string }).threadId === `${rootId}-worker-1`
+        ? { ...entry, status: "working" }
+        : entry,
+    );
+    localStorage.clear();
+    await page.viewport(900, 700);
+    await using _screen = await render(workspace(rootId));
+
+    const nodeCard = () =>
+      document.querySelector<HTMLElement>(`[data-umcode-tree-node="${rootId}-lead-1"]`);
+    await expect.poll(nodeCard).not.toBeNull();
+
+    const viewport = document.querySelector<HTMLElement>("[data-node-graph-viewport]")!;
+    const canvas = document.querySelector<HTMLElement>("[data-node-graph]")!;
+    const readout = page.getByRole("button", { name: "Reset zoom to 100%" });
+
+    // Zoom to max (200%) so the tree definitely overflows horizontally.
+    const zoomIn = page.getByRole("button", { name: "Zoom in" });
+    while (!(zoomIn.element() as HTMLButtonElement).disabled) {
+      await userEvent.click(zoomIn);
+    }
+    await expect.poll(() => viewport.scrollWidth > viewport.clientWidth).toBe(true);
+    viewport.scrollLeft = 80;
+    const beforeScrollLeft = viewport.scrollLeft;
+
+    const card = nodeCard()!;
+    const rect = card.getBoundingClientRect();
+    const startX = Math.round(rect.left + 20);
+    const startY = Math.round(rect.top + 20);
+    card.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 11,
+        pointerType: "mouse",
+        clientX: startX,
+        clientY: startY,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 11,
+        pointerType: "mouse",
+        clientX: startX - 24,
+        clientY: startY,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 11,
+        pointerType: "mouse",
+        clientX: startX - 24,
+        clientY: startY,
+      }),
+    );
+    card.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+
+    expect(viewport.scrollLeft).toBeGreaterThan(beforeScrollLeft);
+    expect(document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-1"]`)).toBeNull();
+    expect(window.getSelection()?.toString() ?? "").toBe("");
+
+    // Reset to 100%, then verify Ctrl+wheel zooms only the canvas and does not bubble outside.
+    await userEvent.click(readout);
+    await expect.poll(() => readout.element().textContent).toBe("100%");
+
+    let outerWheelCount = 0;
+    const outer = canvas.parentElement!;
+    const onOuterWheel = () => {
+      outerWheelCount += 1;
+    };
+    outer.addEventListener("wheel", onOuterWheel);
+    try {
+      const wheelEvent = new WheelEvent("wheel", {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        deltaY: -100,
+        clientX: startX,
+        clientY: startY,
+      });
+      viewport.dispatchEvent(wheelEvent);
+      expect(wheelEvent.defaultPrevented).toBe(true);
+      expect(outerWheelCount).toBe(0);
+      await expect
+        .poll(() => Number.parseInt(readout.element().textContent ?? "0", 10))
+        .toBeGreaterThan(100);
+    } finally {
+      outer.removeEventListener("wheel", onOuterWheel);
+    }
   });
 
   it("opens an agent's chat with Back to Tree, splits panes and returns to the Tree", async () => {

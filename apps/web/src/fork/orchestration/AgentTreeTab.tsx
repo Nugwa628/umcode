@@ -8,14 +8,11 @@ import {
   NetworkIcon,
   PinIcon,
   PlayIcon,
-  ScanIcon,
   SearchIcon,
   SquareIcon,
   XIcon,
-  ZoomInIcon,
-  ZoomOutIcon,
 } from "lucide-react";
-import { type PointerEvent, useRef, useState } from "react";
+import { useState } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -23,18 +20,11 @@ import { Input } from "~/components/ui/input";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { toastManager } from "~/components/ui/toast";
 import { useDeadlinePassed } from "~/hooks/useDeadline";
-import { useStableCallback } from "~/hooks/useStableCallback";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { threadEnvironment } from "~/state/threads";
-import { observeResize } from "~/lib/observeResize";
 import { cn, randomUUID } from "~/lib/utils";
 import { useEnvironmentScope } from "~/state/session";
-import {
-  AGENT_NODE_WIDTH,
-  fitScale,
-  layoutAgentTree,
-  type PositionedAgentNode,
-} from "./agentTreeLayout";
+import { AGENT_NODE_WIDTH, layoutAgentTree, type PositionedAgentNode } from "./agentTreeLayout";
 import { cancelAgentNow, resumeMemberNow } from "./clientAtoms";
 import {
   formatRelativeTime,
@@ -44,6 +34,7 @@ import {
   needsAttentionTreeNode,
 } from "./deckState";
 import { flagLabel } from "./holds";
+import { NodeGraphCanvas } from "./NodeGraphCanvas";
 import { NodeProgress } from "./NodeProgress";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
 import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
@@ -90,11 +81,8 @@ const STATUS_VARIANT: Record<
   interrupted: "warning",
 };
 
-const ZOOM = { min: 0.4, max: 1.5, step: 1.2 } as const;
 const EMPTY_NOTE_WIDTH = 264;
 const EMPTY_NOTE_GAP = 32;
-
-const clampZoom = (value: number) => Math.min(ZOOM.max, Math.max(ZOOM.min, value));
 
 export function AgentTreeTab({
   root,
@@ -127,16 +115,6 @@ export function AgentTreeTab({
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [stopping, setStopping] = useState<ReadonlySet<string>>(() => new Set());
   const [resuming, setResuming] = useState<ReadonlySet<string>>(() => new Set());
-  const [zoom, setZoom] = useState<"fit" | number>("fit");
-  const [viewport, setViewport] = useState({ width: 0, height: 0 });
-  const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
-
-  const attachViewport = useStableCallback((node: HTMLDivElement | null) => {
-    if (node === null) return undefined;
-    const measure = () => setViewport({ width: node.clientWidth, height: node.clientHeight });
-    measure();
-    return observeResize(node, measure);
-  });
 
   const toggle = (set: ReadonlySet<string>, key: string) => {
     const next = new Set(set);
@@ -183,10 +161,6 @@ export function AgentTreeTab({
   const rootPlaced = placedByKey.get(root.threadId);
   const noteGap = showNote ? EMPTY_NOTE_WIDTH + EMPTY_NOTE_GAP : 0;
   const contentWidth = layout.width + noteGap;
-  const scale =
-    zoom === "fit"
-      ? Math.max(ZOOM.min, fitScale({ width: contentWidth, height: layout.height }, viewport))
-      : zoom;
   const titles = new Map(tree.map((node) => [node.threadId as string, node.title]));
   const titleOf = (threadId: string) => titles.get(threadId) ?? "Agent";
 
@@ -254,26 +228,6 @@ export function AgentTreeTab({
       });
     });
 
-  const startPan = (event: PointerEvent<HTMLDivElement>) => {
-    const onControl = (event.target as Element).closest(
-      "[data-umcode-tree-node], [data-umcode-tree-empty]",
-    );
-    if (event.button !== 0 || onControl !== null) return;
-    const { scrollLeft, scrollTop } = event.currentTarget;
-    pan.current = { x: event.clientX, y: event.clientY, left: scrollLeft, top: scrollTop };
-    event.currentTarget.setPointerCapture(event.pointerId);
-  };
-  const movePan = (event: PointerEvent<HTMLDivElement>) => {
-    const start = pan.current;
-    if (start === null) return;
-    event.currentTarget.scrollLeft = start.left - (event.clientX - start.x);
-    event.currentTarget.scrollTop = start.top - (event.clientY - start.y);
-  };
-  const endPan = () => {
-    pan.current = null;
-  };
-
-  const zoomBy = (factor: number) => setZoom(clampZoom(scale * factor));
   const pillCount = (id: AgentTreeFilter) =>
     id === "active"
       ? view.totals.active + view.totals.stopped
@@ -342,167 +296,90 @@ export function AgentTreeTab({
             Open panes ({openPaneCount})
           </Button>
         ) : null}
-
-        <div className="flex items-center gap-0.5" role="group" aria-label="Zoom">
-          <SharedTooltipTrigger
-            render={
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label="Zoom out"
-                disabled={scale <= ZOOM.min}
-                onClick={() => zoomBy(1 / ZOOM.step)}
-              />
-            }
-            side="bottom"
-            label="Zoom out"
-          >
-            <ZoomOutIcon className="size-3.5" />
-          </SharedTooltipTrigger>
-          <button
-            type="button"
-            aria-label="Reset zoom to 100%"
-            className="min-w-9 rounded px-1 text-center font-mono text-2xs text-muted-foreground tabular-nums hover:text-foreground"
-            onClick={() => setZoom(1)}
-          >
-            {Math.round(scale * 100)}%
-          </button>
-          <SharedTooltipTrigger
-            render={
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label="Zoom in"
-                disabled={scale >= ZOOM.max}
-                onClick={() => zoomBy(ZOOM.step)}
-              />
-            }
-            side="bottom"
-            label="Zoom in"
-          >
-            <ZoomInIcon className="size-3.5" />
-          </SharedTooltipTrigger>
-          <SharedTooltipTrigger
-            render={
-              <Button
-                size="icon-xs"
-                variant={zoom === "fit" ? "secondary" : "ghost"}
-                aria-label="Fit tree to view"
-                onClick={() => setZoom("fit")}
-              />
-            }
-            side="bottom"
-            label="Fit to view"
-          >
-            <ScanIcon className="size-3.5" />
-          </SharedTooltipTrigger>
-        </div>
       </div>
 
-      <div
-        ref={attachViewport}
-        data-umcode-tree-canvas
-        className="relative min-h-0 flex-1 cursor-grab touch-none overflow-auto bg-muted/20 active:cursor-grabbing"
-        onPointerDown={startPan}
-        onPointerMove={movePan}
-        onPointerUp={endPan}
-        onPointerCancel={endPan}
-        onLostPointerCapture={endPan}
-      >
-        {view.root === null ? (
+      {view.root === null ? (
+        <div className="min-h-0 flex-1 bg-muted/20">
           <p role="status" className="p-6 text-center text-xs text-muted-foreground">
             Loading the agent tree…
           </p>
-        ) : (
-          <div
-            style={{ width: contentWidth * scale, height: layout.height * scale }}
-            className="relative"
+        </div>
+      ) : (
+        <NodeGraphCanvas
+          label="Agent tree canvas"
+          resetKey={root.threadId}
+          content={{ width: contentWidth, height: layout.height }}
+        >
+          <svg
+            aria-hidden
+            width={layout.width}
+            height={layout.height}
+            viewBox={`0 0 ${layout.width} ${layout.height}`}
+            className="pointer-events-none absolute top-0 left-0 max-w-none overflow-visible"
           >
-            <div
-              className="absolute top-0 left-0"
-              style={{
-                width: contentWidth,
-                height: layout.height,
-                transform: `scale(${scale})`,
-                transformOrigin: "0 0",
-              }}
-            >
-              <svg
-                aria-hidden
-                width={layout.width}
-                height={layout.height}
-                viewBox={`0 0 ${layout.width} ${layout.height}`}
-                className="pointer-events-none absolute top-0 left-0 max-w-none overflow-visible"
-              >
-                {layout.edges.map((edge) => {
-                  const child = placedByKey.get(edge.to)?.view;
-                  const live = child?.kind === "thread" && isActiveTreeNode(child.node);
-                  const done = child?.kind === "thread" && child.node.status === "completed";
-                  return (
-                    <path
-                      key={edge.id}
-                      d={edge.path}
-                      fill="none"
-                      strokeWidth={live ? 2 : 1.5}
-                      strokeLinecap="round"
-                      stroke={
-                        live
-                          ? "var(--umcode-orch-accent)"
-                          : done
-                            ? "var(--success)"
-                            : "var(--border)"
-                      }
-                      data-umcode-tree-edge={edge.id}
-                    />
-                  );
-                })}
-              </svg>
-
-              {layout.nodes.map((placed) => (
-                <AgentNodeCard
-                  key={placed.key}
-                  placed={placed}
-                  rootThreadId={root.threadId}
-                  tree={tree}
-                  titleOf={titleOf}
-                  filter={filter}
-                  searching={searching}
-                  expanded={expanded}
-                  canOperate={canOperate}
-                  stopping={stopping}
-                  resuming={resuming}
-                  onOpen={(threadId) =>
-                    threadId === root.threadId ? onOpenCoordinator() : onOpenAgent(threadId)
+            {layout.edges.map((edge) => {
+              const child = placedByKey.get(edge.to)?.view;
+              const live = child?.kind === "thread" && isActiveTreeNode(child.node);
+              const done = child?.kind === "thread" && child.node.status === "completed";
+              return (
+                <path
+                  key={edge.id}
+                  d={edge.path}
+                  fill="none"
+                  strokeWidth={live ? 2 : 1.5}
+                  strokeLinecap="round"
+                  stroke={
+                    live ? "var(--umcode-orch-accent)" : done ? "var(--success)" : "var(--border)"
                   }
-                  onToggleCollapse={(key) => setCollapsed((current) => toggle(current, key))}
-                  onToggleHistory={(key) => setExpanded((current) => toggle(current, key))}
-                  onStop={(node) => void stop(node)}
-                  onResume={(node) => void resume(node)}
-                  onAddSplit={onAddSplit}
-                  onOpenScripts={onOpenScripts}
-                  onFocusAsker={onFocusAsker}
+                  data-umcode-tree-edge={edge.id}
                 />
-              ))}
+              );
+            })}
+          </svg>
 
-              {showNote && liveRoot !== null ? (
-                <EmptyNote
-                  left={(rootPlaced?.x ?? 0) + AGENT_NODE_WIDTH + EMPTY_NOTE_GAP}
-                  top={(rootPlaced?.y ?? 0) + (rootPlaced?.height ?? 0) / 2}
-                  total={view.totals.all}
-                  searching={searching}
-                  query={query.trim()}
-                  filter={filter}
-                  onShowHistory={() => {
-                    setQuery("");
-                    setFilter("all");
-                  }}
-                  onClearSearch={() => setQuery("")}
-                />
-              ) : null}
-            </div>
-          </div>
-        )}
-      </div>
+          {layout.nodes.map((placed) => (
+            <AgentNodeCard
+              key={placed.key}
+              placed={placed}
+              rootThreadId={root.threadId}
+              tree={tree}
+              titleOf={titleOf}
+              filter={filter}
+              searching={searching}
+              expanded={expanded}
+              canOperate={canOperate}
+              stopping={stopping}
+              resuming={resuming}
+              onOpen={(threadId) =>
+                threadId === root.threadId ? onOpenCoordinator() : onOpenAgent(threadId)
+              }
+              onToggleCollapse={(key) => setCollapsed((current) => toggle(current, key))}
+              onToggleHistory={(key) => setExpanded((current) => toggle(current, key))}
+              onStop={(node) => void stop(node)}
+              onResume={(node) => void resume(node)}
+              onAddSplit={onAddSplit}
+              onOpenScripts={onOpenScripts}
+              onFocusAsker={onFocusAsker}
+            />
+          ))}
+
+          {showNote && liveRoot !== null ? (
+            <EmptyNote
+              left={(rootPlaced?.x ?? 0) + AGENT_NODE_WIDTH + EMPTY_NOTE_GAP}
+              top={(rootPlaced?.y ?? 0) + (rootPlaced?.height ?? 0) / 2}
+              total={view.totals.all}
+              searching={searching}
+              query={query.trim()}
+              filter={filter}
+              onShowHistory={() => {
+                setQuery("");
+                setFilter("all");
+              }}
+              onClearSearch={() => setQuery("")}
+            />
+          ) : null}
+        </NodeGraphCanvas>
+      )}
     </div>
   );
 }
@@ -530,6 +407,7 @@ function EmptyNote({
     <div
       role="status"
       data-umcode-tree-empty
+      data-node-graph-node=""
       className="absolute flex -translate-y-1/2 flex-col items-start gap-1.5 rounded-lg border border-dashed border-border bg-background/70 px-3 py-2.5 text-xs"
       style={{ left, top, width: EMPTY_NOTE_WIDTH }}
     >
@@ -630,6 +508,7 @@ function AgentNodeCard({
       <article
         data-umcode-tree-node={view.key}
         data-umcode-tree-script={view.scriptRunId}
+        data-node-graph-node=""
         className="absolute flex cursor-pointer flex-col justify-center gap-1 rounded-lg border border-dashed border-border bg-card/80 px-2 py-1.5 hover:border-solid hover:bg-card"
         style={style}
         onClick={(event) => {
@@ -680,6 +559,7 @@ function AgentNodeCard({
     <article
       data-umcode-tree-node={node.threadId}
       data-umcode-tree-root={isRoot ? "" : undefined}
+      data-node-graph-node=""
       data-status={node.status}
       className={cn(
         "absolute flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-card text-card-foreground shadow-xs/5 transition-colors hover:bg-accent/30",

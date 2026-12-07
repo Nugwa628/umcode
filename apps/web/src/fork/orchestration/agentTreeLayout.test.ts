@@ -4,7 +4,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   AGENT_NODE_HEIGHT,
   AGENT_NODE_WIDTH,
-  fitScale,
   layoutAgentTree,
   SCRIPT_NODE_HEIGHT,
 } from "./agentTreeLayout";
@@ -135,18 +134,5 @@ describe("layoutAgentTree", () => {
     expect(layout.nodes).toHaveLength(1);
     expect(layout.edges).toEqual([]);
     expect(layout.height).toBeGreaterThanOrEqual(AGENT_NODE_HEIGHT);
-  });
-});
-
-describe("fitScale", () => {
-  it("shrinks to fit the viewport but never grows past 100%", () => {
-    expect(fitScale({ width: 1000, height: 400 }, { width: 500, height: 800 })).toBe(0.5);
-    expect(fitScale({ width: 1000, height: 400 }, { width: 2000, height: 200 })).toBe(0.5);
-    expect(fitScale({ width: 400, height: 200 }, { width: 2000, height: 2000 })).toBe(1);
-  });
-
-  it("falls back to 100% for an unmeasured viewport or empty layout", () => {
-    expect(fitScale({ width: 400, height: 200 }, { width: 0, height: 0 })).toBe(1);
-    expect(fitScale({ width: 0, height: 0 }, { width: 500, height: 500 })).toBe(1);
   });
 });
