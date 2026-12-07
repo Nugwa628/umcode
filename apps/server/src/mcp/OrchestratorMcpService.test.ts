@@ -75,6 +75,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as MembershipCache from "../fork/orchestration/membershipCache.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
@@ -4464,6 +4465,204 @@ describe("OrchestratorMcpService provider resolution", () => {
           }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
         }
       }),
+  );
+
+  it.effect("sets completionBatch on async delegated_task.request only for batching roles", () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("codex");
+      const rootThreadId = ThreadId.make("thread:mcp-batch-root");
+      const rootMode: MembershipCache.RootMode = {
+        enabledAt: "2026-12-07T00:00:00.000Z",
+        maxDepth: 3,
+        maxActive: 8,
+        scriptsForLeads: true,
+        unassignedCanDelegate: false,
+        quietAfterMs: 60_000,
+      };
+      const cases = [
+        {
+          name: "batching-role-async",
+          setup: () => {
+            MembershipCache.putRoot(rootThreadId, rootMode);
+            MembershipCache.putMember(parentThreadId, {
+              rootThreadId,
+              depth: 1,
+              kind: "subagent",
+              parentThreadId: rootThreadId,
+              roleSlug: "fanout-orchestrator",
+            });
+          },
+          mode: "async" as const,
+          expectedBatch: true as true | undefined,
+          expectedWake: "always" as const,
+        },
+        {
+          name: "batching-role-default-mode",
+          setup: () => {
+            MembershipCache.putRoot(rootThreadId, rootMode);
+            MembershipCache.putMember(parentThreadId, {
+              rootThreadId,
+              depth: 1,
+              kind: "subagent",
+              parentThreadId: rootThreadId,
+              roleSlug: "fanout-orchestrator",
+            });
+          },
+          mode: undefined,
+          expectedBatch: true as true | undefined,
+          expectedWake: "always" as const,
+        },
+        {
+          name: "batching-role-wait",
+          setup: () => {
+            MembershipCache.putRoot(rootThreadId, rootMode);
+            MembershipCache.putMember(parentThreadId, {
+              rootThreadId,
+              depth: 1,
+              kind: "subagent",
+              parentThreadId: rootThreadId,
+              roleSlug: "fanout-orchestrator",
+            });
+          },
+          mode: "wait" as const,
+          expectedBatch: undefined,
+          expectedWake: "settled_only" as const,
+        },
+        {
+          name: "non-batching-role-async",
+          setup: () => {
+            MembershipCache.putRoot(rootThreadId, rootMode);
+            MembershipCache.putMember(parentThreadId, {
+              rootThreadId,
+              depth: 1,
+              kind: "subagent",
+              parentThreadId: rootThreadId,
+              roleSlug: "tech-lead",
+            });
+          },
+          mode: "async" as const,
+          expectedBatch: undefined,
+          expectedWake: "always" as const,
+        },
+        {
+          name: "root-thread-async",
+          setup: () => {
+            MembershipCache.putRoot(parentThreadId, rootMode);
+          },
+          mode: "async" as const,
+          expectedBatch: undefined,
+          expectedWake: "always" as const,
+        },
+        {
+          name: "unattached-thread-async",
+          setup: () => {},
+          mode: "async" as const,
+          expectedBatch: undefined,
+          expectedWake: "always" as const,
+        },
+      ] as const;
+
+      for (const testCase of cases) {
+        MembershipCache.resetForTests();
+        testCase.setup();
+        const dispatched = yield* Ref.make<ReadonlyArray<unknown>>([]);
+        let delegated = false;
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          runId: parentRunId,
+          parentNodeId,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId: codexInstanceId,
+          providerThreadId: null,
+          childThreadId,
+          nativeTaskRef: null,
+          prompt: "Summarize the diff.",
+          title: null,
+          model: "gpt-5.4",
+          status: testCase.mode === "wait" ? "completed" : "running",
+          result: testCase.mode === "wait" ? "Done." : null,
+          startedAt: null,
+          completedAt: testCase.mode === "wait" ? DateTime.nowUnsafe() : null,
+        };
+        const layerDependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadEventSequence: () => Effect.succeed(0),
+            streamStoredEvents: Stream.empty,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(delegated ? [task] : [])
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Ref.update(dispatched, (commands) => [...commands, command]).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    delegated = true;
+                  }),
+                ),
+                Effect.as({
+                  sequence: 1,
+                  storedEvents: [
+                    {
+                      sequence: 1,
+                      commandId: null,
+                      event: { type: "subagent.updated", payload: task },
+                    },
+                  ],
+                } as never),
+              ),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver,
+              model: "gpt-5.4",
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Summarize the diff.",
+            ...(testCase.mode === undefined ? {} : { mode: testCase.mode }),
+            clientRequestId: `delegate-batch-${testCase.name}`,
+          });
+          const commands = yield* Ref.get(dispatched);
+          const request = commands.find(
+            (command) =>
+              typeof command === "object" &&
+              command !== null &&
+              "type" in command &&
+              command.type === "delegated_task.request",
+          ) as
+            | {
+                type: string;
+                completionWake?: string;
+                completionBatch?: true;
+              }
+            | undefined;
+          assert.isDefined(request, testCase.name);
+          assert.equal(request?.completionWake, testCase.expectedWake, testCase.name);
+          assert.equal(request?.completionBatch, testCase.expectedBatch, testCase.name);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      }
+    }).pipe(Effect.ensuring(Effect.sync(MembershipCache.resetForTests))),
   );
 
   describe("scheduled tasks at modes above the caller's", () => {

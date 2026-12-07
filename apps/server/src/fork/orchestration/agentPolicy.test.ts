@@ -8,15 +8,17 @@ import {
   agentPolicyOf,
   canAskUserWith,
   canDelegateWith,
+  completionBatchFor,
   delegationRefusal,
   effectiveCanDelegate,
   layer,
   liveDelegation,
   memberCanDelegate,
 } from "./agentPolicy.ts";
-import { putMember, putRoot, resetForTests } from "./membershipCache.ts";
-import { resetRolesSnapshotForTests } from "./roles/store.ts";
+import { evictTree, putMember, putRoot, resetForTests } from "./membershipCache.ts";
+import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
 import type { OrchStore } from "./store.ts";
+import { layerMemoryBare } from "./testkit.ts";
 
 const mode = (
   over: { maxDepth?: number; unassignedCanDelegate?: boolean; scripts?: boolean } = {},
@@ -47,6 +49,8 @@ const seed = (over: Parameters<typeof mode>[0] = {}) => {
   putMember("script", member(1, null, "script_worker"));
   putMember("edge-lead", member(3, "lead"));
   putMember("ghost", member(1, "deleted-custom-role"));
+  putMember("fanout", member(1, "fanout-orchestrator"));
+  putMember("mech", member(1, "mechanical-implementer"));
 };
 
 it("resolves the root, a lead and a worker to their policy kinds", () => {
@@ -311,4 +315,54 @@ it.effect("keeps an edited spec-reviewer a non-delegating worker in the live che
       canAskUser: false,
     });
   }),
+);
+
+it("resolves completionBatchFor for root, unknown threads, and preset roles", () => {
+  seed();
+  expect(completionBatchFor("root")).toBe(false);
+  expect(completionBatchFor("stranger")).toBe(false);
+  expect(completionBatchFor("fanout")).toBe(true);
+  expect(completionBatchFor("mech")).toBe(false);
+  expect(completionBatchFor("lead")).toBe(false);
+  expect(completionBatchFor("implementer")).toBe(false);
+  expect(completionBatchFor("plain")).toBe(false);
+  expect(completionBatchFor("ghost")).toBe(false);
+  evictTree("root");
+  expect(completionBatchFor("fanout")).toBe(false);
+});
+
+it.effect("reflects live batchCompletions edits in completionBatchFor immediately", () =>
+  Effect.gen(function* () {
+    seed();
+    putMember("custom-batch", member(1, "custom-batch"));
+    expect(completionBatchFor("custom-batch")).toBe(false);
+    const created = yield* saveRole("custom-batch", {
+      label: "Custom Batch",
+      chain: [],
+      canDelegate: true,
+      batchCompletions: true,
+      expectedRevision: 0,
+    });
+    expect(completionBatchFor("custom-batch")).toBe(true);
+    yield* saveRole("custom-batch", {
+      chain: [],
+      batchCompletions: false,
+      expectedRevision: created.revision,
+    });
+    expect(completionBatchFor("custom-batch")).toBe(false);
+    yield* saveRole("fanout-orchestrator", {
+      chain: [],
+      batchCompletions: false,
+      expectedRevision: 1,
+    });
+    expect(completionBatchFor("fanout")).toBe(false);
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        resetForTests();
+        resetRolesSnapshotForTests();
+      }),
+    ),
+    Effect.provide(layerMemoryBare),
+  ),
 );

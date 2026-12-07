@@ -45,6 +45,7 @@ export interface CatalogRole {
   readonly glyph: RoleGlyphKey;
   readonly tint: RoleTintKey;
   readonly canDelegate: boolean;
+  readonly batchCompletions: boolean;
 }
 
 export const CATALOG_VERSION = 1;
@@ -59,6 +60,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "hammer",
     tint: "blue",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "speccer",
@@ -69,6 +71,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "pencil-ruler",
     tint: "violet",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "reviewer",
@@ -79,6 +82,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "scan-eye",
     tint: "amber",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "high-reasoning-implementer",
@@ -89,6 +93,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "brain-circuit",
     tint: "indigo",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "spec-reviewer",
@@ -99,6 +104,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "file-search",
     tint: "orange",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "researcher",
@@ -109,6 +115,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "telescope",
     tint: "cyan",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "tester",
@@ -119,6 +126,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "flask-conical",
     tint: "emerald",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "lead",
@@ -129,6 +137,29 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "users-round",
     tint: "slate",
     canDelegate: true,
+    batchCompletions: false,
+  },
+  {
+    slug: "fanout-orchestrator",
+    label: "Fan-out Orchestrator",
+    kind: "preset",
+    base: "speccer",
+    upstreamRole: "general",
+    glyph: "rocket",
+    tint: "rose",
+    canDelegate: true,
+    batchCompletions: true,
+  },
+  {
+    slug: "mechanical-implementer",
+    label: "Mechanical Implementer",
+    kind: "preset",
+    base: "implementer",
+    upstreamRole: "implementation",
+    glyph: "wrench",
+    tint: "lime",
+    canDelegate: false,
+    batchCompletions: false,
   },
 ];
 
@@ -161,7 +192,7 @@ export const roleView = (slug: string | null): RoleView | null =>
 export const roleSlugFromUpstream = (role: UpstreamRole | undefined): string | null =>
   role === undefined ? null : UPSTREAM_ROLE_MAP[role];
 
-/** Built-in guideline text seeded at global scope by migration 12; owners edit, clear or reset it like any row. */
+/** Built-in guideline text seeded at global scope by migrations 12 and 16; owners edit, clear or reset it like any row. */
 export const DEFAULT_ROLE_GUIDELINES: Readonly<Record<string, string>> = {
   "*": [
     "- Scope: a finding is not a new task. Record it, finish or park your assigned task, and report it; never widen scope or start a core change to unblock a small task.",
@@ -212,6 +243,17 @@ export const DEFAULT_ROLE_GUIDELINES: Readonly<Record<string, string>> = {
   researcher: [
     "- Read-only: never edit repository files.",
     "- Cite exact `file:line` references and concrete observed values; mark what you verified and what you assume.",
+  ].join("\n"),
+  "fanout-orchestrator": [
+    "- Slice work into narrow disjoint lanes (1-4 files each) with exact `file:line` anchors and owned files.",
+    "- Delegate mechanical lanes to `mechanical-implementer` (or `implementer` when judgment is needed).",
+    "- Launch the whole wave in one turn, then end your turn without polling (you wake once with all results together; child questions still wake you right away).",
+    "- After the wave completes, run one combined check, send any failed lanes as a new wave, and return one synthesized summary.",
+  ].join("\n"),
+  "mechanical-implementer": [
+    "- Make only the exact mechanical edit specified in your brief within your owned files (no redesign or extra cleanup).",
+    "- If a pattern does not fit or the brief is ambiguous, ask with `t3_orch_ask_parent` instead of improvising.",
+    "- Run only the check your brief names and report in 5 lines or fewer (files changed, check command and result, anything skipped) so batched wakes fit cleanly under 16 KB.",
   ].join("\n"),
 };
 

@@ -410,3 +410,46 @@ it.effect("shows global guideline sizes on the saved role and per-root sizes on 
     }),
   ),
 );
+
+it.effect("defaults, merges and toggles batchCompletions on saveRole", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const views = yield* rootRoleViews(null);
+      expect(views.find((view) => view.slug === "fanout-orchestrator")).toMatchObject({
+        canDelegate: true,
+        batchCompletions: true,
+      });
+      expect(views.find((view) => view.slug === "mechanical-implementer")).toMatchObject({
+        canDelegate: false,
+        batchCompletions: false,
+      });
+      const created = yield* saveRole("wave-runner", {
+        label: "Wave Runner",
+        chain: [],
+        canDelegate: true,
+        expectedRevision: 0,
+      });
+      expect(created.batchCompletions).toBe(false);
+      expect(roleRow("wave-runner")?.batchCompletions).toBe(false);
+      const enabled = yield* saveRole("wave-runner", {
+        chain: [],
+        batchCompletions: true,
+        expectedRevision: created.revision,
+      });
+      expect(enabled.batchCompletions).toBe(true);
+      expect(roleRow("wave-runner")?.batchCompletions).toBe(true);
+      const preserved = yield* saveRole("wave-runner", {
+        chain: [gpt],
+        expectedRevision: enabled.revision,
+      });
+      expect(preserved.batchCompletions).toBe(true);
+      const disabled = yield* saveRole("wave-runner", {
+        chain: [gpt],
+        batchCompletions: false,
+        expectedRevision: preserved.revision,
+      });
+      expect(disabled.batchCompletions).toBe(false);
+      expect(roleRow("wave-runner")?.batchCompletions).toBe(false);
+    }),
+  ),
+);

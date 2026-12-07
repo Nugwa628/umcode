@@ -151,6 +151,7 @@ const routedRoles = (
   count: number,
   cooldowns: ReadonlyArray<object> = [],
   guidelined: ReadonlyArray<number> = [],
+  unavailable: ReadonlyArray<number> = [],
 ): RootRoles =>
   ({
     roles: Array.from({ length: count }, (_, index) => ({
@@ -168,8 +169,10 @@ const routedRoles = (
           : {
               roleSlug: `role-${index}`,
               via: `role-${index}`,
-              entryIndex: 1,
-              target: { providerInstanceId: "codex", model: "m".repeat(120), effort: "high" },
+              entryIndex: unavailable.includes(index) ? -1 : 1,
+              target: unavailable.includes(index)
+                ? null
+                : { providerInstanceId: "codex", model: "m".repeat(120), effort: "high" },
               skipped: [{ reason: "cooldown" }, { reason: "cooldown" }],
             },
       ]),
@@ -177,7 +180,7 @@ const routedRoles = (
     cooldowns,
   }) as never;
 
-it.effect("adds a capped roles note below maxDepth whose text only follows the routes", () =>
+it.effect("adds a capped roles note below maxDepth with role-only lines", () =>
   Effect.gen(function* () {
     resetForTests();
     resetLiveRolesForTests();
@@ -196,13 +199,17 @@ it.effect("adds a capped roles note below maxDepth whose text only follows the r
       parentThreadId: "kid",
       roleSlug: null,
     });
-    cacheRootRoles("root", routedRoles(30));
+    cacheRootRoles("root", routedRoles(100));
     const [, roles] = yield* forkOrchestrationNotes("root");
     expect(roles!.key).toBe(ROLES_NOTE_KEY);
     expect(new TextEncoder().encode(roles!.text).length).toBeLessThanOrEqual(ROLES_NOTE_MAX_BYTES);
     expect(roles!.text).not.toContain("role-0 |");
-    expect(roles!.text).toContain("role-1 | Role 1 | ");
-    expect(roles!.text).toContain("| skipped: cooldown\n");
+    expect(roles!.text.split("\n")).toContain("role-1 | Role 1");
+    expect(roles!.text).not.toContain("role-99 |");
+    expect(roles!.text).not.toContain("mmmm");
+    expect(roles!.text).not.toContain("high");
+    expect(roles!.text).not.toContain("skipped:");
+    expect(roles!.text).not.toContain("cooldown");
     expect(roles!.text.endsWith("t3_orch_roles shows the full chains.")).toBe(true);
     for (const tool of toolsIn(roles!.text)) expect(PHASE_TOOLS).toContain(tool);
     expect((yield* forkOrchestrationNotes("kid")).map((note) => note.key)).toEqual([
@@ -212,13 +219,27 @@ it.effect("adds a capped roles note below maxDepth whose text only follows the r
     expect(yield* forkOrchestrationNotes("leaf")).toHaveLength(1);
     cacheRootRoles(
       "root",
-      routedRoles(30, [
+      routedRoles(100, [
         { providerInstanceId: "x", model: "y", startedAt: "2026-02-01T00:00:00.000Z" },
       ]),
     );
     const [, again] = yield* forkOrchestrationNotes("root");
     expect(again!.text).toBe(roles!.text);
-    expect(again!.updatedAt).toBe("2026-02-01T00:00:00.000Z");
+    expect(again!.updatedAt).toBe(roles!.updatedAt);
+    cacheRootRoles(
+      "root",
+      routedRoles(
+        5,
+        [{ providerInstanceId: "x", model: "y", startedAt: "2026-02-01T00:00:00.000Z" }],
+        [],
+        [2],
+      ),
+    );
+    const [, degraded] = yield* forkOrchestrationNotes("root");
+    expect(degraded!.text.split("\n")).toContain("role-1 | Role 1");
+    expect(degraded!.text.split("\n")).toContain("role-2 | Role 2 | unavailable");
+    expect(degraded!.text).not.toContain("skipped:");
+    expect(degraded!.updatedAt).toBe("2026-02-01T00:00:00.000Z");
   }),
 );
 
@@ -250,8 +271,7 @@ const noteLines = (count: number) =>
   Array.from({ length: count }, (_, index) => ({
     slug: `role-${index}`,
     label: `Role ${index}`,
-    next: `${"m".repeat(60)} (high)`,
-    skipped: null,
+    available: true,
   }));
 
 it("names the roles whose guidelines attach, before the closing line, within the cap", () => {
@@ -270,7 +290,7 @@ it("names the roles whose guidelines attach, before the closing line, within the
 
 it("cuts a long guidelines list to whole slugs plus a count and still fits 1,200 bytes", () => {
   const slugs = Array.from({ length: 40 }, (_, index) => `custom-role-${index}`);
-  const text = rolesNote(noteLines(30), slugs);
+  const text = rolesNote(noteLines(100), slugs);
   const line = text.split("\n").find((entry) => entry.startsWith("Guidelines attach"))!;
   expect(new TextEncoder().encode(line).length).toBeLessThanOrEqual(240);
   const listed = /for: (.*)\. Brief/.exec(line)![1]!.split(", ");

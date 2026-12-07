@@ -411,6 +411,7 @@ export const RoleConfigView = Schema.Struct({
   maxConcurrent: Schema.NullOr(Schema.Int),
   poolName: Schema.NullOr(Schema.String),
   canDelegate: Schema.optionalKey(Schema.Boolean),
+  batchCompletions: Schema.optionalKey(Schema.Boolean),
   sortKey: Schema.Number,
   revision: Schema.Int,
   guidelines: Schema.optionalKey(RoleGuidelinesState),
@@ -671,6 +672,7 @@ export const RoleSaveRequest = Schema.Struct({
   maxConcurrent: Schema.optionalKey(Schema.NullOr(Schema.Int)),
   poolName: Schema.optionalKey(Schema.NullOr(Schema.String)),
   canDelegate: Schema.optionalKey(Schema.Boolean),
+  batchCompletions: Schema.optionalKey(Schema.Boolean),
   expectedRevision: Schema.Int,
 });
 export type RoleSaveRequest = typeof RoleSaveRequest.Type;

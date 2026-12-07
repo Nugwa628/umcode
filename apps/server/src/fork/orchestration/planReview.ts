@@ -407,8 +407,20 @@ const requireReviewedPlanText = (plan: PlanRow | null): string =>
     ? "This tree requires a reviewed plan before implementation work starts, and it has no active plan. Create one with t3_orch_plan plan_init, delegate a spec-reviewer, run plan_request_review, and delegate implementation after it approves; the owner can also approve the plan in the Ops dock."
     : `This tree requires a reviewed plan before implementation work starts. ${planUnreviewedText(plan)}`;
 
-const EXEMPT_ROLE_SLUGS = new Set(["speccer", "spec-reviewer", "reviewer", "researcher", "lead"]);
-const GATED_ROLE_SLUGS = new Set(["implementer", "high-reasoning-implementer", "tester"]);
+const EXEMPT_ROLE_SLUGS = new Set([
+  "speccer",
+  "spec-reviewer",
+  "reviewer",
+  "researcher",
+  "lead",
+  "fanout-orchestrator",
+]);
+const GATED_ROLE_SLUGS = new Set([
+  "implementer",
+  "high-reasoning-implementer",
+  "tester",
+  "mechanical-implementer",
+]);
 
 /** Roles that write code or run tests. Built-in slugs keep their class when their settings are edited; a custom role follows its base and upstream, and an unknown role follows its upstream name. */
 const isImplementationRole = (

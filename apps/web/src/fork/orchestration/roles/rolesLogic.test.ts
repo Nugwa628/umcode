@@ -154,6 +154,30 @@ describe("applyRoleEdit", () => {
     });
   });
 
+  it("sends only batchCompletions when it is the one limit edited", () => {
+    const fresh = role({
+      chain: [a],
+      revision: 9,
+      maxConcurrent: 3,
+      poolName: "pool-b",
+      canDelegate: true,
+    });
+    const write = applyRoleEdit(
+      fresh,
+      "global",
+      { kind: "setLimits", limits: { batchCompletions: true } },
+      true,
+    );
+    expect(write).toEqual({
+      scope: "global",
+      revision: 9,
+      request: { chain: [a], batchCompletions: true },
+    });
+    expect(write?.request).not.toHaveProperty("maxConcurrent");
+    expect(write?.request).not.toHaveProperty("poolName");
+    expect(write?.request).not.toHaveProperty("canDelegate");
+  });
+
   it("rebases a cap-only edit without the old pool name", () => {
     const fresh = role({ chain: [a], revision: 9, maxConcurrent: 3, poolName: "pool-b" });
     const write = applyRoleEdit(

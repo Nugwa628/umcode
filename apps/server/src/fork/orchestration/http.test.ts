@@ -1464,6 +1464,7 @@ it.live("saves global and per-root guidelines behind their own scopes with revis
         expect(ops.roles.shared).toEqual({
           global: { bytes: 9, revision: 1 },
           root: { bytes: 5, revision: 1 },
+          repo: { bytes: 0, fingerprint: "no_checkout" },
         });
         const encoded = JSON.stringify(ops.roles);
         expect(encoded).not.toContain("Check the diff.");
@@ -1564,10 +1565,11 @@ it.live("previews what a child would receive, with and without a root and its ch
       expect(text.indexOf("GLOBAL-RULE")).toBeLessThan(text.indexOf("ROOT-RULE"));
       expect(full.preview.bytes).toBe(new TextEncoder().encode(text).length);
       expect(full.preview.approxTokens).toBe(Math.ceil(full.preview.bytes / 4));
-      expect(full.preview.sections).toHaveLength(5);
+      expect(full.preview.sections).toHaveLength(6);
       expect(
         full.preview.sections.filter((section: any) => section.layer === "repo"),
       ).toMatchObject([
+        { applies: "*", status: "missing", path: ".umcode/roles/_all.md", text: null },
         { applies: "reviewer", status: "ok", path: ".umcode/roles/reviewer.md", text: "REPO-RULE" },
       ]);
 
@@ -1576,7 +1578,11 @@ it.live("previews what a child would receive, with and without a root and its ch
 
       const oversize = (yield* preview(client, `/roles/implementer/guidelines?threadId=${ROOT}`))
         .preview;
-      expect(oversize.sections.find((section: any) => section.layer === "repo")).toMatchObject({
+      expect(
+        oversize.sections.find(
+          (section: any) => section.layer === "repo" && section.applies === "implementer",
+        ),
+      ).toMatchObject({
         status: "too_large",
         text: null,
       });
@@ -1585,6 +1591,7 @@ it.live("previews what a child would receive, with and without a root and its ch
       const all = (yield* preview(client, `/roles/_all/guidelines?threadId=${ROOT}`)).preview;
       expect(all.slug).toBe("*");
       expect(all.sections.map((section: any) => `${section.layer}:${section.applies}`)).toEqual([
+        "repo:*",
         "global:*",
         "root:*",
       ]);

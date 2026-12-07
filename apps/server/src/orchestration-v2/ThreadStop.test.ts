@@ -40,6 +40,7 @@ import { OrchestrationEffectRequestV2 } from "./EffectOutbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -137,7 +138,11 @@ const send = (threadId: ThreadId, text: string, type: "start_immediately" | "que
     });
   });
 
-const delegate = (parentThreadId: ThreadId, task: string) =>
+const delegate = (
+  parentThreadId: ThreadId,
+  task: string,
+  options?: { readonly completionBatch?: true },
+) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.at(-1)!;
@@ -152,6 +157,7 @@ const delegate = (parentThreadId: ThreadId, task: string) =>
       runtimeMode: "full-access",
       interactionMode: "default",
       completionWake: "always",
+      ...(options?.completionBatch === true ? { completionBatch: true as const } : {}),
       createdBy: "agent",
       creationSource: "mcp",
     });
@@ -3088,4 +3094,126 @@ it.effect(
       assert.isTrue(Exit.isFailure(exit));
       assert.notInclude(yield* outboxInterrupts(commandId), otherTurnId);
     }).pipe(Effect.provide(layerWithLiveOtherSession)),
+);
+
+it.effect("thread.stop disposes held batched child results without triggering a stray wake", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const parentThreadId = ThreadId.make("thread:stop-disposes-batched");
+    yield* createWatchingThread(parentThreadId, 99);
+    yield* send(parentThreadId, "parent", "start_immediately");
+    const firstChildId = yield* delegate(parentThreadId, "batched-stop-first", {
+      completionBatch: true,
+    });
+    const secondChildId = yield* delegate(parentThreadId, "batched-stop-second", {
+      completionBatch: true,
+    });
+
+    const seeded = yield* orchestrator.getThreadProjection(parentThreadId);
+    const parentRun = seeded.runs[0]!;
+    const firstTask = seeded.subagents.find((task) => task.childThreadId === firstChildId)!;
+    const secondTask = seeded.subagents.find((task) => task.childThreadId === secondChildId)!;
+    const firstChildRun = (yield* orchestrator.getThreadProjection(firstChildId)).runs[0]!;
+
+    const beforeFirst = yield* sink.latestSequence();
+    yield* sink.write({
+      commandId: CommandId.make("command:stop-disposes-batched:first-complete"),
+      events: [
+        {
+          id: EventId.make("event:stop-disposes-batched:first-complete"),
+          type: "run.updated",
+          threadId: firstChildId,
+          runId: firstChildRun.id,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: { ...firstChildRun, status: "completed", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+    yield* sink.stream({ afterSequence: beforeFirst, eventType: "subagent.updated" }).pipe(
+      Stream.filter(
+        (stored) =>
+          stored.event.type === "subagent.updated" &&
+          stored.event.payload.id === firstTask.id &&
+          stored.event.payload.status === "completed",
+      ),
+      Stream.take(1),
+      Stream.runDrain,
+    );
+
+    const beforeStop = yield* orchestrator.getThreadProjection(parentThreadId);
+    assert.equal(
+      beforeStop.subagents.find((task) => task.id === firstTask.id)?.completionDelivery?.state,
+      "pending",
+    );
+    assert.isNull(
+      beforeStop.runs.find((run) => run.id === parentRun.id)?.delegatedCompletion?.delivery ?? null,
+    );
+
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("command:stop-disposes-batched:owner-stop"),
+      threadId: parentThreadId,
+    });
+
+    const afterStop = yield* orchestrator.getThreadProjection(parentThreadId);
+    assert.equal(
+      afterStop.runs.find((run) => run.id === parentRun.id)?.delegatedCompletion?.disposition,
+      "stopped",
+    );
+    assert.isNull(
+      afterStop.runs.find((run) => run.id === parentRun.id)?.delegatedCompletion?.delivery ?? null,
+    );
+    assert.equal(
+      afterStop.subagents.find((task) => task.id === firstTask.id)?.completionDelivery?.state,
+      "disposed",
+    );
+    assert.equal(
+      afterStop.subagents.find((task) => task.id === secondTask.id)?.completionDelivery?.state,
+      "disposed",
+    );
+
+    const secondChildRun = (yield* orchestrator.getThreadProjection(secondChildId)).runs[0]!;
+    const beforeSecond = yield* sink.latestSequence();
+    yield* sink.write({
+      commandId: CommandId.make("command:stop-disposes-batched:second-complete"),
+      events: [
+        {
+          id: EventId.make("event:stop-disposes-batched:second-complete"),
+          type: "run.updated",
+          threadId: secondChildId,
+          runId: secondChildRun.id,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: { ...secondChildRun, status: "interrupted", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+    yield* sink.stream({ afterSequence: beforeSecond, eventType: "subagent.updated" }).pipe(
+      Stream.filter(
+        (stored) =>
+          stored.event.type === "subagent.updated" &&
+          stored.event.payload.id === secondTask.id &&
+          stored.event.payload.status === "interrupted",
+      ),
+      Stream.take(1),
+      Stream.runDrain,
+    );
+
+    const finalParent = yield* orchestrator.getThreadProjection(parentThreadId);
+    assert.equal(
+      finalParent.runs.find((run) => run.id === parentRun.id)?.delegatedCompletion?.disposition,
+      "stopped",
+    );
+    assert.isNull(
+      finalParent.runs.find((run) => run.id === parentRun.id)?.delegatedCompletion?.delivery ??
+        null,
+    );
+    assert.lengthOf(
+      finalParent.messages.filter((message) => message.delegatedCompletion !== undefined),
+      0,
+    );
+  }).pipe(Effect.provide(layerTest)),
 );

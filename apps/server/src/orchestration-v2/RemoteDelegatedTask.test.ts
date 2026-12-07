@@ -421,4 +421,91 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       assert.equal(offered[0]?.threadId, parent.threadId);
     }),
   );
+
+  it.effect(
+    "preserves completionBatch and holds wakes until all batched remote siblings finish",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const parent = yield* seedLiveParent("batched-remote");
+        const offers = yield* Offers;
+        yield* Ref.set(offers, []);
+
+        const requestRemote = (suffix: string) =>
+          orchestrator.dispatch({
+            type: "delegated_task.remote.request",
+            commandId: CommandId.make(`command:remote-batch:${suffix}`),
+            parentThreadId: parent.threadId,
+            parentRunId: parent.runId,
+            parentNodeId: parent.rootNodeId,
+            task: `Run remote check ${suffix}.`,
+            driver: ProviderDriverKind.make("remote"),
+            modelSelection,
+            remoteChild: {
+              ...remoteChild,
+              threadId: ThreadId.make(`thread:on-the-box:${suffix}`),
+            },
+            completionWake: "always",
+            completionBatch: true,
+          });
+
+        yield* requestRemote("one");
+        yield* requestRemote("two");
+
+        const seeded = yield* orchestrator.getThreadProjection(parent.threadId);
+        assert.equal(seeded.subagents.length, 2);
+        const [first, second] = seeded.subagents;
+        assert.isTrue(first?.completionBatch);
+        assert.isTrue(second?.completionBatch);
+
+        yield* orchestrator.dispatch({
+          type: "delegated_task.remote.complete",
+          commandId: CommandId.make("command:remote-batch-complete:one"),
+          parentThreadId: parent.threadId,
+          taskId: first!.id,
+          status: "completed",
+          result: "Remote one passed.",
+          stoppedThere: "ran-out",
+        });
+
+        const afterFirst = yield* orchestrator.getThreadProjection(parent.threadId);
+        assert.equal(
+          afterFirst.subagents.find((task) => task.id === first!.id)?.completionDelivery?.state,
+          "pending",
+        );
+        assert.isNull(
+          afterFirst.runs.find((run) => run.id === parent.runId)?.delegatedCompletion?.delivery ??
+            null,
+        );
+        assert.lengthOf(yield* Ref.get(offers), 0);
+
+        yield* orchestrator.dispatch({
+          type: "delegated_task.remote.complete",
+          commandId: CommandId.make("command:remote-batch-complete:two"),
+          parentThreadId: parent.threadId,
+          taskId: second!.id,
+          status: "completed",
+          result: "Remote two passed.",
+          stoppedThere: "ran-out",
+        });
+
+        const afterSecond = yield* orchestrator.getThreadProjection(parent.threadId);
+        assert.equal(
+          afterSecond.subagents.find((task) => task.id === first!.id)?.completionDelivery?.state,
+          "claimed",
+        );
+        assert.equal(
+          afterSecond.subagents.find((task) => task.id === second!.id)?.completionDelivery?.state,
+          "claimed",
+        );
+        assert.deepEqual(
+          afterSecond.runs.find((run) => run.id === parent.runId)?.delegatedCompletion?.delivery
+            ?.taskIds,
+          [first!.id, second!.id],
+        );
+        const offered = yield* Ref.get(offers);
+        assert.lengthOf(offered, 1);
+        assert.equal(offered[0]?.threadId, parent.threadId);
+      }),
+  );
 });

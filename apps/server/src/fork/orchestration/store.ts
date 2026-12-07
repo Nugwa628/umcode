@@ -353,6 +353,7 @@ export interface RoleRow {
   readonly maxConcurrent: number | null;
   readonly poolName: string | null;
   readonly canDelegate: boolean;
+  readonly batchCompletions: boolean;
   readonly sortKey: number;
   readonly revision: number;
   readonly updatedAt: string;
@@ -645,6 +646,49 @@ const slugList = (values: ReadonlyArray<string>): string => JSON.stringify(value
 
 const sqlText = (value: string) => `'${value.replaceAll("'", "''")}'`;
 
+const V2_ROLE_SLUGS = new Set([
+  "implementer",
+  "speccer",
+  "reviewer",
+  "high-reasoning-implementer",
+  "spec-reviewer",
+  "researcher",
+  "tester",
+  "lead",
+]);
+
+const V12_GUIDELINE_SLUGS = new Set([
+  "*",
+  "implementer",
+  "tester",
+  "speccer",
+  "reviewer",
+  "lead",
+  "researcher",
+]);
+
+const V16_ROLE_SLUGS = new Set(["fanout-orchestrator", "mechanical-implementer"]);
+
+export const FANOUT_ROLES_MIGRATION: ReadonlyArray<string> = [
+  `ALTER TABLE fork_orch_roles ADD COLUMN batch_completions INTEGER NOT NULL DEFAULT 0 CHECK (batch_completions IN (0,1))`,
+  ...ROLE_CATALOG.filter((role) => V16_ROLE_SLUGS.has(role.slug)).map(
+    (role) =>
+      `INSERT INTO fork_orch_roles (slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json, can_delegate, batch_completions, sort_key, revision, updated_at)
+      VALUES (${sqlText(role.slug)}, ${sqlText(role.label)}, '${role.kind}', ${sqlText(role.glyph)}, ${sqlText(role.tint)},
+        ${role.base === null ? "NULL" : sqlText(role.base)}, '${role.upstreamRole}', '[]', ${role.canDelegate ? 1 : 0}, ${role.batchCompletions ? 1 : 0},
+        (SELECT COALESCE(max(sort_key), -1) + 1 FROM fork_orch_roles), 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      ON CONFLICT (slug) DO NOTHING`,
+  ),
+  ...Object.entries(DEFAULT_ROLE_GUIDELINES)
+    .filter(([slug]) => V16_ROLE_SLUGS.has(slug))
+    .map(
+      ([slug, text]) =>
+        `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+        VALUES ('global', '', ${sqlText(slug)}, ${sqlText(text)}, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT (scope_kind, root_thread_id, slug) DO NOTHING`,
+    ),
+];
+
 const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [
     1,
@@ -792,7 +836,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
         until_at             TEXT NOT NULL,
         PRIMARY KEY (provider_instance_id, model)
       )`,
-      ...ROLE_CATALOG.map(
+      ...ROLE_CATALOG.filter((role) => V2_ROLE_SLUGS.has(role.slug)).map(
         (role, index) =>
           `INSERT INTO fork_orch_roles (slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json, sort_key, revision, updated_at)
           VALUES (${sqlText(role.slug)}, ${sqlText(role.label)}, '${role.kind}', ${sqlText(role.glyph)}, ${sqlText(role.tint)},
@@ -870,17 +914,20 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [11, WORKER_BLOAT_MIGRATION],
   [
     12,
-    Object.entries(DEFAULT_ROLE_GUIDELINES).map(
-      ([slug, text]) =>
-        `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+    Object.entries(DEFAULT_ROLE_GUIDELINES)
+      .filter(([slug]) => V12_GUIDELINE_SLUGS.has(slug))
+      .map(
+        ([slug, text]) =>
+          `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
         VALUES ('global', '', ${sqlText(slug)}, ${sqlText(text)}, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         ON CONFLICT (scope_kind, root_thread_id, slug) DO NOTHING`,
-    ),
+      ),
   ],
   [13, PLAN_REVIEW_MIGRATION],
   [14, PLAN_DECISION_PREREQ_MIGRATION],
   [15, PLAN_NODES_V15_MIGRATION],
   [16, PLAN_DECISIONS_V16_MIGRATION],
+  [17, FANOUT_ROLES_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -1134,6 +1181,7 @@ interface RoleDb {
   readonly max_concurrent: number | null;
   readonly pool_name: string | null;
   readonly can_delegate: number;
+  readonly batch_completions: number;
   readonly sort_key: number;
   readonly revision: number;
   readonly updated_at: string;
@@ -1151,6 +1199,7 @@ const toRole = (row: RoleDb): RoleRow => ({
   maxConcurrent: row.max_concurrent,
   poolName: row.pool_name,
   canDelegate: bool(row.can_delegate),
+  batchCompletions: bool(row.batch_completions),
   sortKey: row.sort_key,
   revision: row.revision,
   updatedAt: row.updated_at,
@@ -2249,11 +2298,11 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           if (current === null) {
             yield* sql`INSERT INTO fork_orch_roles (
                 slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json,
-                max_concurrent, pool_name, can_delegate, sort_key, revision, updated_at
+                max_concurrent, pool_name, can_delegate, batch_completions, sort_key, revision, updated_at
               ) VALUES (
                 ${write.slug}, ${write.label}, ${write.kind}, ${write.glyph}, ${write.tint},
                 ${write.inheritsFrom}, ${write.upstreamRole}, ${write.chainJson},
-                ${write.maxConcurrent}, ${write.poolName}, ${write.canDelegate ? 1 : 0},
+                ${write.maxConcurrent}, ${write.poolName}, ${write.canDelegate ? 1 : 0}, ${write.batchCompletions ? 1 : 0},
                 (SELECT COALESCE(max(sort_key), -1) + 1 FROM fork_orch_roles), 1, ${at}
               )`;
           } else {
@@ -2261,7 +2310,8 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
                 tint = ${write.tint}, inherits_from = ${write.inheritsFrom},
                 upstream_role = ${write.upstreamRole}, chain_json = ${write.chainJson},
                 max_concurrent = ${write.maxConcurrent}, pool_name = ${write.poolName},
-                can_delegate = ${write.canDelegate ? 1 : 0}, revision = revision + 1, updated_at = ${at}
+                can_delegate = ${write.canDelegate ? 1 : 0}, batch_completions = ${write.batchCompletions ? 1 : 0},
+                revision = revision + 1, updated_at = ${at}
               WHERE slug = ${write.slug}`;
           }
           return (yield* readRole(write.slug))!;

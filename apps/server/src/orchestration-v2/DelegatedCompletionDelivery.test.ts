@@ -7805,3 +7805,634 @@ it.layer(layerTest)("held outliving tools on a delegated child", (it) => {
     }),
   );
 });
+
+it.layer(layerContinuationWorkerTest)("batched child completion delivery", (it) => {
+  const setupParent = (name: string) =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make(`thread:batch-${name}`);
+      const projectId = ProjectId.make(`project:batch-${name}`);
+      const providerThreadId = ProviderThreadId.make(`provider-thread:batch-${name}`);
+      yield* projects.create({
+        commandId: CommandId.make(`command:batch-${name}-project`),
+        projectId,
+        title: `Batch ${name}`,
+        workspaceRoot: `/workspace/batch-${name}`,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`command:batch-${name}-create`),
+        threadId,
+        projectId,
+        title: `Batch ${name}`,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`command:batch-${name}-start`),
+        threadId,
+        messageId: MessageId.make(`message:batch-${name}-start`),
+        text: "Coordinate batch",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+      });
+      const initialRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      yield* sink.write({
+        commandId: CommandId.make(`command:batch-${name}-provider-thread`),
+        events: [
+          {
+            id: EventId.make(`event:batch-${name}-provider-thread`),
+            type: "provider-thread.updated",
+            threadId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: {
+              id: providerThreadId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              providerSessionId: null,
+              appThreadId: threadId,
+              ownerNodeId: initialRun.rootNodeId!,
+              nativeThreadRef: {
+                driver,
+                nativeId: `native:batch-${name}`,
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make(`event:batch-${name}-origin-running`),
+            type: "run.updated",
+            threadId,
+            runId: initialRun.id,
+            nodeId: initialRun.rootNodeId!,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: {
+              ...initialRun,
+              providerThreadId,
+              status: "running",
+              startedAt: now,
+            },
+          },
+        ],
+      });
+
+      const spawnChild = (
+        label: string,
+        options: {
+          readonly completionBatch?: true;
+          readonly completionWake?: "always" | "settled_only";
+        } = {},
+      ) =>
+        Effect.gen(function* () {
+          const commandId = CommandId.make(`command:batch-${name}-spawn-${label}`);
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId,
+            parentThreadId: threadId,
+            parentRunId: initialRun.id,
+            parentNodeId: initialRun.rootNodeId!,
+            task: `Task ${label}`,
+            title: `Child ${label}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: options.completionWake ?? "always",
+            ...(options.completionBatch === true ? { completionBatch: true as const } : {}),
+          });
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          return projection.subagents.find((task) => task.prompt === `Task ${label}`)!;
+        });
+
+      const finishParentOriginRun = Effect.gen(function* () {
+        const origin = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === initialRun.id,
+        )!;
+        yield* sink.write({
+          commandId: CommandId.make(`command:batch-${name}-origin-complete`),
+          events: [
+            {
+              id: EventId.make(`event:batch-${name}-origin-complete`),
+              type: "run.updated",
+              threadId,
+              runId: origin.id,
+              nodeId: origin.rootNodeId!,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: { ...origin, status: "completed", completedAt: now },
+            },
+          ],
+        });
+      });
+
+      const completeChild = (
+        child: { readonly id: NodeId; readonly childThreadId: ThreadId | null },
+        resultText: string,
+        status: "completed" | "failed" | "interrupted" = "completed",
+      ) =>
+        Effect.gen(function* () {
+          const childThreadId = child.childThreadId!;
+          const childRun = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
+          const afterSequence = yield* sink.latestSequence();
+          yield* sink.write({
+            commandId: CommandId.make(`command:batch-${name}-finish-${child.id}`),
+            events: [
+              {
+                id: EventId.make(`event:batch-${name}-answer-${child.id}`),
+                type: "message.updated",
+                threadId: childThreadId,
+                runId: childRun.id,
+                occurredAt: now,
+                payload: {
+                  id: MessageId.make(`message:batch-${name}-answer-${child.id}`),
+                  threadId: childThreadId,
+                  runId: childRun.id,
+                  nodeId: null,
+                  role: "assistant",
+                  text: resultText,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                ...runEvent({
+                  threadId: childThreadId,
+                  runId: childRun.id,
+                  ordinal: childRun.ordinal,
+                  status,
+                  now,
+                }),
+                payload: { ...childRun, status, startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          yield* sink.stream({ afterSequence, eventType: "subagent.updated" }).pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.id === child.id &&
+                (stored.event.payload.status === "completed" ||
+                  stored.event.payload.status === "failed" ||
+                  stored.event.payload.status === "interrupted" ||
+                  stored.event.payload.status === "cancelled"),
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+        });
+
+      const awaitDelegatedWakeMessage = (afterSequence: number) =>
+        sink.stream({ afterSequence, eventType: "message.updated" }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "message.updated" &&
+              stored.event.threadId === threadId &&
+              stored.event.payload.delegatedCompletion !== undefined,
+          ),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.map((events) => {
+            const first = events[0]!.event;
+            return first.type === "message.updated" ? first.payload : undefined!;
+          }),
+        );
+
+      const delegatedWakeMessages = Effect.gen(function* () {
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        return projection.messages.filter((message) => message.delegatedCompletion !== undefined);
+      });
+
+      return {
+        orchestrator,
+        sink,
+        now,
+        threadId,
+        originRunId: initialRun.id,
+        spawnChild,
+        finishParentOriginRun,
+        completeChild,
+        awaitDelegatedWakeMessage,
+        delegatedWakeMessages,
+      };
+    });
+
+  it.effect("holds 3 batched siblings and delivers one wake listing all 3 taskIds", () =>
+    Effect.gen(function* () {
+      const ctx = yield* setupParent("three-siblings");
+      const first = yield* ctx.spawnChild("one", { completionBatch: true });
+      const second = yield* ctx.spawnChild("two", { completionBatch: true });
+      const third = yield* ctx.spawnChild("three", { completionBatch: true });
+      assert.isTrue(first.completionBatch);
+      assert.isTrue(second.completionBatch);
+      assert.isTrue(third.completionBatch);
+      yield* ctx.finishParentOriginRun;
+
+      yield* ctx.completeChild(first, "Result one");
+      let parent = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+      assert.equal(
+        parent.subagents.find((task) => task.id === first.id)?.completionDelivery?.state,
+        "pending",
+      );
+      assert.isNull(
+        parent.runs.find((run) => run.id === ctx.originRunId)?.delegatedCompletion?.delivery ??
+          null,
+      );
+      assert.lengthOf(yield* ctx.delegatedWakeMessages, 0);
+
+      yield* ctx.completeChild(second, "Result two");
+      parent = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+      assert.equal(
+        parent.subagents.find((task) => task.id === second.id)?.completionDelivery?.state,
+        "pending",
+      );
+      assert.isNull(
+        parent.runs.find((run) => run.id === ctx.originRunId)?.delegatedCompletion?.delivery ??
+          null,
+      );
+      assert.lengthOf(yield* ctx.delegatedWakeMessages, 0);
+
+      const beforeThird = yield* ctx.sink.latestSequence();
+      yield* ctx.completeChild(third, "Result three");
+      const wakeMessage = yield* ctx.awaitDelegatedWakeMessage(beforeThird);
+      parent = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+
+      assert.deepEqual(wakeMessage.delegatedCompletion?.taskIds, [first.id, second.id, third.id]);
+      assert.include(wakeMessage.text, "Result one");
+      assert.include(wakeMessage.text, "Result two");
+      assert.include(wakeMessage.text, "Result three");
+      assert.deepEqual(
+        parent.runs.find((run) => run.id === ctx.originRunId)?.delegatedCompletion?.delivery
+          ?.taskIds,
+        [first.id, second.id, third.id],
+      );
+      for (const taskId of [first.id, second.id, third.id]) {
+        assert.equal(
+          parent.subagents.find((task) => task.id === taskId)?.completionDelivery?.state,
+          "claimed",
+        );
+      }
+      assert.lengthOf(yield* ctx.delegatedWakeMessages, 1);
+    }),
+  );
+
+  it.effect(
+    "wakes parent immediately for a child question while keeping the batch held until all finish",
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setupParent("child-question");
+        const first = yield* ctx.spawnChild("alpha", { completionBatch: true });
+        const second = yield* ctx.spawnChild("beta", { completionBatch: true });
+        const third = yield* ctx.spawnChild("gamma", { completionBatch: true });
+        yield* ctx.finishParentOriginRun;
+
+        yield* ctx.completeChild(first, "Alpha done");
+        const secondChildRun = (yield* ctx.orchestrator.getThreadProjection(second.childThreadId!))
+          .runs[0]!;
+        const questionRequestId = RuntimeRequestId.make("request:batch-child-question");
+        yield* ctx.sink.write({
+          commandId: CommandId.make("command:batch-child-question-waiting"),
+          events: [
+            {
+              id: EventId.make("event:batch-child-question-request"),
+              type: "runtime-request.updated",
+              threadId: second.childThreadId!,
+              runId: secondChildRun.id,
+              occurredAt: ctx.now,
+              payload: {
+                id: questionRequestId,
+                nodeId: secondChildRun.rootNodeId!,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: ctx.now,
+                resolvedAt: null,
+              },
+            },
+            {
+              id: EventId.make("event:batch-child-question-waiting"),
+              type: "subagent.updated",
+              threadId: ctx.threadId,
+              runId: ctx.originRunId,
+              nodeId: second.id,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: ctx.now,
+              payload: { ...second, status: "waiting", updatedAt: ctx.now },
+            },
+          ],
+        });
+
+        const questionMessageId = MessageId.make(
+          `message:delegated-task-question:${ctx.threadId}:${questionRequestId}`,
+        );
+        yield* ctx.orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId: CommandId.make("command:batch-child-question"),
+          threadId: ctx.threadId,
+          messageId: questionMessageId,
+          text: "Child beta needs clarification.",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          notification: {
+            source: {
+              kind: "delegated_task",
+              taskIds: [second.id],
+              childThreadId: second.childThreadId!,
+            },
+            outcome: "updated",
+            summary: "Child beta asked a question",
+          },
+        });
+        const afterQuestion = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+        const questionRun = afterQuestion.runs.find(
+          (run) => run.userMessageId === questionMessageId,
+        );
+        assert.isDefined(questionRun);
+        assert.lengthOf(yield* ctx.delegatedWakeMessages, 0);
+
+        yield* ctx.sink.write({
+          commandId: CommandId.make("command:batch-child-question-answered"),
+          events: [
+            {
+              ...runEvent({
+                threadId: ctx.threadId,
+                runId: questionRun!.id,
+                ordinal: questionRun!.ordinal,
+                status: "completed",
+                now: ctx.now,
+              }),
+              payload: { ...questionRun!, status: "completed", completedAt: ctx.now },
+            },
+          ],
+        });
+
+        yield* ctx.completeChild(third, "Gamma done");
+        const whileWaiting = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+        assert.equal(
+          whileWaiting.subagents.find((task) => task.id === first.id)?.completionDelivery?.state,
+          "pending",
+        );
+        assert.equal(
+          whileWaiting.subagents.find((task) => task.id === third.id)?.completionDelivery?.state,
+          "pending",
+        );
+        assert.isNull(
+          whileWaiting.runs.find((run) => run.id === ctx.originRunId)?.delegatedCompletion
+            ?.delivery ?? null,
+        );
+        assert.lengthOf(yield* ctx.delegatedWakeMessages, 0);
+
+        const beforeSecond = yield* ctx.sink.latestSequence();
+        yield* ctx.completeChild(second, "Beta done after answer");
+        const wakeMessage = yield* ctx.awaitDelegatedWakeMessage(beforeSecond);
+        assert.deepEqual(wakeMessage.delegatedCompletion?.taskIds, [first.id, third.id, second.id]);
+        assert.include(wakeMessage.text, "Alpha done");
+        assert.include(wakeMessage.text, "Beta done after answer");
+        assert.include(wakeMessage.text, "Gamma done");
+        assert.lengthOf(yield* ctx.delegatedWakeMessages, 1);
+      }),
+  );
+
+  it.effect.each([
+    { name: "cancelling via cancelDelegatedTask", mode: "cancel" as const },
+    { name: "disposing while still running", mode: "dispose" as const },
+  ])(
+    "$name on the last running batched child releases held finished siblings without it",
+    ({ mode }) =>
+      Effect.gen(function* () {
+        const ctx = yield* setupParent(`cancel-last-${mode}`);
+        const first = yield* ctx.spawnChild("done-a", { completionBatch: true });
+        const second = yield* ctx.spawnChild("done-b", { completionBatch: true });
+        const third = yield* ctx.spawnChild("cancelled-c", { completionBatch: true });
+        yield* ctx.finishParentOriginRun;
+
+        yield* ctx.completeChild(first, "Done A");
+        yield* ctx.completeChild(second, "Done B");
+        assert.lengthOf(yield* ctx.delegatedWakeMessages, 0);
+
+        const beforeCancel = yield* ctx.sink.latestSequence();
+        if (mode === "cancel") {
+          yield* ctx.orchestrator.cancelDelegatedTask({
+            parentThreadId: ctx.threadId,
+            taskId: third.id,
+            command: {
+              type: "thread.stop",
+              commandId: CommandId.make(`command:batch-cancel-last-${mode}`),
+              threadId: third.childThreadId!,
+              stopDelegatedTasks: false,
+            },
+            stopDescendants: () => Effect.void,
+          });
+        } else {
+          yield* ctx.orchestrator.dispatch({
+            type: "delegated_task.completion-delivery.dispose",
+            commandId: CommandId.make(`command:batch-dispose-last-${mode}`),
+            parentThreadId: ctx.threadId,
+            taskId: third.id,
+          });
+        }
+
+        const wakeMessage = yield* ctx.awaitDelegatedWakeMessage(beforeCancel);
+        assert.deepEqual(wakeMessage.delegatedCompletion?.taskIds, [first.id, second.id]);
+        assert.include(wakeMessage.text, "Done A");
+        assert.include(wakeMessage.text, "Done B");
+        assert.notInclude(wakeMessage.text, third.id);
+
+        const parent = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+        assert.equal(
+          parent.subagents.find((task) => task.id === first.id)?.completionDelivery?.state,
+          "claimed",
+        );
+        assert.equal(
+          parent.subagents.find((task) => task.id === second.id)?.completionDelivery?.state,
+          "claimed",
+        );
+        assert.equal(
+          parent.subagents.find((task) => task.id === third.id)?.completionDelivery?.state,
+          "disposed",
+        );
+        assert.lengthOf(yield* ctx.delegatedWakeMessages, 1);
+
+        if (mode === "dispose") {
+          yield* ctx.completeChild(third, "Late cancelled output", "interrupted");
+          assert.lengthOf(yield* ctx.delegatedWakeMessages, 1);
+        }
+      }),
+  );
+
+  it.effect(
+    "delivers both siblings in one wake when two batched children finish concurrently",
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setupParent("concurrent");
+        const first = yield* ctx.spawnChild("left", { completionBatch: true });
+        const second = yield* ctx.spawnChild("right", { completionBatch: true });
+        yield* ctx.finishParentOriginRun;
+
+        const beforeFinish = yield* ctx.sink.latestSequence();
+        yield* Effect.all(
+          [ctx.completeChild(first, "Left done"), ctx.completeChild(second, "Right done")],
+          { concurrency: "unbounded" },
+        );
+        const wakeMessage = yield* ctx.awaitDelegatedWakeMessage(beforeFinish);
+        const taskIds = wakeMessage.delegatedCompletion?.taskIds ?? [];
+        assert.lengthOf(taskIds, 2);
+        assert.include(taskIds, first.id);
+        assert.include(taskIds, second.id);
+        assert.include(wakeMessage.text, "Left done");
+        assert.include(wakeMessage.text, "Right done");
+
+        const parent = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+        assert.equal(
+          parent.subagents.find((task) => task.id === first.id)?.completionDelivery?.state,
+          "claimed",
+        );
+        assert.equal(
+          parent.subagents.find((task) => task.id === second.id)?.completionDelivery?.state,
+          "claimed",
+        );
+        assert.lengthOf(yield* ctx.delegatedWakeMessages, 1);
+      }),
+  );
+
+  it.effect("delivers a single batched child immediately", () =>
+    Effect.gen(function* () {
+      const ctx = yield* setupParent("single");
+      const only = yield* ctx.spawnChild("solo", { completionBatch: true });
+      yield* ctx.finishParentOriginRun;
+
+      const beforeFinish = yield* ctx.sink.latestSequence();
+      yield* ctx.completeChild(only, "Solo result");
+      const wakeMessage = yield* ctx.awaitDelegatedWakeMessage(beforeFinish);
+      assert.deepEqual(wakeMessage.delegatedCompletion?.taskIds, [only.id]);
+      assert.include(wakeMessage.text, "Solo result");
+      assert.lengthOf(yield* ctx.delegatedWakeMessages, 1);
+    }),
+  );
+
+  it.effect(
+    "keeps unbatched wakes independent and does not prematurely sweep held batched siblings",
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setupParent("mixed-unbatched");
+        const unbatchedOne = yield* ctx.spawnChild("unbatched-1");
+        const unbatchedTwo = yield* ctx.spawnChild("unbatched-2");
+        const batchOne = yield* ctx.spawnChild("batch-1", { completionBatch: true });
+        const batchTwo = yield* ctx.spawnChild("batch-2", { completionBatch: true });
+        yield* ctx.finishParentOriginRun;
+
+        yield* ctx.completeChild(batchOne, "Batch one held");
+        assert.lengthOf(yield* ctx.delegatedWakeMessages, 0);
+
+        const beforeUnbatchedOne = yield* ctx.sink.latestSequence();
+        yield* ctx.completeChild(unbatchedOne, "Unbatched one");
+        const wakeOne = yield* ctx.awaitDelegatedWakeMessage(beforeUnbatchedOne);
+        assert.deepEqual(wakeOne.delegatedCompletion?.taskIds, [unbatchedOne.id]);
+
+        // Accepting the unbatched wake must not sweep the held batched sibling.
+        yield* ctx.orchestrator.dispatch({
+          type: "notification.delivery.accept",
+          commandId: CommandId.make("command:batch-mixed-accept-one"),
+          threadId: ctx.threadId,
+          messageId: wakeOne.id,
+        });
+        let parent = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+        assert.equal(
+          parent.subagents.find((task) => task.id === unbatchedOne.id)?.completionDelivery?.state,
+          "delivered",
+        );
+        assert.equal(
+          parent.subagents.find((task) => task.id === batchOne.id)?.completionDelivery?.state,
+          "pending",
+        );
+        assert.isNull(
+          parent.runs.find((run) => run.id === ctx.originRunId)?.delegatedCompletion?.delivery ??
+            null,
+        );
+
+        // Finalizing a completed unbatched wake run must not sweep the held batched sibling either.
+        const beforeUnbatchedTwo = yield* ctx.sink.latestSequence();
+        yield* ctx.completeChild(unbatchedTwo, "Unbatched two");
+        const wakeTwo = yield* ctx.awaitDelegatedWakeMessage(beforeUnbatchedTwo);
+        assert.deepEqual(wakeTwo.delegatedCompletion?.taskIds, [unbatchedTwo.id]);
+        parent = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+        const wakeTwoRun = parent.runs.find((run) => run.userMessageId === wakeTwo.id)!;
+        const beforeFinalize = yield* ctx.sink.latestSequence();
+        yield* ctx.sink.write({
+          commandId: CommandId.make("command:batch-mixed-complete-wake-two"),
+          events: [
+            {
+              ...runEvent({
+                threadId: ctx.threadId,
+                runId: wakeTwoRun.id,
+                ordinal: wakeTwoRun.ordinal,
+                status: "completed",
+                now: ctx.now,
+              }),
+              payload: { ...wakeTwoRun, status: "completed", completedAt: ctx.now },
+            },
+          ],
+        });
+        yield* ctx.sink
+          .stream({ afterSequence: beforeFinalize, eventType: "subagent.updated" })
+          .pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.id === unbatchedTwo.id &&
+                stored.event.payload.completionDelivery?.state === "delivered",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+        parent = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+        assert.equal(
+          parent.subagents.find((task) => task.id === batchOne.id)?.completionDelivery?.state,
+          "pending",
+        );
+        assert.isNull(
+          parent.runs.find((run) => run.id === ctx.originRunId)?.delegatedCompletion?.delivery ??
+            null,
+        );
+
+        const beforeBatchTwo = yield* ctx.sink.latestSequence();
+        yield* ctx.completeChild(batchTwo, "Batch two releases batch");
+        const batchWake = yield* ctx.awaitDelegatedWakeMessage(beforeBatchTwo);
+        assert.deepEqual(batchWake.delegatedCompletion?.taskIds, [batchOne.id, batchTwo.id]);
+        assert.include(batchWake.text, "Batch one held");
+        assert.include(batchWake.text, "Batch two releases batch");
+        assert.lengthOf(yield* ctx.delegatedWakeMessages, 3);
+      }),
+  );
+});

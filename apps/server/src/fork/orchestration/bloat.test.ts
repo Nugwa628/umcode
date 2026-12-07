@@ -231,6 +231,7 @@ it.effect("a custom role is judged from the store, not from a hydrated cache", (
     maxConcurrent: null,
     poolName: null,
     canDelegate: true,
+    batchCompletions: false,
   };
   return Effect.gen(function* () {
     const store = yield* OrchStore;
@@ -467,6 +468,7 @@ it.effect(
       maxConcurrent: null,
       poolName: null,
       canDelegate: false,
+      batchCompletions: false,
     };
     return Effect.gen(function* () {
       const store = yield* OrchStore;

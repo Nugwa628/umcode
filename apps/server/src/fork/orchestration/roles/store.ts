@@ -59,6 +59,7 @@ const seedRows: ReadonlyArray<RoleRow> = ROLE_CATALOG.map((role, index) => ({
   maxConcurrent: null,
   poolName: null,
   canDelegate: role.canDelegate,
+  batchCompletions: role.batchCompletions,
   sortKey: index,
   revision: 1,
   updatedAt: "",
@@ -185,6 +186,7 @@ const roleConfigViews = (
       maxConcurrent: row.maxConcurrent,
       poolName: row.poolName,
       canDelegate: row.canDelegate,
+      batchCompletions: row.batchCompletions,
       sortKey: row.sortKey,
       revision: row.revision,
       guidelines: EMPTY_SUMMARY,
@@ -296,6 +298,7 @@ const roleWrite = Effect.fn("OrchRoles.roleWrite")(function* (
     maxConcurrent,
     poolName,
     canDelegate: body.canDelegate ?? current?.canDelegate ?? false,
+    batchCompletions: body.batchCompletions ?? current?.batchCompletions ?? false,
   } satisfies RoleWrite;
 });
 

@@ -19,7 +19,17 @@ describe("DEFAULT_ROLE_GUIDELINES", () => {
     const known = new Set(["*", ...ROLE_CATALOG.map((role) => role.slug)]);
     expect(Object.keys(DEFAULT_ROLE_GUIDELINES).filter((slug) => !known.has(slug))).toEqual([]);
     expect(Object.keys(DEFAULT_ROLE_GUIDELINES).toSorted()).toEqual(
-      ["*", "implementer", "lead", "researcher", "reviewer", "speccer", "tester"].toSorted(),
+      [
+        "*",
+        "fanout-orchestrator",
+        "implementer",
+        "lead",
+        "mechanical-implementer",
+        "researcher",
+        "reviewer",
+        "speccer",
+        "tester",
+      ].toSorted(),
     );
   });
 
@@ -41,6 +51,22 @@ describe("DEFAULT_ROLE_GUIDELINES", () => {
     expect(defaultRoleGuideline("toString")).toBeNull();
     expect(defaultRoleGuideline("spec-reviewer")).toBeNull();
     expect(defaultRoleGuideline("lead")).toBe(DEFAULT_ROLE_GUIDELINES["lead"]);
+    expect(defaultRoleGuideline("fanout-orchestrator")).toBe(
+      DEFAULT_ROLE_GUIDELINES["fanout-orchestrator"],
+    );
+    expect(defaultRoleGuideline("mechanical-implementer")).toBe(
+      DEFAULT_ROLE_GUIDELINES["mechanical-implementer"],
+    );
+  });
+
+  it("enables batchCompletions only on fanout-orchestrator in the catalog", () => {
+    expect(ROLE_CATALOG.filter((role) => role.batchCompletions).map((role) => role.slug)).toEqual([
+      "fanout-orchestrator",
+    ]);
+    expect(ROLE_CATALOG.filter((role) => role.canDelegate).map((role) => role.slug)).toEqual([
+      "lead",
+      "fanout-orchestrator",
+    ]);
   });
 
   it("renders for every catalog role without dropping or truncating a section", () => {
