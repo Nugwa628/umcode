@@ -520,7 +520,8 @@ export const startDeviceSignIn: (input: {
     {
       method: "POST",
       url: (urls) => urls.deviceSignInStart(),
-      request: ({ client, headers }) => client.deviceSignInStart({ headers }),
+      request: ({ client, headers }) =>
+        client.deviceSignInStart({ headers, payload: { mode: input.mode } }),
     },
     {
       message: msg("Could not start T3 Connect sign-in."),
@@ -532,29 +533,49 @@ export const startDeviceSignIn: (input: {
 
 export const pollDeviceSignIn: (input: {
   readonly target: CloudLinkTarget;
-  readonly deviceCode: string;
-  readonly mode: CloudLinkMode;
+  readonly attemptId: string;
 }) => Effect.Effect<
   EnvironmentCloudDeviceSignInPollResult,
   CloudEnvironmentLinkError,
   CloudLinkServices
 > = Effect.fn("linkEnvironment.pollDeviceSignIn")(function* (input: {
   readonly target: CloudLinkTarget;
-  readonly deviceCode: string;
-  readonly mode: CloudLinkMode;
+  readonly attemptId: string;
 }) {
-  const { target, ...payload } = input;
   return yield* connectRequest(
-    target,
+    input.target,
     {
       method: "POST",
       url: (urls) => urls.deviceSignInPoll(),
-      request: ({ client, headers }) => client.deviceSignInPoll({ headers, payload }),
+      request: ({ client, headers }) =>
+        client.deviceSignInPoll({ headers, payload: { attemptId: input.attemptId } }),
     },
     {
       message: msg("Could not finish T3 Connect sign-in."),
       withDetail: ({ detail }: { detail: string }) =>
         msg`Could not finish T3 Connect sign-in: ${{ detail }}`,
+    },
+  );
+});
+
+export const cancelDeviceSignIn: (input: {
+  readonly target: CloudLinkTarget;
+  readonly attemptId: string;
+}) => Effect.Effect<void, CloudEnvironmentLinkError, CloudLinkServices> = Effect.fn(
+  "linkEnvironment.cancelDeviceSignIn",
+)(function* (input: { readonly target: CloudLinkTarget; readonly attemptId: string }) {
+  yield* connectRequest(
+    input.target,
+    {
+      method: "POST",
+      url: (urls) => urls.deviceSignInCancel(),
+      request: ({ client, headers }) =>
+        client.deviceSignInCancel({ headers, payload: { attemptId: input.attemptId } }),
+    },
+    {
+      message: msg("Could not cancel T3 Connect sign-in."),
+      withDetail: ({ detail }: { detail: string }) =>
+        msg`Could not cancel T3 Connect sign-in: ${{ detail }}`,
     },
   );
 });

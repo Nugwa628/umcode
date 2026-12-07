@@ -1,6 +1,7 @@
 import {
-  type EnvironmentCloudDeviceSignInPollRequest,
+  type EnvironmentCloudDeviceSignInAttemptRequest,
   type EnvironmentCloudDeviceSignInPollResult,
+  type EnvironmentCloudDeviceSignInStartRequest,
   type EnvironmentCloudDeviceSignInStartResult,
   type EnvironmentCloudLinkStateResult,
   type EnvironmentCloudPreferencesRequest,
@@ -41,6 +42,8 @@ import {
   verifyRelayJwt,
 } from "@t3tools/shared/relayJwt";
 import { isSecureRelayUrl, normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import { isClerkDeviceVerificationUrl } from "@t3tools/shared/relayAuth";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -71,6 +74,7 @@ import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import { makeRelayEnvironmentClient } from "../relay/relayEnvironmentClient.ts";
 import { loopbackUrlHostForAddress } from "../startupAccess.ts";
 import {
+  CLOUD_CLI_DESIRED_LINK_SECRET,
   type CliDesiredLinkMode,
   dropRevokedCloudLink,
   readCliDesiredCloudLink,
@@ -130,6 +134,11 @@ export const CLOUD_REPLAY_MARKER_PREFIXES = [
   CLOUD_HEALTH_JTI_PREFIX,
 ] as const;
 const MANAGED_ENDPOINT_PROVISION_REQUEST_TIMEOUT = Duration.minutes(2);
+// Pending device-code sign-ins live only in memory; a handful covers retries from several clients.
+const DEVICE_SIGN_IN_MAX_ATTEMPTS = 4;
+const DEVICE_SIGN_IN_MIN_INTERVAL_MS = 1_000;
+// RFC 8628 §3.5: slow_down adds five seconds to the polling interval.
+const DEVICE_SIGN_IN_SLOW_DOWN_MS = 5_000;
 const RELAY_CONFIG_FIELD_MESSAGES = {
   relayUrl: "Relay URL must be a secure absolute HTTPS URL.",
   relayIssuer: "Relay issuer must be a secure absolute HTTPS URL.",
@@ -268,6 +277,7 @@ const INTERNAL_OPERATION_MESSAGES = {
   "answer-health": "Could not answer cloud health request.",
   "issue-credential": "Could not issue cloud connection credential.",
   "device-sign-in": "Could not sign in to T3 Connect.",
+  "device-sign-in-url": "T3 Connect returned a sign-in page outside its sign-in service.",
   "device-sign-out": "Could not sign out of T3 Connect.",
 } as const;
 
@@ -314,6 +324,8 @@ export const shouldRetryCloudLink = (error: unknown): boolean =>
 
 const rollbackFailed = (cause: unknown) =>
   Effect.logWarning("Could not roll back a T3 Connect preference", { cause });
+
+const isCloudLinkInternalError = Schema.is(CloudLinkInternalError);
 
 const isDeviceSignInError = Schema.is(
   Schema.Union([
@@ -511,13 +523,15 @@ export class CloudLink extends Context.Service<
       | ManagedLimits.ManagedPolicyRefusedError
     >;
     /** Starts a device-code sign-in with the CLI OAuth client, for clients without in-app Clerk. */
-    readonly startDeviceSignIn: () => Effect.Effect<
+    readonly startDeviceSignIn: (
+      input: EnvironmentCloudDeviceSignInStartRequest,
+    ) => Effect.Effect<
       EnvironmentCloudDeviceSignInStartResult,
       CloudLinkInternalError | ManagedLimits.ManagedPolicyRefusedError
     >;
-    /** Polls once; on approval stores the credential and links this environment now. */
+    /** Polls Clerk at most once per interval; on approval stores the credential and links now. */
     readonly pollDeviceSignIn: (
-      input: EnvironmentCloudDeviceSignInPollRequest,
+      input: EnvironmentCloudDeviceSignInAttemptRequest,
     ) => Effect.Effect<
       EnvironmentCloudDeviceSignInPollResult,
       | CloudLinkAccountMismatchError
@@ -531,6 +545,9 @@ export class CloudLink extends Context.Service<
       | ManagedLimits.ManagedPolicyRefusedError
       | RelayRequestError
     >;
+    readonly cancelDeviceSignIn: (
+      input: EnvironmentCloudDeviceSignInAttemptRequest,
+    ) => Effect.Effect<void>;
     /** Unlinks, removes the relay record with the CLI credential, and forgets that credential. */
     readonly deviceSignOut: () => Effect.Effect<
       EnvironmentCloudRelayConfigResult,
@@ -1012,18 +1029,67 @@ const make = Effect.gen(function* () {
 
   const withOAuthHttp = Effect.provideService(HttpClient.HttpClient, httpClient);
 
+  interface DeviceSignInAttempt {
+    readonly deviceCode: string;
+    readonly mode: CliDesiredLinkMode;
+    readonly expiresAtMs: number;
+    intervalMs: number;
+    nextPollAtMs: number;
+    polling: boolean;
+  }
+  // Raw device codes are bearer secrets for the sign-in, so they never leave this process.
+  const deviceSignInAttempts = new Map<string, DeviceSignInAttempt>();
+
+  const pruneDeviceSignInAttempts = (nowMs: number) => {
+    for (const [id, attempt] of deviceSignInAttempts) {
+      if (attempt.expiresAtMs <= nowMs) deviceSignInAttempts.delete(id);
+    }
+    // Map iteration is insertion order, so this evicts the oldest attempts first.
+    for (const id of deviceSignInAttempts.keys()) {
+      if (deviceSignInAttempts.size < DEVICE_SIGN_IN_MAX_ATTEMPTS) break;
+      deviceSignInAttempts.delete(id);
+    }
+  };
+
   const startDeviceSignIn = Effect.fn("environment.cloud.startDeviceSignIn")(
-    function* () {
+    function* (input: EnvironmentCloudDeviceSignInStartRequest) {
+      const metadata = yield* cloudCliOAuthConfig;
       const authorization = yield* CliTokenManager.startDeviceAuthorization().pipe(withOAuthHttp);
-      return {
+      const verificationUrl = [
+        authorization.verificationUriComplete,
+        authorization.verificationUri,
+      ].find(
+        (url): url is string =>
+          url !== undefined && isClerkDeviceVerificationUrl(url, metadata.clerkPublishableKey),
+      );
+      if (verificationUrl === undefined) {
+        return yield* new CloudLinkInternalError({ operation: "device-sign-in-url" });
+      }
+      const intervalMs = Math.max(
+        DEVICE_SIGN_IN_MIN_INTERVAL_MS,
+        Duration.toMillis(authorization.interval),
+      );
+      const expiresInMs = Math.max(intervalMs, Duration.toMillis(authorization.expiresIn));
+      const nowMs = yield* Clock.currentTimeMillis;
+      pruneDeviceSignInAttempts(nowMs);
+      const attemptId = yield* random.uuidV4();
+      deviceSignInAttempts.set(attemptId, {
         deviceCode: authorization.deviceCode,
+        mode: input.mode,
+        expiresAtMs: nowMs + expiresInMs,
+        intervalMs,
+        nextPollAtMs: nowMs + intervalMs,
+        polling: false,
+      });
+      return {
+        attemptId,
         userCode: authorization.userCode,
-        verificationUrl: authorization.verificationUriComplete ?? authorization.verificationUri,
-        intervalSeconds: Duration.toSeconds(authorization.interval),
-        expiresInSeconds: Duration.toSeconds(authorization.expiresIn),
+        verificationUrl,
+        intervalSeconds: intervalMs / 1_000,
+        expiresInSeconds: Math.floor(expiresInMs / 1_000),
       } satisfies EnvironmentCloudDeviceSignInStartResult;
     },
-    Effect.catch(internalError("device-sign-in")),
+    Effect.catchIf((error) => !isCloudLinkInternalError(error), internalError("device-sign-in")),
   );
 
   const pollDeviceAuthorization = (deviceCode: string) =>
@@ -1045,74 +1111,187 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const pollDeviceSignIn = Effect.fn("environment.cloud.pollDeviceSignIn")(function* (
-    input: EnvironmentCloudDeviceSignInPollRequest,
+  const deleteRelayEnvironmentLink = (relayUrl: string, accessToken: string) =>
+    environment.getEnvironmentId.pipe(
+      Effect.flatMap((environmentId) =>
+        HttpClientRequest.delete(
+          `${relayUrl}/v1/client/environment-links/${encodeURIComponent(environmentId)}`,
+        ).pipe(
+          HttpClientRequest.bearerToken(accessToken),
+          httpClient.execute,
+          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+          Effect.flatMap(filterRelayResponse),
+          // Drain the body so the connection can be reused.
+          Effect.flatMap((response) => Effect.ignore(response.text)),
+          Effect.timeout("10 seconds"),
+          withRelayClientTracing,
+        ),
+      ),
+    );
+
+  const restoreSecret = (name: string, previous: Option.Option<Uint8Array>) =>
+    Option.match(previous, {
+      onNone: () => secrets.remove(name),
+      onSome: (bytes) => secrets.set(name, bytes),
+    });
+
+  /**
+   * Stores the approved credential and links under the link-state lock as one step: on failure it
+   * restores the previous credential, desired link mode, and publishing preference.
+   */
+  const completeDeviceSignIn = Effect.fn("environment.cloud.completeDeviceSignIn")(function* (
+    token: CliTokenManager.PersistedToken,
+    mode: CliDesiredLinkMode,
+    origin: string,
   ) {
-    const result = yield* pollDeviceAuthorization(input.deviceCode);
-    if (result._tag === "Pending") {
-      return { status: "pending", slowDown: result.slowDown } as const;
+    return yield* endpointRuntime.withLinkStateLock(
+      Effect.gen(function* () {
+        const previousToken = yield* cliTokenManager.getExisting.pipe(
+          Effect.catch(internalError("device-sign-in")),
+        );
+        const previousDesired = yield* secrets.get(CLOUD_CLI_DESIRED_LINK_SECRET);
+        const previousPublish = yield* secrets.get(PUBLISH_AGENT_ACTIVITY_SECRET);
+        // Each step runs even if an earlier one fails.
+        const rollback = Effect.forEach(
+          [
+            Option.match(previousToken, {
+              onNone: () => cliTokenManager.clear,
+              onSome: (previous) => cliTokenManager.store(previous),
+            }),
+            restoreSecret(CLOUD_CLI_DESIRED_LINK_SECRET, previousDesired),
+            restoreSecret(PUBLISH_AGENT_ACTIVITY_SECRET, previousPublish),
+          ],
+          (step) => step.pipe(Effect.catch(rollbackFailed)),
+          { discard: true },
+        );
+        return yield* Effect.gen(function* () {
+          yield* cliTokenManager.store(token).pipe(Effect.catch(internalError("device-sign-in")));
+          // A revoked link is dead; dropping it lets a sign-in with any account replace it.
+          yield* dropRevokedCloudLink.pipe(withSecrets);
+          yield* setCliDesiredCloudLink(true, mode).pipe(withSecrets);
+          // Same as `connect link --publish-only`: that link exists only to publish.
+          if (mode === "publish_only") {
+            yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, stringToBytes("true"));
+          }
+          return yield* reconcileDesiredCloudLinkWith(origin).pipe(
+            // The relay link is already created; release it so another account keeps no stray link.
+            Effect.tapError((error) =>
+              error._tag === "CloudLinkAccountMismatchError"
+                ? requireRelayUrl.pipe(
+                    Effect.flatMap((relayUrl) =>
+                      deleteRelayEnvironmentLink(relayUrl, token.accessToken),
+                    ),
+                    Effect.ignore,
+                  )
+                : Effect.void,
+            ),
+          );
+        }).pipe(Effect.onError(() => rollback));
+      }),
+    );
+  }, Effect.uninterruptible);
+
+  const registerDeviceSignInTunnel = Effect.fn("environment.cloud.registerDeviceSignInTunnel")(
+    function* (origin: string) {
+      const registration = yield* registerManagedTunnelRecovery(origin).pipe(
+        Effect.retry({
+          times: 2,
+          while: (error) =>
+            shouldRetryCloudLink(error) && error._tag !== "CloudLinkEndpointUnavailableError",
+        }),
+      );
+      switch (registration.status) {
+        case "superseded":
+          return yield* new CloudLinkTunnelSupersededError({});
+        case "recovery_required":
+          return yield* endpointRuntime.requestRecovery(registration.config);
+        case "revoked":
+          // Link state reports the revoked link, and the client offers to sign in again.
+          return yield* Effect.logWarning("T3 Connect revoked the link right after sign-in.");
+        default:
+          return;
+      }
+    },
+  );
+
+  const pollDeviceSignIn = Effect.fn("environment.cloud.pollDeviceSignIn")(function* (
+    input: EnvironmentCloudDeviceSignInAttemptRequest,
+  ) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const attempt = deviceSignInAttempts.get(input.attemptId);
+    if (attempt === undefined || attempt.expiresAtMs <= nowMs) {
+      deviceSignInAttempts.delete(input.attemptId);
+      return yield* new CloudLinkDeviceSignInRejectedError({ reason: "expired" });
     }
-    yield* cliTokenManager.store(result.token).pipe(Effect.catch(internalError("device-sign-in")));
+    // Clerk sees at most one request per interval, however often clients ask.
+    if (attempt.polling || nowMs < attempt.nextPollAtMs) {
+      const waitMs = attempt.polling ? attempt.intervalMs : attempt.nextPollAtMs - nowMs;
+      return { status: "pending", retryAfterSeconds: Math.ceil(waitMs / 1_000) } as const;
+    }
+    attempt.polling = true;
+    const result = yield* pollDeviceAuthorization(attempt.deviceCode).pipe(
+      Effect.ensuring(Effect.sync(() => void (attempt.polling = false))),
+      Effect.tapError(() => Effect.sync(() => void deviceSignInAttempts.delete(input.attemptId))),
+    );
+    if (result._tag === "Pending") {
+      if (result.slowDown) attempt.intervalMs += DEVICE_SIGN_IN_SLOW_DOWN_MS;
+      attempt.nextPollAtMs = (yield* Clock.currentTimeMillis) + attempt.intervalMs;
+      return {
+        status: "pending",
+        retryAfterSeconds: Math.ceil(attempt.intervalMs / 1_000),
+      } as const;
+    }
+    // The device code is single-use; consume the attempt before linking.
+    deviceSignInAttempts.delete(input.attemptId);
     const address = httpServer.address;
     if (typeof address === "string" || !("port" in address)) {
       return yield* new CloudLinkInternalError({ operation: "resolve-server-origin" });
     }
     const origin = `http://${loopbackUrlHostForAddress(address)}:${address.port}`;
-    const wasDesired = yield* readCliDesiredCloudLink.pipe(
-      withSecrets,
-      Effect.catch(internalError("persist-desired-link")),
-    );
-    // Same path as `connect link` followed by a restart, without the restart.
-    const mode = yield* endpointRuntime
-      .withLinkStateLock(
-        Effect.gen(function* () {
-          yield* setCliDesiredCloudLink(true, input.mode).pipe(
-            withSecrets,
-            Effect.catch(internalError("persist-desired-link")),
-          );
-          return yield* reconcileDesiredCloudLinkWith(origin);
-        }),
-      )
-      .pipe(
-        Effect.tapError(() =>
-          wasDesired ? Effect.void : Effect.ignore(setCliDesiredCloudLink(false).pipe(withSecrets)),
-        ),
-      );
-    if (mode === "managed") {
-      const registration = yield* registerManagedTunnelRecovery(origin);
-      if (registration.status === "recovery_required") {
-        yield* endpointRuntime.requestRecovery(registration.config);
+    // A client that disconnects now must not leave a linked environment without its tunnel.
+    yield* Effect.gen(function* () {
+      const mode = yield* completeDeviceSignIn(result.token, attempt.mode, origin);
+      if (mode === "managed") {
+        yield* registerDeviceSignInTunnel(origin);
       }
-    }
+    }).pipe(Effect.uninterruptible);
     return { status: "linked", identity: result.identity } as const;
   }, Effect.mapError(toDeviceSignInError));
 
-  const deviceSignOut = Effect.fn("environment.cloud.deviceSignOut")(function* () {
-    const token = yield* cliTokenManager.getExisting.pipe(
-      Effect.orElseSucceed(() => Option.none<CliTokenManager.PersistedToken>()),
-    );
-    const result = yield* unlink();
-    if (Option.isSome(token)) {
-      const environmentId = yield* environment.getEnvironmentId;
-      yield* requireRelayUrl.pipe(
-        Effect.flatMap((relayUrl) =>
-          HttpClientRequest.delete(
-            `${relayUrl}/v1/client/environment-links/${encodeURIComponent(environmentId)}`,
-          ).pipe(
-            HttpClientRequest.bearerToken(token.value.accessToken),
-            httpClient.execute,
-            Effect.flatMap(filterRelayResponse),
-            Effect.timeout("10 seconds"),
-          ),
-        ),
-        Effect.catch((cause) =>
-          Effect.logWarning("Could not remove this environment from T3 Connect", { cause }),
-        ),
+  const cancelDeviceSignIn = Effect.fn("environment.cloud.cancelDeviceSignIn")(
+    (input: EnvironmentCloudDeviceSignInAttemptRequest) =>
+      Effect.sync(() => void deviceSignInAttempts.delete(input.attemptId)),
+  );
+
+  /** Signs out under the link-state lock, so it cannot clear a sign-in that finished after it began. */
+  const deviceSignOut = Effect.fn("environment.cloud.deviceSignOut")(
+    function* () {
+      deviceSignInAttempts.clear();
+      return yield* endpointRuntime.withLinkStateLock(
+        Effect.gen(function* () {
+          const token = yield* cliTokenManager.getExisting.pipe(
+            Effect.orElseSucceed(() => Option.none<CliTokenManager.PersistedToken>()),
+          );
+          const relayUrl = yield* secrets.get(RELAY_URL_SECRET);
+          const result = yield* unlinkLocked;
+          if (Option.isSome(token) && Option.isSome(relayUrl)) {
+            yield* deleteRelayEnvironmentLink(
+              bytesToString(relayUrl.value),
+              token.value.accessToken,
+            ).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Could not remove this environment from T3 Connect", { cause }),
+              ),
+            );
+          }
+          yield* cliTokenManager.clear.pipe(Effect.catch(internalError("device-sign-out")));
+          return result;
+        }),
       );
-    }
-    yield* cliTokenManager.clear.pipe(Effect.catch(internalError("device-sign-out")));
-    return result;
-  });
+    },
+    Effect.uninterruptible,
+    Effect.catchIf(ServerSecretStore.isSecretStoreError, internalError("device-sign-out")),
+  );
 
   const makeManagedTunnelRecoveryProof = Effect.fn(
     "environment.cloud.makeManagedTunnelRecoveryProof",
@@ -1518,30 +1697,30 @@ const make = Effect.gen(function* () {
     Effect.catchIf(ServerSecretStore.isSecretStoreError, internalError("read-relay-config")),
   );
 
+  const unlinkLocked = Effect.gen(function* () {
+    const endpointRuntimeStatus = yield* endpointRuntime.applyConfig(null);
+    yield* Effect.all(
+      [
+        secrets.remove(CLOUD_LINKED_USER_ID),
+        secrets.remove(RELAY_URL_SECRET),
+        secrets.remove(RELAY_ISSUER_SECRET),
+        secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+        secrets.remove(CLOUD_MINT_PUBLIC_KEY),
+        secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+        secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
+        secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
+        secrets.remove(HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET),
+        secrets.remove(CLOUD_LINK_REVOKED),
+      ],
+      { concurrency: 10 },
+    );
+    yield* setCliDesiredCloudLink(false).pipe(withSecrets);
+    return { ok: true, endpointRuntimeStatus } satisfies EnvironmentCloudRelayConfigResult;
+  });
+
   const unlink = Effect.fn("environment.cloud.unlink")(
     function* () {
-      return yield* endpointRuntime.withLinkStateLock(
-        Effect.gen(function* () {
-          const endpointRuntimeStatus = yield* endpointRuntime.applyConfig(null);
-          yield* Effect.all(
-            [
-              secrets.remove(CLOUD_LINKED_USER_ID),
-              secrets.remove(RELAY_URL_SECRET),
-              secrets.remove(RELAY_ISSUER_SECRET),
-              secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-              secrets.remove(CLOUD_MINT_PUBLIC_KEY),
-              secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
-              secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
-              secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
-              secrets.remove(HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET),
-              secrets.remove(CLOUD_LINK_REVOKED),
-            ],
-            { concurrency: 10 },
-          );
-          yield* setCliDesiredCloudLink(false).pipe(withSecrets);
-          return { ok: true, endpointRuntimeStatus } satisfies EnvironmentCloudRelayConfigResult;
-        }),
-      );
+      return yield* endpointRuntime.withLinkStateLock(unlinkLocked);
     },
     Effect.catchIf(ServerSecretStore.isSecretStoreError, internalError("remove-relay-config")),
   );
@@ -1882,7 +2061,13 @@ const make = Effect.gen(function* () {
       mintCredential: refused,
       startDeviceSignIn: refused,
       pollDeviceSignIn: refused,
-      deviceSignOut: Effect.fn("CloudLink.deviceSignOutByPolicy")(() => unlink()),
+      cancelDeviceSignIn,
+      // Connect is off, so the relay is not contacted; the CLI credential is still forgotten.
+      deviceSignOut: Effect.fn("CloudLink.deviceSignOutByPolicy")(function* () {
+        const result = yield* unlink();
+        yield* cliTokenManager.clear.pipe(Effect.catch(internalError("device-sign-out")));
+        return result;
+      }),
       reconcileDesiredLinkIfStillDesired: notDesired,
       registerManagedTunnelRecovery: notLinked,
       recoverManagedTunnel: notStarted,
@@ -1902,6 +2087,7 @@ const make = Effect.gen(function* () {
     mintCredential,
     startDeviceSignIn,
     pollDeviceSignIn,
+    cancelDeviceSignIn,
     deviceSignOut,
     reconcileDesiredLinkIfStillDesired,
     registerManagedTunnelRecovery,

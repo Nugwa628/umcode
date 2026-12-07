@@ -109,6 +109,11 @@ const toHttpErrorOrUnavailable = <A, R>(
     ),
   );
 
+// Signing in links the environment, which needs both relay configuration and relay preferences.
+const requireDeviceSignInScopes = requireEnvironmentScope(AuthRelayConfigureScope).pipe(
+  Effect.andThen(requireEnvironmentScope(AuthRelayWriteScope)),
+);
+
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "connect",
@@ -161,17 +166,23 @@ export const layer = HttpApiBuilder.group(
           ),
         ),
       )
-      .handle("deviceSignInStart", () =>
-        requireEnvironmentScope(AuthRelayConfigureScope).pipe(
-          Effect.andThen(requireEnvironmentScope(AuthRelayWriteScope)),
-          Effect.andThen(toHttpError(cloudLink.startDeviceSignIn())),
-        ),
+      .handle("deviceSignInStart", ({ payload }) =>
+        Effect.gen(function* () {
+          yield* requireDeviceSignInScopes;
+          const started = yield* toHttpError(cloudLink.startDeviceSignIn(payload));
+          yield* appendCloudCredentialResponseHeaders;
+          return started;
+        }),
       )
       .handle("deviceSignInPoll", ({ payload }) =>
-        requireEnvironmentScope(AuthRelayConfigureScope).pipe(
-          Effect.andThen(requireEnvironmentScope(AuthRelayWriteScope)),
-          Effect.andThen(toHttpErrorOrUnavailable(cloudLink.pollDeviceSignIn(payload))),
-        ),
+        Effect.gen(function* () {
+          yield* requireDeviceSignInScopes;
+          yield* appendCloudCredentialResponseHeaders;
+          return yield* toHttpErrorOrUnavailable(cloudLink.pollDeviceSignIn(payload));
+        }),
+      )
+      .handle("deviceSignInCancel", ({ payload }) =>
+        requireDeviceSignInScopes.pipe(Effect.andThen(cloudLink.cancelDeviceSignIn(payload))),
       )
       .handle("deviceSignOut", () =>
         requireEnvironmentScope(AuthRelayWriteScope).pipe(
