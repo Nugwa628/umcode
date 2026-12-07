@@ -63,6 +63,7 @@ const connectErrorCases = {
   CloudLinkRelayConfigInvalidError: badRequest,
   CloudLinkOriginInvalidError: badRequest,
   CloudLinkNotLinkedError: badRequest,
+  CloudLinkDeviceSignInRejectedError: badRequest,
   CloudLinkAccountMismatchError: conflict,
   CloudLinkAuthorizationMissingError: unauthorized,
   CloudLinkProofRejectedError: unauthorized,
@@ -158,6 +159,23 @@ export const layer = HttpApiBuilder.group(
           Effect.andThen(
             toHttpError(cloudLink.updateLiveActivityPreference(payload.liveActivitiesEnabled)),
           ),
+        ),
+      )
+      .handle("deviceSignInStart", () =>
+        requireEnvironmentScope(AuthRelayConfigureScope).pipe(
+          Effect.andThen(requireEnvironmentScope(AuthRelayWriteScope)),
+          Effect.andThen(toHttpError(cloudLink.startDeviceSignIn())),
+        ),
+      )
+      .handle("deviceSignInPoll", ({ payload }) =>
+        requireEnvironmentScope(AuthRelayConfigureScope).pipe(
+          Effect.andThen(requireEnvironmentScope(AuthRelayWriteScope)),
+          Effect.andThen(toHttpErrorOrUnavailable(cloudLink.pollDeviceSignIn(payload))),
+        ),
+      )
+      .handle("deviceSignOut", () =>
+        requireEnvironmentScope(AuthRelayWriteScope).pipe(
+          Effect.andThen(toHttpError(cloudLink.deviceSignOut())),
         ),
       )
       .handle("health", ({ payload }) =>

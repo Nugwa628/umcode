@@ -1,4 +1,7 @@
 import {
+  type EnvironmentCloudDeviceSignInPollRequest,
+  type EnvironmentCloudDeviceSignInPollResult,
+  type EnvironmentCloudDeviceSignInStartResult,
   type EnvironmentCloudLinkStateResult,
   type EnvironmentCloudPreferencesRequest,
   type EnvironmentCloudRelayConfigResult,
@@ -98,11 +101,11 @@ import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { relayUrlConfig } from "./publicConfig.ts";
+import { cloudCliOAuthConfig, relayUrlConfig } from "./publicConfig.ts";
 import {
   filterRelayResponse,
   relayRequestError,
-  type RelayRequestError,
+  RelayRequestError,
   shouldRetryRelayRequest,
 } from "./relayResponse.ts";
 import {
@@ -169,6 +172,17 @@ export class CloudLinkNotLinkedError extends Schema.TaggedError<CloudLinkNotLink
 ) {
   override get message(): string {
     return "Link this environment to T3 Connect first.";
+  }
+}
+
+export class CloudLinkDeviceSignInRejectedError extends Schema.TaggedError<CloudLinkDeviceSignInRejectedError>()(
+  "CloudLinkDeviceSignInRejectedError",
+  { reason: Schema.Literals(["denied", "expired"]) },
+) {
+  override get message(): string {
+    return this.reason === "denied"
+      ? "T3 Connect sign-in was denied in the browser."
+      : "The T3 Connect sign-in code expired. Start again.";
   }
 }
 
@@ -253,6 +267,8 @@ const INTERNAL_OPERATION_MESSAGES = {
   "persist-preferences": "Could not persist environment cloud preferences.",
   "answer-health": "Could not answer cloud health request.",
   "issue-credential": "Could not issue cloud connection credential.",
+  "device-sign-in": "Could not sign in to T3 Connect.",
+  "device-sign-out": "Could not sign out of T3 Connect.",
 } as const;
 
 export class CloudLinkInternalError extends Schema.TaggedError<CloudLinkInternalError>()(
@@ -287,6 +303,7 @@ const isPermanentLinkError = Schema.is(
     CloudLinkProofRejectedError,
     CloudLinkProofReplayedError,
     CloudLinkTunnelSupersededError,
+    CloudLinkDeviceSignInRejectedError,
   ]),
 );
 
@@ -297,6 +314,26 @@ export const shouldRetryCloudLink = (error: unknown): boolean =>
 
 const rollbackFailed = (cause: unknown) =>
   Effect.logWarning("Could not roll back a T3 Connect preference", { cause });
+
+const isDeviceSignInError = Schema.is(
+  Schema.Union([
+    CloudLinkAccountMismatchError,
+    CloudLinkAuthorizationMissingError,
+    CloudLinkDeviceSignInRejectedError,
+    CloudLinkEndpointUnavailableError,
+    CloudLinkInternalError,
+    CloudLinkOriginInvalidError,
+    CloudLinkRelayConfigInvalidError,
+    CloudLinkTunnelSupersededError,
+    ManagedLimits.ManagedPolicyRefusedError,
+    RelayRequestError,
+  ]),
+);
+
+const toDeviceSignInError = (error: unknown) =>
+  isDeviceSignInError(error)
+    ? error
+    : new CloudLinkInternalError({ operation: "device-sign-in", cause: error });
 
 const requireRelayUrl = relayUrlConfig.pipe(
   Effect.mapError(
@@ -382,6 +419,7 @@ type ManagedTunnelRecoveryProofInput = {
 export type CloudLinkError =
   | CloudLinkAccountMismatchError
   | CloudLinkAuthorizationMissingError
+  | CloudLinkDeviceSignInRejectedError
   | CloudLinkEndpointUnavailableError
   | CloudLinkInternalError
   | CloudLinkNotLinkedError
@@ -471,6 +509,32 @@ export class CloudLink extends Context.Service<
       | CloudLinkInternalError
       | EnvironmentAuth.ServerAuthInternalError
       | ManagedLimits.ManagedPolicyRefusedError
+    >;
+    /** Starts a device-code sign-in with the CLI OAuth client, for clients without in-app Clerk. */
+    readonly startDeviceSignIn: () => Effect.Effect<
+      EnvironmentCloudDeviceSignInStartResult,
+      CloudLinkInternalError | ManagedLimits.ManagedPolicyRefusedError
+    >;
+    /** Polls once; on approval stores the credential and links this environment now. */
+    readonly pollDeviceSignIn: (
+      input: EnvironmentCloudDeviceSignInPollRequest,
+    ) => Effect.Effect<
+      EnvironmentCloudDeviceSignInPollResult,
+      | CloudLinkAccountMismatchError
+      | CloudLinkAuthorizationMissingError
+      | CloudLinkDeviceSignInRejectedError
+      | CloudLinkEndpointUnavailableError
+      | CloudLinkInternalError
+      | CloudLinkOriginInvalidError
+      | CloudLinkRelayConfigInvalidError
+      | CloudLinkTunnelSupersededError
+      | ManagedLimits.ManagedPolicyRefusedError
+      | RelayRequestError
+    >;
+    /** Unlinks, removes the relay record with the CLI credential, and forgets that credential. */
+    readonly deviceSignOut: () => Effect.Effect<
+      EnvironmentCloudRelayConfigResult,
+      CloudLinkInternalError
     >;
     readonly reconcileDesiredLinkIfStillDesired: (
       localOrigin: string,
@@ -944,6 +1008,110 @@ const make = Effect.gen(function* () {
         return yield* reconcileDesiredCloudLinkWith(localOrigin);
       }),
     );
+  });
+
+  const withOAuthHttp = Effect.provideService(HttpClient.HttpClient, httpClient);
+
+  const startDeviceSignIn = Effect.fn("environment.cloud.startDeviceSignIn")(
+    function* () {
+      const authorization = yield* CliTokenManager.startDeviceAuthorization().pipe(withOAuthHttp);
+      return {
+        deviceCode: authorization.deviceCode,
+        userCode: authorization.userCode,
+        verificationUrl: authorization.verificationUriComplete ?? authorization.verificationUri,
+        intervalSeconds: Duration.toSeconds(authorization.interval),
+        expiresInSeconds: Duration.toSeconds(authorization.expiresIn),
+      } satisfies EnvironmentCloudDeviceSignInStartResult;
+    },
+    Effect.catch(internalError("device-sign-in")),
+  );
+
+  const pollDeviceAuthorization = (deviceCode: string) =>
+    cloudCliOAuthConfig.pipe(
+      Effect.flatMap((metadata) =>
+        CliTokenManager.pollDeviceAuthorizationOnce(metadata, deviceCode),
+      ),
+      withOAuthHttp,
+      Effect.catchTags({
+        CloudCliAuthorizationDeniedError: () =>
+          Effect.fail(new CloudLinkDeviceSignInRejectedError({ reason: "denied" })),
+        CloudCliAuthorizationTimeoutError: () =>
+          Effect.fail(new CloudLinkDeviceSignInRejectedError({ reason: "expired" })),
+      }),
+      Effect.mapError((error) =>
+        error._tag === "CloudLinkDeviceSignInRejectedError"
+          ? error
+          : new CloudLinkInternalError({ operation: "device-sign-in", cause: error }),
+      ),
+    );
+
+  const pollDeviceSignIn = Effect.fn("environment.cloud.pollDeviceSignIn")(function* (
+    input: EnvironmentCloudDeviceSignInPollRequest,
+  ) {
+    const result = yield* pollDeviceAuthorization(input.deviceCode);
+    if (result._tag === "Pending") {
+      return { status: "pending", slowDown: result.slowDown } as const;
+    }
+    yield* cliTokenManager.store(result.token).pipe(Effect.catch(internalError("device-sign-in")));
+    const address = httpServer.address;
+    if (typeof address === "string" || !("port" in address)) {
+      return yield* new CloudLinkInternalError({ operation: "resolve-server-origin" });
+    }
+    const origin = `http://${loopbackUrlHostForAddress(address)}:${address.port}`;
+    const wasDesired = yield* readCliDesiredCloudLink.pipe(
+      withSecrets,
+      Effect.catch(internalError("persist-desired-link")),
+    );
+    // Same path as `connect link` followed by a restart, without the restart.
+    const mode = yield* endpointRuntime
+      .withLinkStateLock(
+        Effect.gen(function* () {
+          yield* setCliDesiredCloudLink(true, input.mode).pipe(
+            withSecrets,
+            Effect.catch(internalError("persist-desired-link")),
+          );
+          return yield* reconcileDesiredCloudLinkWith(origin);
+        }),
+      )
+      .pipe(
+        Effect.tapError(() =>
+          wasDesired ? Effect.void : Effect.ignore(setCliDesiredCloudLink(false).pipe(withSecrets)),
+        ),
+      );
+    if (mode === "managed") {
+      const registration = yield* registerManagedTunnelRecovery(origin);
+      if (registration.status === "recovery_required") {
+        yield* endpointRuntime.requestRecovery(registration.config);
+      }
+    }
+    return { status: "linked", identity: result.identity } as const;
+  }, Effect.mapError(toDeviceSignInError));
+
+  const deviceSignOut = Effect.fn("environment.cloud.deviceSignOut")(function* () {
+    const token = yield* cliTokenManager.getExisting.pipe(
+      Effect.orElseSucceed(() => Option.none<CliTokenManager.PersistedToken>()),
+    );
+    const result = yield* unlink();
+    if (Option.isSome(token)) {
+      const environmentId = yield* environment.getEnvironmentId;
+      yield* requireRelayUrl.pipe(
+        Effect.flatMap((relayUrl) =>
+          HttpClientRequest.delete(
+            `${relayUrl}/v1/client/environment-links/${encodeURIComponent(environmentId)}`,
+          ).pipe(
+            HttpClientRequest.bearerToken(token.value.accessToken),
+            httpClient.execute,
+            Effect.flatMap(filterRelayResponse),
+            Effect.timeout("10 seconds"),
+          ),
+        ),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not remove this environment from T3 Connect", { cause }),
+        ),
+      );
+    }
+    yield* cliTokenManager.clear.pipe(Effect.catch(internalError("device-sign-out")));
+    return result;
   });
 
   const makeManagedTunnelRecoveryProof = Effect.fn(
@@ -1712,6 +1880,9 @@ const make = Effect.gen(function* () {
       updateLiveActivityPreference: refused,
       answerHealthRequest: refused,
       mintCredential: refused,
+      startDeviceSignIn: refused,
+      pollDeviceSignIn: refused,
+      deviceSignOut: Effect.fn("CloudLink.deviceSignOutByPolicy")(() => unlink()),
       reconcileDesiredLinkIfStillDesired: notDesired,
       registerManagedTunnelRecovery: notLinked,
       recoverManagedTunnel: notStarted,
@@ -1729,6 +1900,9 @@ const make = Effect.gen(function* () {
     updateLiveActivityPreference,
     answerHealthRequest,
     mintCredential,
+    startDeviceSignIn,
+    pollDeviceSignIn,
+    deviceSignOut,
     reconcileDesiredLinkIfStillDesired,
     registerManagedTunnelRecovery,
     recoverManagedTunnel,
