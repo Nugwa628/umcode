@@ -106,6 +106,13 @@ export const V15_TO_V14_STATEMENTS: ReadonlyArray<string> = [
   "PRAGMA foreign_keys = ON",
 ];
 
+export const V17_TO_V16_STATEMENTS: ReadonlyArray<string> = [
+  "DELETE FROM fork_orch_role_guidelines WHERE scope_kind = 'global' AND root_thread_id = '' AND slug IN ('fanout-orchestrator', 'mechanical-implementer')",
+  "DELETE FROM fork_orch_roles WHERE slug IN ('fanout-orchestrator', 'mechanical-implementer')",
+  "ALTER TABLE fork_orch_roles DROP COLUMN batch_completions",
+  "PRAGMA user_version = 16",
+];
+
 /** Owner-approves the plan at its current structural revision so launches pass the review gate. */
 export const approvePlanForTest = (rootThreadId: string, planId: string) =>
   Effect.gen(function* () {

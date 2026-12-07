@@ -70,6 +70,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as MembershipCache from "../fork/orchestration/membershipCache.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
@@ -3207,4 +3208,156 @@ it.effect("cancelling a queued follow-up task there cancels only its own run", (
       expect(resumed.runs.find((run) => run.id === queuedSent.runId)?.status).toBe("cancelled");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "sets completionBatch on async remote delegations for batching roles and preserves it on follow-up",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const rootThreadId = ThreadId.make("thread:remote-batch-root");
+        const rootMode: MembershipCache.RootMode = {
+          enabledAt: "2026-12-07T00:00:00.000Z",
+          maxDepth: 3,
+          maxActive: 8,
+          scriptsForLeads: true,
+          unassignedCanDelegate: false,
+          quietAfterMs: 60_000,
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* a.remote.start();
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        MembershipCache.putRoot(rootThreadId, rootMode);
+        MembershipCache.putMember(parentThreadId, {
+          rootThreadId,
+          depth: 1,
+          kind: "subagent",
+          parentThreadId: rootThreadId,
+          roleSlug: "fanout-orchestrator",
+        });
+
+        const delegated = yield* delegateToBox(a);
+        const firstTask = (yield* a.orchestrator.getThreadProjection(
+          parentThreadId,
+        )).subagents.find((task) => task.id === delegated.taskId);
+        expect(firstTask?.completionBatch).toBe(true);
+        expect(firstTask?.completionWake).toBe("always");
+
+        yield* Ref.set(thread.reply, "All green.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        yield* taskResult(a, delegated.taskId);
+
+        // Clear the cache to verify follow-up copies finished.completionBatch directly.
+        MembershipCache.resetForTests();
+
+        const sent = yield* a.call("t3_thread_send", {
+          environmentId: box.environmentId,
+          threadId: delegated.remoteChild.threadId,
+          message: "Run the slow suite too.",
+        });
+        expect(sent.isError, JSON.stringify(sent.content)).toBe(false);
+        const followUpId = (sent.structuredContent as { taskId?: NodeId }).taskId;
+        expect(followUpId).toBeDefined();
+        const followUpTask = (yield* a.orchestrator.getThreadProjection(
+          parentThreadId,
+        )).subagents.find((task) => task.id === followUpId);
+        expect(followUpTask?.completionBatch).toBe(true);
+      }),
+    ).pipe(
+      Effect.ensuring(Effect.sync(MembershipCache.resetForTests)),
+      Effect.provide(NodeHttpServer.layerTest),
+    ),
+);
+
+it.effect("omits completionBatch on wait-mode remote delegations and non-batching roles", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const rootThreadId = ThreadId.make("thread:remote-nobatch-root");
+      const rootMode: MembershipCache.RootMode = {
+        enabledAt: "2026-12-07T00:00:00.000Z",
+        maxDepth: 3,
+        maxActive: 8,
+        scriptsForLeads: true,
+        unassignedCanDelegate: false,
+        quietAfterMs: 60_000,
+      };
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* a.remote.start();
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+
+      // Wait-mode delegation from a batching role must omit completionBatch.
+      MembershipCache.putRoot(rootThreadId, rootMode);
+      MembershipCache.putMember(parentThreadId, {
+        rootThreadId,
+        depth: 1,
+        kind: "subagent",
+        parentThreadId: rootThreadId,
+        roleSlug: "fanout-orchestrator",
+      });
+      yield* Ref.set(thread.reply, "Wait result.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+
+      const waitResult = yield* a.call("delegate_task", {
+        task: "Wait for the box.",
+        target: {
+          environmentId: box.environmentId,
+          providerInstanceId: instanceId,
+          model: "gpt-5.4",
+        },
+        mode: "wait",
+        clientRequestId: "wait-on-box-nobatch",
+      });
+      expect(waitResult.isError, JSON.stringify(waitResult.content)).toBe(false);
+      const waitTaskId = (waitResult.structuredContent as { taskId: NodeId }).taskId;
+      const waitTask = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+        (task) => task.id === waitTaskId,
+      );
+      expect(waitTask?.completionBatch).toBeUndefined();
+
+      // Async delegation from a non-batching role must also omit completionBatch.
+      MembershipCache.putMember(parentThreadId, {
+        rootThreadId,
+        depth: 1,
+        kind: "subagent",
+        parentThreadId: rootThreadId,
+        roleSlug: "tech-lead",
+      });
+      const asyncResult = yield* a.call("delegate_task", {
+        task: "Async from non-batching role.",
+        target: {
+          environmentId: box.environmentId,
+          providerInstanceId: instanceId,
+          model: "gpt-5.4",
+        },
+        mode: "async",
+        clientRequestId: "async-on-box-nobatch",
+      });
+      expect(asyncResult.isError, JSON.stringify(asyncResult.content)).toBe(false);
+      const asyncTaskId = (asyncResult.structuredContent as { taskId: NodeId }).taskId;
+      const asyncTask = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+        (task) => task.id === asyncTaskId,
+      );
+      expect(asyncTask?.completionBatch).toBeUndefined();
+    }),
+  ).pipe(
+    Effect.ensuring(Effect.sync(MembershipCache.resetForTests)),
+    Effect.provide(NodeHttpServer.layerTest),
+  ),
 );

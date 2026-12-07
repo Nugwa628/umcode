@@ -42,6 +42,7 @@ import {
   taskPrompt,
   withoutAgentModePicks,
 } from "../mcp/delegatedTaskModes.ts";
+import { completionBatchFor } from "../fork/orchestration/agentPolicy.ts";
 import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -415,6 +416,9 @@ const make = Effect.gen(function* () {
           modelSelection: launched.modelSelection,
           remoteChild,
           completionWake: input.mode === "wait" ? "settled_only" : "always",
+          ...(input.mode !== "wait" && completionBatchFor(scope.thread.threadId)
+            ? { completionBatch: true as const }
+            : {}),
         })
         .pipe(
           // The cause goes to the log; the caller learns only that recording failed.
@@ -509,6 +513,7 @@ const make = Effect.gen(function* () {
             runId: sent.runId,
           },
           completionWake: "always",
+          ...(finished.completionBatch ? { completionBatch: true as const } : {}),
         })
         .pipe(
           Effect.tapError((cause) =>

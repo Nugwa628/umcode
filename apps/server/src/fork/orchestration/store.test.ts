@@ -20,6 +20,7 @@ import {
   V13_DROP_STATEMENTS,
   V14_TO_V13_STATEMENTS,
   V15_TO_V14_STATEMENTS,
+  V17_TO_V16_STATEMENTS,
   V9_RESTORE_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { QUESTION_MIGRATION } from "./questionStore.ts";
@@ -65,7 +66,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 16 and reopens it", () =>
+it.effect("migrates a fresh file to version 17 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -81,7 +82,7 @@ it.effect("migrates a fresh file to version 16 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(16);
+    expect(KNOWN_VERSION).toBe(17);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -452,6 +453,7 @@ it.effect("migrates a version 3 file to version 10 and keeps its notes", () =>
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V17_TO_V16_STATEMENTS,
         ...V10_TO_V9_STATEMENTS,
         "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
         "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
@@ -864,6 +866,7 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V17_TO_V16_STATEMENTS,
         ...V10_TO_V9_STATEMENTS,
         "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_thread_id",
         "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_head",
@@ -1025,6 +1028,7 @@ it.effect("adds the review columns at migration 7 and keeps an older file's data
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V17_TO_V16_STATEMENTS,
         ...V10_TO_V9_STATEMENTS,
         "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_thread_id",
         "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_head",
@@ -1197,6 +1201,7 @@ it.effect("migrates a version 8 file to 10, keeping outbox rows and seeding who 
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V17_TO_V16_STATEMENTS,
         ...V10_TO_V9_STATEMENTS,
         "ALTER TABLE fork_orch_roles DROP COLUMN can_delegate",
         "ALTER TABLE fork_orch_modes DROP COLUMN unassigned_can_delegate",
@@ -1258,6 +1263,7 @@ it.effect("migrates a version 8 file to 10, keeping outbox rows and seeding who 
     expect(seen.roles.get("lead")).toBe(true);
     expect([...seen.roles].filter(([, canDelegate]) => canDelegate).map(([slug]) => slug)).toEqual([
       "lead",
+      "fanout-orchestrator",
     ]);
     expect(seen.mode?.unassignedCanDelegate).toBe(false);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -1287,6 +1293,7 @@ it.effect("migrates a v10 file keeping flag and outbox rows and accepting worker
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V17_TO_V16_STATEMENTS,
         ...V13_DROP_STATEMENTS,
         "DROP TABLE fork_orch_flags",
         v10Flags,
@@ -1362,14 +1369,21 @@ it.effect("round-trips who can delegate through roles and modes", () =>
         maxConcurrent: null,
         poolName: null,
         canDelegate: true,
+        batchCompletions: true,
       };
       const created = yield* store.putRole(write, 0);
       expect(created.canDelegate).toBe(true);
-      const cleared = yield* store.putRole({ ...write, canDelegate: false }, created.revision);
-      expect(cleared.canDelegate).toBe(false);
-      expect((yield* store.listRoles()).find((role) => role.slug === "scout")?.canDelegate).toBe(
-        false,
+      expect(created.batchCompletions).toBe(true);
+      const cleared = yield* store.putRole(
+        { ...write, canDelegate: false, batchCompletions: false },
+        created.revision,
       );
+      expect(cleared.canDelegate).toBe(false);
+      expect(cleared.batchCompletions).toBe(false);
+      expect((yield* store.listRoles()).find((role) => role.slug === "scout")).toMatchObject({
+        canDelegate: false,
+        batchCompletions: false,
+      });
       const first = yield* store.putMode("root", { enabled: true, source: "owner" }, null);
       expect(first.unassignedCanDelegate).toBe(false);
       const on = yield* store.putMode(
@@ -1397,7 +1411,7 @@ const buildV9PlanFixture = (filename: string) => {
   const db = new NodeSqlite.DatabaseSync(filename);
   try {
     db.exec("PRAGMA foreign_keys = ON");
-    for (const statement of V10_DROP_STATEMENTS) db.exec(statement);
+    for (const statement of [...V17_TO_V16_STATEMENTS, ...V10_DROP_STATEMENTS]) db.exec(statement);
     let sort = 0;
     const plan = (planId: string, root: string) =>
       db.exec(
@@ -1594,7 +1608,7 @@ const buildNearBudgetV9Fixture = (filename: string) => {
   const db = new NodeSqlite.DatabaseSync(filename);
   try {
     db.exec("PRAGMA foreign_keys = ON");
-    for (const statement of V10_DROP_STATEMENTS) db.exec(statement);
+    for (const statement of [...V17_TO_V16_STATEMENTS, ...V10_DROP_STATEMENTS]) db.exec(statement);
     db.exec(
       `INSERT INTO fork_orch_plans (plan_id, root_thread_id, title, state, revision, created_by, created_at, updated_at)
       VALUES ('plan_b', 'root-b', 'Budget', 'active', 1, 'root', 'x', 'x')`,
@@ -1678,14 +1692,14 @@ it.effect("seeds every default role guideline at global revision 1 on a fresh fi
         .toSorted(([a], [b]) => (a < b ? -1 : 1))
         .map(([slug, text]) => [slug, text, 1]),
     );
-    expect(rows).toHaveLength(7);
+    expect(rows).toHaveLength(9);
     expect(rows.find((row) => row.slug === "reviewer")!.text).toContain("don't invent");
     expect(rows.find((row) => row.slug === "lead")!.text).toContain("lane's worker");
     const listed = yield* Effect.gen(function* () {
       const store = yield* OrchStore;
       return yield* store.listRoleGuidelines("root-1");
     }).pipe(Effect.provide(layerFile(filename)));
-    expect(listed.map((row) => row.layer)).toEqual(Array(7).fill("global"));
+    expect(listed.map((row) => row.layer)).toEqual(Array(9).fill("global"));
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
@@ -1695,6 +1709,7 @@ it.effect("seeds only the missing defaults when upgrading a v11 file", () =>
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     execRaw(
       filename,
+      ...V17_TO_V16_STATEMENTS,
       ...V13_DROP_STATEMENTS,
       "DELETE FROM fork_orch_role_guidelines",
       `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
@@ -1717,7 +1732,7 @@ it.effect("seeds only the missing defaults when upgrading a v11 file", () =>
         .toSorted(([a], [b]) => (a < b ? -1 : 1))
         .map(([slug, text]) => [slug, text, 1]),
     );
-    expect(seeded).toHaveLength(5);
+    expect(seeded).toHaveLength(7);
     expect(
       readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
     ).toBe(KNOWN_VERSION);
@@ -1735,7 +1750,7 @@ it.effect("keeps a cleared default cleared when the file is reopened or migratio
     expect(cleared.find((row) => row.slug === "lead")).toMatchObject({ text: "", revision: 2 });
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     expect(guidelineRows(filename)).toEqual(cleared);
-    execRaw(filename, ...V13_DROP_STATEMENTS, "PRAGMA user_version = 11");
+    execRaw(filename, ...V17_TO_V16_STATEMENTS, ...V13_DROP_STATEMENTS, "PRAGMA user_version = 11");
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     expect(guidelineRows(filename)).toEqual(cleared);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -1812,7 +1827,7 @@ it.effect("migrates a v13 file to v14, dropping T-D6 and enforcing transitive T-
       });
     }).pipe(Effect.provide(layerFile(filename)));
 
-    execRaw(filename, ...V14_TO_V13_STATEMENTS);
+    execRaw(filename, ...V17_TO_V16_STATEMENTS, ...V14_TO_V13_STATEMENTS);
     expect(
       readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
     ).toBe(13);
@@ -1899,7 +1914,7 @@ it.effect("migrates a v14 file to v15, widening produces/consumes CHECK and drop
       });
     }).pipe(Effect.provide(layerFile(filename)));
 
-    execRaw(filename, ...V15_TO_V14_STATEMENTS);
+    execRaw(filename, ...V17_TO_V16_STATEMENTS, ...V15_TO_V14_STATEMENTS);
     expect(
       readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
     ).toBe(14);
@@ -1955,6 +1970,7 @@ it.effect(
       execRaw(
         filename,
         "PRAGMA foreign_keys = OFF",
+        ...V17_TO_V16_STATEMENTS,
         ...crossTriggers.map((name) => `DROP TRIGGER IF EXISTS ${name}`),
         "DROP TABLE fork_orch_plan_decisions",
         ddl(PLAN_MIGRATION, "CREATE TABLE fork_orch_plan_decisions "),
@@ -2195,5 +2211,126 @@ it.effect(
       } finally {
         postDb.close();
       }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "migrates v16 to v17, seeding fanout roles, sort keys, guidelines, and preserving a colliding custom role",
+  () =>
+    Effect.gen(function* () {
+      const freshFile = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(freshFile)));
+      execRaw(
+        freshFile,
+        ...V17_TO_V16_STATEMENTS,
+        `INSERT INTO fork_orch_roles (slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json, can_delegate, sort_key, revision, updated_at)
+          VALUES ('custom-helper', 'Custom Helper', 'custom', 'bot', 'slate', NULL, 'general', '[]', 0, 8, 1, 'x')`,
+      );
+      expect(
+        readRows<{ user_version: number }>(freshFile, "PRAGMA user_version")[0]?.user_version,
+      ).toBe(16);
+
+      const migratedRoles = yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        return yield* store.listRoles();
+      }).pipe(Effect.provide(layerFile(freshFile)));
+      expect(
+        readRows<{ user_version: number }>(freshFile, "PRAGMA user_version")[0]?.user_version,
+      ).toBe(KNOWN_VERSION);
+      expect(migratedRoles.find((role) => role.slug === "fanout-orchestrator")).toMatchObject({
+        label: "Fan-out Orchestrator",
+        kind: "preset",
+        inheritsFrom: "speccer",
+        upstreamRole: "general",
+        glyph: "rocket",
+        tint: "rose",
+        canDelegate: true,
+        batchCompletions: true,
+        sortKey: 9,
+        revision: 1,
+      });
+      expect(migratedRoles.find((role) => role.slug === "mechanical-implementer")).toMatchObject({
+        label: "Mechanical Implementer",
+        kind: "preset",
+        inheritsFrom: "implementer",
+        upstreamRole: "implementation",
+        glyph: "wrench",
+        tint: "lime",
+        canDelegate: false,
+        batchCompletions: false,
+        sortKey: 10,
+        revision: 1,
+      });
+      expect(
+        migratedRoles
+          .filter((role) => role.slug !== "fanout-orchestrator")
+          .every((role) => role.batchCompletions === false),
+      ).toBe(true);
+      const freshGuidelines = guidelineRows(freshFile);
+      expect(freshGuidelines.find((row) => row.slug === "fanout-orchestrator")).toEqual({
+        scope_kind: "global",
+        slug: "fanout-orchestrator",
+        text: DEFAULT_ROLE_GUIDELINES["fanout-orchestrator"],
+        revision: 1,
+      });
+      expect(freshGuidelines.find((row) => row.slug === "mechanical-implementer")).toEqual({
+        scope_kind: "global",
+        slug: "mechanical-implementer",
+        text: DEFAULT_ROLE_GUIDELINES["mechanical-implementer"],
+        revision: 1,
+      });
+      const badCheck = new NodeSqlite.DatabaseSync(freshFile);
+      try {
+        expect(() =>
+          badCheck.exec(
+            "UPDATE fork_orch_roles SET batch_completions = 2 WHERE slug = 'fanout-orchestrator'",
+          ),
+        ).toThrow("CHECK constraint failed");
+      } finally {
+        badCheck.close();
+      }
+
+      const collisionFile = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(collisionFile)));
+      execRaw(
+        collisionFile,
+        ...V17_TO_V16_STATEMENTS,
+        `INSERT INTO fork_orch_roles (slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json, can_delegate, sort_key, revision, updated_at)
+          VALUES ('fanout-orchestrator', 'My Custom Fanout', 'custom', 'bot', 'cyan', NULL, 'general', '[]', 0, 8, 3, 'kept')`,
+        `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+          VALUES ('global', '', 'fanout-orchestrator', 'keep my custom rules', 2, 'kept')`,
+      );
+      const collidedRoles = yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        return yield* store.listRoles();
+      }).pipe(Effect.provide(layerFile(collisionFile)));
+      expect(
+        readRows<{ user_version: number }>(collisionFile, "PRAGMA user_version")[0]?.user_version,
+      ).toBe(KNOWN_VERSION);
+      expect(collidedRoles.find((role) => role.slug === "fanout-orchestrator")).toMatchObject({
+        label: "My Custom Fanout",
+        kind: "custom",
+        glyph: "bot",
+        tint: "cyan",
+        canDelegate: false,
+        batchCompletions: false,
+        sortKey: 8,
+        revision: 3,
+      });
+      expect(collidedRoles.find((role) => role.slug === "mechanical-implementer")).toMatchObject({
+        kind: "preset",
+        canDelegate: false,
+        batchCompletions: false,
+        sortKey: 9,
+        revision: 1,
+      });
+      expect(
+        guidelineRows(collisionFile).find((row) => row.slug === "fanout-orchestrator"),
+      ).toEqual({
+        scope_kind: "global",
+        slug: "fanout-orchestrator",
+        text: "keep my custom rules",
+        revision: 2,
+      });
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

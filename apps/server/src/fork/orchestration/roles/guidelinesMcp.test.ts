@@ -237,10 +237,10 @@ describe("t3_orch_guidelines list", () => {
       expect(listed.rootThreadId).toBe(ROOT);
       const entries = listed.entries!;
       expect(entries.map((entry) => entry.slug)).toEqual(["*", ...CATALOG_SLUGS]);
-      expect(entries).toHaveLength(9);
+      expect(entries).toHaveLength(11);
       expect(JSON.stringify(entries)).not.toContain('"text"');
       const withDefault = entries.filter((entry) => entry.builtInDefault !== null);
-      expect(withDefault).toHaveLength(7);
+      expect(withDefault).toHaveLength(9);
       for (const entry of withDefault) {
         expect(entry.builtInDefault!.matchesGlobal, entry.slug).toBe(true);
         expect(entry.builtInDefault!.bytes, entry.slug).toBe(
@@ -1110,7 +1110,7 @@ describe("t3_orch_guidelines through the real MCP server", () => {
           expect(yield* proxying.search, token).toContain("t3_orch_guidelines");
 
           const listed = yield* eager.call("t3_orch_guidelines", { action: "list" });
-          expect(decodeSuccess(listed.result?.structuredContent).entries, token).toHaveLength(9);
+          expect(decodeSuccess(listed.result?.structuredContent).entries, token).toHaveLength(11);
           const viaProxy = yield* proxying.proxy({ action: "get", slug: "lead" });
           expect(decodeSuccess(viaProxy.result?.structuredContent).entry?.slug, token).toBe("lead");
         }

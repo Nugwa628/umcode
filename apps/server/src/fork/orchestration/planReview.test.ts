@@ -708,7 +708,19 @@ it.effect("keeps built-in roles in their gate class when their settings are edit
       expectedRevision: 1,
     });
     yield* saveRole("tester", { chain: [], inheritsFrom: "reviewer", expectedRevision: 1 });
+    yield* saveRole("fanout-orchestrator", {
+      chain: [],
+      inheritsFrom: "implementer",
+      expectedRevision: 1,
+    });
+    yield* saveRole("mechanical-implementer", {
+      chain: [],
+      inheritsFrom: "reviewer",
+      expectedRevision: 1,
+    });
     expect(yield* classify("spec-reviewer", "review")).toBe("Admitted");
+    expect(yield* classify("fanout-orchestrator", "general")).toBe("Admitted");
+    expect(yield* classify("mechanical-implementer", "implementation")).toBe("Refused");
     expect(yield* classify("tester", "test")).toBe("Refused");
     expect(yield* classify("implementer", "implementation")).toBe("Refused");
     yield* saveRole("custom-tester", {

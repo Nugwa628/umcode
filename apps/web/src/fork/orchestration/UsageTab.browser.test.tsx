@@ -130,6 +130,7 @@ const role = (slug: string, label: string, over: Record<string, unknown> = {}) =
     maxConcurrent: null,
     poolName: null,
     canDelegate: false,
+    batchCompletions: false,
     sortKey: 0,
     revision: 7,
     guidelines: { bytes: 0, sources: [], revision: 0 },
@@ -998,6 +999,67 @@ describe("roles view", () => {
     await expect
       .element(page.getByText(/This server is too old to set this/).first())
       .toBeVisible();
+    const before = stub.calls.length;
+    await act(() => (toggle.element() as HTMLElement).click());
+    expect(stub.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+    expect(stub.calls).toHaveLength(before);
+  });
+
+  it("saves only batchCompletions when toggled on a delegating role", async () => {
+    const delegatingReviewer = role("reviewer", "Reviewer", {
+      glyph: "scan-eye",
+      tint: "amber",
+      chain: [entry("cursor")],
+      canDelegate: true,
+      batchCompletions: false,
+    });
+    const { stub, screen } = await openRoles({
+      roles: [IMPLEMENTER, SPECCER, delegatingReviewer, SPEC_REVIEWER, TESTER],
+    });
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Limits for Reviewer");
+    const toggle = page.getByRole("switch", { name: "Batch child completions, Reviewer" });
+    await act(() => (toggle.element() as HTMLElement).click());
+    await expect.poll(() => lastCall(stub)?.path).toBe("/roles/reviewer");
+    expect(lastCall(stub)?.body).toMatchObject({
+      chain: [entry("cursor")],
+      batchCompletions: true,
+      expectedRevision: 7,
+    });
+    expect(lastCall(stub)?.body).not.toHaveProperty("maxConcurrent");
+    expect(lastCall(stub)?.body).not.toHaveProperty("poolName");
+    expect(lastCall(stub)?.body).not.toHaveProperty("canDelegate");
+  });
+
+  it("disables batchCompletions when canDelegate is false", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Limits for Reviewer");
+    const toggle = page.getByRole("switch", { name: "Batch child completions, Reviewer" });
+    await expect.element(toggle).toBeDisabled();
+    const before = stub.calls.length;
+    await act(() => (toggle.element() as HTMLElement).click());
+    expect(stub.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+    expect(stub.calls).toHaveLength(before);
+  });
+
+  it("disables batchCompletions when the server omits batchCompletions", async () => {
+    const { batchCompletions: _batch, ...legacyDelegatingReviewer } = role("reviewer", "Reviewer", {
+      glyph: "scan-eye",
+      tint: "amber",
+      chain: [entry("cursor")],
+      canDelegate: true,
+    });
+    const { stub, screen } = await openRoles({
+      roles: [IMPLEMENTER, SPECCER, legacyDelegatingReviewer, SPEC_REVIEWER, TESTER],
+    });
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Limits for Reviewer");
+    const toggle = page.getByRole("switch", { name: "Batch child completions, Reviewer" });
+    await expect.element(toggle).toBeDisabled();
     const before = stub.calls.length;
     await act(() => (toggle.element() as HTMLElement).click());
     expect(stub.calls.filter((call) => call.method === "PUT")).toHaveLength(0);

@@ -16,11 +16,11 @@ const server = Object.values(
   ),
 )[0]!;
 
-// SPEC H §3.13, slug / label / kind / base / upstream role / glyph / tint
+// SPEC H §3.13, slug / label / kind / base / upstream role / glyph / tint / batchCompletions
 const SPEC_TABLE = [
-  ["implementer", "Implementer", "core", null, "implementation", "hammer", "blue"],
-  ["speccer", "Speccer", "core", null, "design", "pencil-ruler", "violet"],
-  ["reviewer", "Reviewer", "core", null, "review", "scan-eye", "amber"],
+  ["implementer", "Implementer", "core", null, "implementation", "hammer", "blue", false],
+  ["speccer", "Speccer", "core", null, "design", "pencil-ruler", "violet", false],
+  ["reviewer", "Reviewer", "core", null, "review", "scan-eye", "amber", false],
   [
     "high-reasoning-implementer",
     "High-Reasoning Implementer",
@@ -29,17 +29,56 @@ const SPEC_TABLE = [
     "implementation",
     "brain-circuit",
     "indigo",
+    false,
   ],
-  ["spec-reviewer", "Spec Reviewer", "preset", "reviewer", "review", "file-search", "orange"],
-  ["researcher", "Researcher", "preset", "speccer", "research", "telescope", "cyan"],
-  ["tester", "Tester", "preset", "implementer", "test", "flask-conical", "emerald"],
-  ["lead", "Lead", "preset", "speccer", "general", "users-round", "slate"],
+  [
+    "spec-reviewer",
+    "Spec Reviewer",
+    "preset",
+    "reviewer",
+    "review",
+    "file-search",
+    "orange",
+    false,
+  ],
+  ["researcher", "Researcher", "preset", "speccer", "research", "telescope", "cyan", false],
+  ["tester", "Tester", "preset", "implementer", "test", "flask-conical", "emerald", false],
+  ["lead", "Lead", "preset", "speccer", "general", "users-round", "slate", false],
+  [
+    "fanout-orchestrator",
+    "Fan-out Orchestrator",
+    "preset",
+    "speccer",
+    "general",
+    "rocket",
+    "rose",
+    true,
+  ],
+  [
+    "mechanical-implementer",
+    "Mechanical Implementer",
+    "preset",
+    "implementer",
+    "implementation",
+    "wrench",
+    "lime",
+    false,
+  ],
 ] as const;
 
 describe("role catalog", () => {
-  it("is the spec's three core roles and five presets", () => {
+  it("is the spec's three core roles and seven presets", () => {
     expect(
-      ROLE_CATALOG.map((r) => [r.slug, r.label, r.kind, r.base, r.upstreamRole, r.glyph, r.tint]),
+      ROLE_CATALOG.map((r) => [
+        r.slug,
+        r.label,
+        r.kind,
+        r.base,
+        r.upstreamRole,
+        r.glyph,
+        r.tint,
+        r.batchCompletions,
+      ]),
     ).toEqual(SPEC_TABLE.map((row) => [...row]));
   });
 

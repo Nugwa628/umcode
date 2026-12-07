@@ -255,23 +255,44 @@ function LimitFields({
           onBlur={commit}
         />
       </label>
-      <label className="flex min-w-0 basis-full flex-col gap-0.5">
-        <span className="flex items-center gap-2">
-          <Switch
-            size="sm"
-            checked={role.canDelegate ?? false}
-            disabled={disabled || role.canDelegate === undefined}
-            aria-label={`Can delegate, ${role.label}`}
-            onCheckedChange={(canDelegate) => void onSave({ canDelegate })}
-          />
-          Can delegate
-        </span>
-        <span className="text-muted-foreground">
-          {role.canDelegate === undefined
-            ? "This server is too old to set this. Update it to change who can delegate."
-            : "Roles that can delegate may start their own subagents; others do the work themselves."}
-        </span>
-      </label>
+      <div className="grid min-w-0 basis-full grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] items-start gap-x-4 gap-y-2 pt-1">
+        <label className="flex min-w-0 flex-col gap-0.5">
+          <span className="flex items-center gap-2">
+            <Switch
+              size="sm"
+              checked={role.canDelegate ?? false}
+              disabled={disabled || role.canDelegate === undefined}
+              aria-label={`Can delegate, ${role.label}`}
+              onCheckedChange={(canDelegate) => void onSave({ canDelegate })}
+            />
+            Can delegate
+          </span>
+          <span className="text-muted-foreground">
+            {role.canDelegate === undefined
+              ? "This server is too old to set this. Update it to change who can delegate."
+              : "Roles that can delegate may start their own subagents; others do the work themselves."}
+          </span>
+        </label>
+        <label className="flex min-w-0 flex-col gap-0.5">
+          <span className="flex items-center gap-2">
+            <Switch
+              size="sm"
+              checked={role.batchCompletions ?? false}
+              disabled={
+                disabled || role.batchCompletions === undefined || !(role.canDelegate ?? false)
+              }
+              aria-label={`Batch child completions, ${role.label}`}
+              onCheckedChange={(batchCompletions) => void onSave({ batchCompletions })}
+            />
+            Batch child completions
+          </span>
+          <span className="text-muted-foreground">
+            {role.batchCompletions === undefined
+              ? "This server is too old to set this. Update it to configure batched completions."
+              : "Holds child completions until all children launched in a turn finish, then wakes once."}
+          </span>
+        </label>
+      </div>
     </div>
   );
 }

@@ -121,6 +121,7 @@ import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { authorizeWorkspacePath, trustedReposOf } from "../fork/orchestration/planWorkspace.ts";
+import { completionBatchFor } from "../fork/orchestration/agentPolicy.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -3237,6 +3238,9 @@ const make = Effect.gen(function* () {
                 ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
                 // Async delegations wake the parent per child terminal; wait ones use the blocking call until awaitTask upgrades the wake.
                 completionWake: input.mode === "wait" ? "settled_only" : "always",
+                ...(input.mode !== "wait" && completionBatchFor(scope.thread.threadId)
+                  ? { completionBatch: true as const }
+                  : {}),
               })
               .pipe(
                 Effect.mapError((error) =>

@@ -78,6 +78,12 @@ export const effectiveCanDelegate = (threadId: string): boolean => {
   return member === undefined ? true : memberCanDelegate(member);
 };
 
+export const completionBatchFor = (threadId: string): boolean => {
+  const member = membershipOf(threadId);
+  if (member === undefined || rootModeOf(member.rootThreadId) === undefined) return false;
+  return roleRow(member.roleSlug)?.batchCompletions === true;
+};
+
 export const agentPolicyOf = (threadId: string): AgentPolicy | null => {
   const member = membershipOf(threadId);
   if (member === undefined) return null;

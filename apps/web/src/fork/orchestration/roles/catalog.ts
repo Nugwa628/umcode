@@ -48,6 +48,7 @@ export interface CatalogRole extends RoleView {
   readonly base: string | null;
   readonly upstreamRole: "implementation" | "research" | "review" | "design" | "test" | "general";
   readonly canDelegate: boolean;
+  readonly batchCompletions: boolean;
 }
 
 export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
@@ -60,6 +61,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "hammer",
     tint: "blue",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "speccer",
@@ -70,6 +72,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "pencil-ruler",
     tint: "violet",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "reviewer",
@@ -80,6 +83,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "scan-eye",
     tint: "amber",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "high-reasoning-implementer",
@@ -90,6 +94,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "brain-circuit",
     tint: "indigo",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "spec-reviewer",
@@ -100,6 +105,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "file-search",
     tint: "orange",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "researcher",
@@ -110,6 +116,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "telescope",
     tint: "cyan",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "tester",
@@ -120,6 +127,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "flask-conical",
     tint: "emerald",
     canDelegate: false,
+    batchCompletions: false,
   },
   {
     slug: "lead",
@@ -130,6 +138,29 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     glyph: "users-round",
     tint: "slate",
     canDelegate: true,
+    batchCompletions: false,
+  },
+  {
+    slug: "fanout-orchestrator",
+    label: "Fan-out Orchestrator",
+    kind: "preset",
+    base: "speccer",
+    upstreamRole: "general",
+    glyph: "rocket",
+    tint: "rose",
+    canDelegate: true,
+    batchCompletions: true,
+  },
+  {
+    slug: "mechanical-implementer",
+    label: "Mechanical Implementer",
+    kind: "preset",
+    base: "implementer",
+    upstreamRole: "implementation",
+    glyph: "wrench",
+    tint: "lime",
+    canDelegate: false,
+    batchCompletions: false,
   },
 ];
 

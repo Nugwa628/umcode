@@ -1023,6 +1023,7 @@ const ROLE_CONFIG = {
   maxConcurrent: null,
   poolName: null,
   canDelegate: false,
+  batchCompletions: false,
   sortKey: 0,
   revision: 3,
   guidelines: { bytes: 0, sources: [], revision: 0 },
@@ -1077,10 +1078,14 @@ const decodeOpsSync = Schema.decodeUnknownSync(OpsResponse as never) as (value: 
   readonly mode: { readonly unassignedCanDelegate?: boolean | undefined };
 };
 const decodeRoleSync = Schema.decodeUnknownSync(RoleConfigView as never) as (value: unknown) => {
-  readonly canDelegate: boolean;
+  readonly canDelegate?: boolean | undefined;
+  readonly batchCompletions?: boolean | undefined;
 };
 const decodeRootRolesSync = Schema.decodeUnknownSync(RootRoles as never) as (value: unknown) => {
-  readonly roles: ReadonlyArray<{ readonly canDelegate?: boolean | undefined }>;
+  readonly roles: ReadonlyArray<{
+    readonly canDelegate?: boolean | undefined;
+    readonly batchCompletions?: boolean | undefined;
+  }>;
 };
 
 describe("phase 2 wire schemas", () => {
@@ -1112,14 +1117,22 @@ describe("phase 2 wire schemas", () => {
 
   it("decodes a pre-delegation server's mode and roles, leaving the settings unset", () => {
     const { unassignedCanDelegate: _unassigned, ...oldMode } = MODE;
-    const { canDelegate: _canDelegate, ...oldRole } = ROLE_CONFIG;
+    const {
+      canDelegate: _canDelegate,
+      batchCompletions: _batchCompletions,
+      ...oldRole
+    } = ROLE_CONFIG;
     const base = { version: 1, summary: { active: 0, activeScripts: 0 }, tree: [NODE] };
     expect(decodeOpsSync({ ...base, mode: oldMode }).mode.unassignedCanDelegate).toBeUndefined();
     expect(decodeRoleSync(oldRole).canDelegate).toBeUndefined();
+    expect(decodeRoleSync(oldRole).batchCompletions).toBeUndefined();
     expect(decodeRoleSync({ ...oldRole, slug: "lead" }).canDelegate).toBeUndefined();
     expect(decodeRoleSync({ ...oldRole, canDelegate: true }).canDelegate).toBe(true);
+    expect(decodeRoleSync({ ...oldRole, batchCompletions: true }).batchCompletions).toBe(true);
+    expect(decodeRoleSync(ROLE_CONFIG).batchCompletions).toBe(false);
     const roots = decodeRootRolesSync({ ...ROOT_ROLES, roles: [oldRole, ROLE_CONFIG] });
     expect(roots.roles.map((role) => role.canDelegate)).toEqual([undefined, false]);
+    expect(roots.roles.map((role) => role.batchCompletions)).toEqual([undefined, false]);
   });
 
   it("refuses values outside the closed sets", () => {

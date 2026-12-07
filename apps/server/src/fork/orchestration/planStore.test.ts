@@ -16,6 +16,7 @@ import {
   V13_DROP_STATEMENTS,
   V14_TO_V13_STATEMENTS,
   V15_TO_V14_STATEMENTS,
+  V17_TO_V16_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { planDelegateNamespace } from "./plan.ts";
 import { parsePlanBatchDecisions } from "./planStore.ts";
@@ -82,6 +83,7 @@ const downgradeFileToV4 = (filename: string) => {
   try {
     db.exec("PRAGMA foreign_keys = OFF;");
     for (const statement of [
+      ...V17_TO_V16_STATEMENTS,
       "ALTER TABLE fork_orch_modes DROP COLUMN require_reviewed_plan",
       "ALTER TABLE fork_orch_roles DROP COLUMN can_delegate",
       "ALTER TABLE fork_orch_modes DROP COLUMN unassigned_can_delegate",
@@ -2890,7 +2892,11 @@ it.effect(
       const db = new NodeSqlite.DatabaseSync(filename);
       try {
         db.exec("PRAGMA foreign_keys = OFF;");
-        for (const statement of [...V13_DROP_STATEMENTS, "PRAGMA user_version = 12"]) {
+        for (const statement of [
+          ...V17_TO_V16_STATEMENTS,
+          ...V13_DROP_STATEMENTS,
+          "PRAGMA user_version = 12",
+        ]) {
           db.exec(statement);
         }
       } finally {
@@ -3063,7 +3069,9 @@ it.effect("migrates v13 to v14 on an existing plan with pending decision", () =>
 
     const db = new NodeSqlite.DatabaseSync(filename);
     try {
-      for (const statement of V14_TO_V13_STATEMENTS) db.exec(statement);
+      for (const statement of [...V17_TO_V16_STATEMENTS, ...V14_TO_V13_STATEMENTS]) {
+        db.exec(statement);
+      }
       expectSqlFailure(
         db,
         `UPDATE fork_orch_plan_decisions SET status = 'resolved', answer = 'y', resolved_by = 'owner', resolved_at = 'x' WHERE plan_id = 'plan_mig14' AND decision_id = 'D1'`,
@@ -3257,7 +3265,9 @@ it.effect("migrates a populated v14 file to v15 preserving FKs, triggers, and da
     const produces64 = Array.from({ length: 64 }, (_, i) => `I${String(i).padStart(79, "x")}`);
     const db = new NodeSqlite.DatabaseSync(filename);
     try {
-      for (const statement of V15_TO_V14_STATEMENTS) db.exec(statement);
+      for (const statement of [...V17_TO_V16_STATEMENTS, ...V15_TO_V14_STATEMENTS]) {
+        db.exec(statement);
+      }
       expectSqlFailure(
         db,
         `UPDATE fork_orch_plan_nodes SET produces_json = '${JSON.stringify(produces64)}' WHERE plan_id = 'plan_mig15' AND node_id = 'seam-1'`,
