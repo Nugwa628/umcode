@@ -432,10 +432,12 @@ it.effect("splits plan_full pages by bytes and never drops or repeats a node", (
 
 it.effect("classifies writes: only structural ones drop an approval", () => {
   resetPlanRuntimeForTests();
+  const fake = world();
   return Effect.gen(function* () {
     const { store, planId } = yield* setup([
       { nodeId: "a", title: "A", kind: "build" },
       { nodeId: "b", title: "B", kind: "build", dependsOn: ["a"] },
+      { nodeId: "r", title: "R", kind: "review" },
     ]);
     const approve = Effect.gen(function* () {
       const plan = (yield* store.plans.get(planId))!;
@@ -479,6 +481,93 @@ it.effect("classifies writes: only structural ones drop an approval", () => {
       ),
     ).toEqual(keeps);
     expect(
+      yield* stateAfter(updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r", notes: "rev" })),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          question: "A or B?",
+          options: [
+            { id: "opt-a", label: "A" },
+            { id: "opt-b", label: "B" },
+          ],
+        }),
+      ),
+    ).toEqual(keeps);
+    // Runtime lifecycle transitions and runtime notes keep approval.
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "running",
+          threadId: WORKER,
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", notes: "in-flight log" }),
+      ),
+    ).toEqual(keeps);
+    fake.idle(WORKER);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "failed",
+          notes: "flake on first run",
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "pending",
+          notes: "retrying cleanly",
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "running",
+          threadId: WORKER,
+        }),
+      ),
+    ).toEqual(keeps);
+    fake.idle(WORKER);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "blocked",
+          notes: "waiting on external fix",
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", status: "pending" }),
+      ),
+    ).toEqual(keeps);
+    // Pending work-node spec notes, reopening done work, policy edits, and node removal still drop approval.
+    expect(
       yield* stateAfter(updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", notes: "n" })),
     ).toEqual(drops);
     expect(
@@ -495,25 +584,10 @@ it.effect("classifies writes: only structural ones drop an approval", () => {
         }),
       ),
     ).toEqual(drops);
-    expect(
-      yield* stateAfter(
-        addPlanDecision({
-          rootThreadId: ROOT,
-          callerId: ROOT,
-          canGate: true,
-          planId,
-          question: "A or B?",
-          options: [
-            { id: "opt-a", label: "A" },
-            { id: "opt-b", label: "B" },
-          ],
-        }),
-      ),
-    ).toEqual(drops);
     expect(yield* stateAfter(removePlanNode({ rootThreadId: ROOT, planId, nodeId: "b" }))).toEqual(
       drops,
     );
-  }).pipe(Effect.provide(env(world())));
+  }).pipe(Effect.provide(env(fake)));
 });
 
 it.effect("refuses an archived or deleted reviewer thread and accepts an unarchived one", () => {

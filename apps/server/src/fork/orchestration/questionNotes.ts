@@ -53,7 +53,7 @@ const escalationLine = (targetDepth: number): string =>
     ? "If you cannot answer it, escalate it with t3_orch_question escalate; never ask the user."
     : targetDepth === 1
       ? "If it needs a decision you don't have, escalate it to root with t3_orch_question escalate. Ask the owner directly only for an owner-only decision root cannot make."
-      : "If only the owner can decide it, ask the owner (chat or t3_orch_plan decision_add), then answer.";
+      : "If only the owner can decide it, ask the owner (prefer t3_orch_plan decision_add when a plan is active, else chat), then answer.";
 
 const cut = (text: string, max: number): string =>
   text.length <= max ? text : `${text.slice(0, max - 1)}…`;

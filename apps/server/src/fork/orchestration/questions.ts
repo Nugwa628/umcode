@@ -200,7 +200,7 @@ export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
   const store = yield* OrchStore;
   if (caller.kind === "root") {
     return yield* refuse(
-      "You are the root: ask the owner in chat or with t3_orch_plan decision_add.",
+      "You are the root: ask the owner with t3_orch_plan decision_add when a plan is active, else in chat.",
     );
   }
   const text = input.question;

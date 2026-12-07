@@ -206,6 +206,16 @@ const withChildCommandLock = Effect.fn("OrchPlan.withChildCommandLock")(function
   return yield* executorOpt.value.withLock(ThreadId.make(threadId), effect);
 });
 
+const withSortedChildCommandLocks = <A, E, R>(
+  threadIds: ReadonlyArray<string | null>,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => {
+  const unique = [...new Set(threadIds.filter((id): id is string => id !== null))].toSorted(
+    compareUtf8,
+  );
+  return unique.reduceRight((acc, id) => withChildCommandLock(id, acc), effect);
+};
+
 const canDelegatePlanNode = (node: PlanNodeRow): boolean =>
   node.ownedFiles.length > 0 ||
   node.kind === "review" ||
@@ -2013,7 +2023,10 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
   let explicitBasePin: { readonly baseCommitSha: string; readonly launchAttemptId: string } | null =
     null;
 
-  if (args.status === "running" && prelim.node.status === "pending") {
+  if (
+    args.status === "running" &&
+    (prelim.node.status === "pending" || prelim.node.status === "failed")
+  ) {
     if (prelim.node.kind === "decision") return yield* failForbidden(DECISION_ONLY_OWNER);
     if (args.threadId === undefined) {
       return yield* failInvalid('Manual bind to "running" requires threadId.');
@@ -2123,6 +2136,12 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
   const leavingRunning =
     prelim.node.status === "running" && args.status !== undefined && args.status !== "running";
   const retryingFailed = prelim.node.status === "failed" && args.status === "pending";
+  const rebindingFailedToOther =
+    prelim.node.status === "failed" &&
+    args.status === "running" &&
+    manualBindInfo !== null &&
+    prelim.node.threadId !== null &&
+    manualBindInfo.threadId !== prelim.node.threadId;
 
   const requireQuiescent = Effect.fn("OrchPlan.requireQuiescent")(function* (
     targetThreadId: string,
@@ -2136,7 +2155,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           ? `Could not verify that ${linkOf(targetThreadId)} has stopped; retry once thread state is readable.`
           : prelim.node.status === "running" && args.status === "blocked"
             ? RUNNING_TO_BLOCKED_MSG
-            : `${linkOf(targetThreadId)} is still running; cancel it with t3_orch_cancel first.`,
+            : `${linkOf(targetThreadId)} is still running; cancel it with task_cancel first.`,
       );
     }
   });
@@ -2192,17 +2211,20 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
     } else if (prelim.node.threadId !== null) {
       yield* requireQuiescent(prelim.node.threadId);
     }
-  } else if (retryingFailed && prelim.node.threadId !== null) {
+  } else if ((retryingFailed || rebindingFailedToOther) && prelim.node.threadId !== null) {
     yield* requireQuiescent(prelim.node.threadId);
   }
 
   const manualAttemptId = manualBindInfo !== null ? yield* newAttemptId : null;
-  const lockChildThreadId =
-    leavingRunning || retryingFailed
-      ? checkedThreadId
-      : manualBindInfo !== null
-        ? manualBindInfo.threadId
-        : null;
+  const lockThreadIds = [
+    args.rootThreadId,
+    ...(leavingRunning || retryingFailed || rebindingFailedToOther
+      ? checkedThreadId !== null
+        ? [checkedThreadId]
+        : []
+      : []),
+    ...(manualBindInfo !== null ? [manualBindInfo.threadId] : []),
+  ];
   const needsThreadLocks = leavingRunning || retryingFailed || manualBindInfo !== null;
 
   const commitSqlLocked = store.withPlanLock(
@@ -2229,7 +2251,8 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             node.status !== checkedStatus ||
             node.launchAttemptId !== checkedAttemptId ||
             node.dispatchEpoch !== checkedEpoch ||
-            ((leavingRunning || retryingFailed) && node.threadId !== checkedThreadId)
+            ((leavingRunning || retryingFailed || rebindingFailedToOther) &&
+              node.threadId !== checkedThreadId)
           ) {
             return yield* failStale("Node execution state changed since preflight check.", {
               currentRevision: node.revision,
@@ -2453,7 +2476,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           const from = node.status;
           const to = args.status;
 
-          if (from === "pending" && to === "running") {
+          if ((from === "pending" || from === "failed") && to === "running") {
             if (manualBindInfo === null || manualAttemptId === null) {
               return yield* failInvalid("Manual bind metadata missing.");
             }
@@ -2468,7 +2491,13 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
                 "Plan failed Gate-1 validation; fix errors before starting.",
               );
             }
-            const ready = readySet(gNodes, gEdges, gate);
+            const readyNodes =
+              from === "failed"
+                ? gNodes.map((n) =>
+                    n.nodeId === node.nodeId ? { ...n, status: "pending" as const } : n,
+                  )
+                : gNodes;
+            const ready = readySet(readyNodes, gEdges, gate);
             if (!ready.ready.includes(node.nodeId)) {
               const withheld = ready.withheld.find((w) => w.nodeId === node.nodeId);
               if (withheld !== undefined) {
@@ -2488,6 +2517,29 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
                   ),
               }),
             );
+            const runningAll = yield* store.plans.listRunningNodes();
+            const threadHolder = runningHolderOf(runningAll, manualBindInfo.threadId);
+            if (threadHolder !== undefined) {
+              return yield* failInvalid(
+                `Thread ${linkOf(manualBindInfo.threadId)} is already bound to running node "${threadHolder.nodeId}" of plan ${threadHolder.planId}; finish or reset it first.`,
+              );
+            }
+            const effectiveReviewSlot =
+              currentSnap.nodes.find((n) => n.nodeId === node.nodeId)?.reviewSlot ??
+              node.reviewSlot;
+            if (effectiveReviewSlot !== null) {
+              const slotHolder = currentSnap.nodes.find(
+                (other) =>
+                  other.nodeId !== node.nodeId &&
+                  other.reviewSlot === effectiveReviewSlot &&
+                  other.status === "running",
+              );
+              if (slotHolder !== undefined) {
+                return yield* failInvalid(
+                  `Review slot "${effectiveReviewSlot}" is already busy on running node "${slotHolder.nodeId}"; finish or reset it first.`,
+                );
+              }
+            }
             const claimed = yield* store.plans.claimNode(plan.planId, node.nodeId, {
               launchAttemptId: manualAttemptId,
               dispatchCommandId: `manual:${plan.planId}:${node.nodeId}:${manualAttemptId}`,
@@ -2499,6 +2551,10 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               baseCommitSha: manualBindInfo.baseCommitSha,
               baseSource: manualBindInfo.baseSource,
               baseTree: manualBindInfo.baseTree,
+              ...(from === "failed" ? { allowFromFailed: true } : {}),
+              ...(args.notes !== undefined && (from === "failed" || node.kind === "review")
+                ? { notes: args.notes }
+                : {}),
             });
             if (claimed === null) {
               return yield* failStale("Node execution state changed during manual bind.", {
@@ -2724,9 +2780,14 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           }),
         )
       : manualBindInfo !== null
-        ? withChildCommandLock(
-            manualBindInfo.threadId,
+        ? withSortedChildCommandLocks(
+            rebindingFailedToOther
+              ? [checkedThreadId, manualBindInfo.threadId]
+              : [manualBindInfo.threadId],
             Effect.gen(function* () {
+              if (rebindingFailedToOther && checkedThreadId !== null) {
+                yield* requireQuiescent(checkedThreadId);
+              }
               const liveShellResult = yield* threads
                 .getThreadShell(ThreadId.make(manualBindInfo.threadId))
                 .pipe(Effect.result);
@@ -2755,11 +2816,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
         : commitSqlLocked;
 
   const result = needsThreadLocks
-    ? yield* withSortedThreadLocks(
-        store,
-        lockChildThreadId !== null ? [args.rootThreadId, lockChildThreadId] : [args.rootThreadId],
-        commitUnderChildLock,
-      )
+    ? yield* withSortedThreadLocks(store, lockThreadIds, commitUnderChildLock)
     : yield* commitUnderChildLock;
 
   publishPlan(args.rootThreadId);

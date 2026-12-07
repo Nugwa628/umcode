@@ -1407,6 +1407,8 @@ export interface PlanNodeClaimInput {
   readonly baseSource?: PlanBaseSource | null | undefined;
   readonly reuseThreadId?: string | null | undefined;
   readonly baseTree?: string | null | undefined;
+  readonly notes?: string | null | undefined;
+  readonly allowFromFailed?: boolean | undefined;
 }
 
 export interface PlanNodeBindInput {
@@ -2147,15 +2149,9 @@ export const planOutboxPrefixRange = (planId: string) => ({
   high: `${planId}0`,
 });
 
-/** S1: a node's notes change outside completion rewrites the plan; S2: reopening a done non-decision node invalidates the review. */
-const isStructuralTransition = (
-  current: PlanNodeRow | null,
-  status: PlanNodeStatus,
-  notes: string | null | undefined,
-): boolean =>
-  current !== null &&
-  ((notes !== undefined && notes !== current.notes && status !== "done") ||
-    (current.status === "done" && status !== "done" && current.kind !== "decision"));
+// Reopening a done non-decision node invalidates plan review; runtime transitions and their notes do not.
+const isStructuralTransition = (current: PlanNodeRow | null, status: PlanNodeStatus): boolean =>
+  current !== null && current.status === "done" && status !== "done" && current.kind !== "decision";
 
 export interface PlanReviewTransitionInput {
   readonly from: ReadonlyArray<PlanReviewState>;
@@ -2580,9 +2576,13 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         const hasExpectedAttempt = patch.expectedAttemptId !== undefined;
         const expectedAttempt = patch.expectedAttemptId ?? null;
         const expectedEpoch = patch.expectedEpoch ?? null;
+        const notesAreStructural =
+          current.status === "pending" && current.kind !== "review" && current.kind !== "decision";
         const next = {
           title: patch.title ?? current.title,
-          notes: patch.notes !== undefined ? patch.notes : current.notes,
+          ...(notesAreStructural
+            ? { notes: patch.notes !== undefined ? patch.notes : current.notes }
+            : {}),
           artifactPath:
             patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath,
           reviewSlot: patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot,
@@ -2596,7 +2596,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           encodeJson(next) !==
           encodeJson({
             title: current.title,
-            notes: current.notes,
+            ...(notesAreStructural ? { notes: current.notes } : {}),
             artifactPath: current.artifactPath,
             reviewSlot: current.reviewSlot,
             ownedFiles: current.ownedFiles,
@@ -2661,7 +2661,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         const current = yield* readNode(planId, nodeId);
         const updated = yield* resetNodeToPendingSql(planId, nodeId, at, options);
         if (updated !== null) {
-          yield* isStructuralTransition(current, "pending", options?.notes)
+          yield* isStructuralTransition(current, "pending")
             ? markStructuralSql(planId, at)
             : bumpPlanSql(planId, at);
         }
@@ -2718,7 +2718,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
               RETURNING *`;
             if (rows[0] === undefined) return null;
             yield* closeAttemptsSql(planId, nodeId, at);
-            yield* isStructuralTransition(current, input.status, input.notes)
+            yield* isStructuralTransition(current, input.status)
               ? markStructuralSql(planId, at)
               : bumpPlanSql(planId, at);
             return toNode(rows[0]);
@@ -2734,8 +2734,10 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       "Could not claim the plan node.",
       Effect.gen(function* () {
         const at = yield* now;
+        const setNotes = input.notes !== undefined;
         const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
             status = 'running',
+            notes = CASE WHEN ${setNotes ? 1 : 0} = 1 THEN ${input.notes ?? null} ELSE notes END,
             launch_attempt_id = ${input.launchAttemptId},
             launch_count = launch_count + 1,
             dispatch_command_id = ${input.dispatchCommandId},
@@ -2756,7 +2758,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             finished_at = NULL,
             revision = revision + 1,
             updated_at = ${at}
-          WHERE plan_id = ${planId} AND node_id = ${nodeId} AND status = 'pending'
+          WHERE plan_id = ${planId} AND node_id = ${nodeId}
+            AND (status = 'pending' OR (${input.allowFromFailed ? 1 : 0} = 1 AND status = 'failed'))
             AND NOT EXISTS (
               WITH RECURSIVE prereq(node_id) AS (
                 SELECT e.depends_on
@@ -3043,7 +3046,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       Effect.gen(function* () {
         const at = yield* now;
         const [allocated] = yield* sql<{ readonly allocated: number }>`UPDATE fork_orch_plans
-          SET next_decision = next_decision + 1, ${structuralSetSql(at)}
+          SET next_decision = next_decision + 1, revision = revision + 1, updated_at = ${at}
           WHERE plan_id = ${planId} AND state = 'active'
           RETURNING next_decision - 1 AS allocated`;
         const decisionId = `D${allocated?.allocated ?? 1}`;
