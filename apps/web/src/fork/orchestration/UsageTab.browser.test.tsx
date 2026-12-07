@@ -779,6 +779,94 @@ describe("roles view", () => {
     });
   });
 
+  const openUnmarkedEffort = async (
+    instanceId: string,
+    slug: string,
+    id: string,
+    configured: string,
+  ) => {
+    const stub = install({
+      roles: [
+        role("implementer", "Implementer", {
+          chain: [entry(instanceId, slug, { options: [{ id, value: configured }] })],
+        }),
+        REVIEWER,
+      ],
+    });
+    const descriptor = {
+      id,
+      label: "Effort",
+      type: "select",
+      options: [
+        { id: "low", label: "Low" },
+        { id: "high", label: "High" },
+        { id: "max", label: "Max" },
+        { id: "ultrathink", label: "Ultrathink" },
+      ],
+      currentValue: "high",
+    };
+    state.providers = PROVIDERS.map((candidate) =>
+      candidate.instanceId === instanceId
+        ? {
+            ...candidate,
+            models: [
+              {
+                slug,
+                name: slug,
+                isCustom: false,
+                capabilities: { optionDescriptors: [descriptor] },
+              },
+            ],
+          }
+        : candidate,
+    );
+    const screen = await mount();
+    await clickButton("Roles");
+    await expect.element(page.getByRole("article", { name: "Implementer" })).toBeVisible();
+    return { stub, screen };
+  };
+
+  it.each([
+    ["claude", "claude-opus-4", "effort", "max", "Max"],
+    ["codex", "gpt-6.2-sol", "reasoningEffort", "ultrathink", "Ultrathink"],
+    ["zeta", "opencode-model", "variant", "high", "High"],
+  ])(
+    "shows the effort chip of a %s model whose %s descriptor has no reasoning role",
+    async (instanceId, slug, id, value, label) => {
+      const { stub, screen } = await openUnmarkedEffort(instanceId, slug, id, value);
+      using _s = stub;
+      await using _m = screen;
+      const chip = document.querySelector<HTMLElement>(
+        `[data-umcode-role='implementer'] [data-umcode-effort='${value}']`,
+      );
+      expect(chip?.textContent).toContain(label);
+    },
+  );
+
+  it.each(["reasoningEffort", "effort"])(
+    "saves the effort picked for a model whose %s descriptor has no reasoning role",
+    async (id) => {
+      const { stub, screen } = await openUnmarkedEffort("codex", "gpt-6.2-sol", id, "max");
+      using _s = stub;
+      await using _m = screen;
+      await userEvent.click(page.getByRole("button", { name: "Add fallback to Reviewer" }));
+      const picker = page.getByRole("dialog");
+      await userEvent.click(picker.getByRole("button", { name: "Codex" }));
+      await userEvent.click(picker.getByRole("option", { name: /^gpt-6\.2-sol/ }));
+      const effort = picker.getByRole("radiogroup", { name: "Reasoning effort" });
+      await expect.element(effort).toBeVisible();
+      await userEvent.click(effort.getByRole("radio", { name: "Ultrathink" }));
+      await userEvent.click(picker.getByRole("button", { name: "Add", exact: true }));
+      await expect.poll(() => lastCall(stub)?.path).toBe("/roles/reviewer");
+      const body = lastCall(stub)?.body as { chain: Array<Record<string, unknown>> };
+      expect(body.chain[1]).toMatchObject({
+        providerInstanceId: "codex",
+        model: "gpt-6.2-sol",
+        options: [{ id, value: "ultrathink" }],
+      });
+    },
+  );
+
   it("moves and selects the reasoning effort with the arrow keys as one tab stop", async () => {
     const { stub, screen } = await openRoles();
     using _s = stub;

@@ -1,3 +1,4 @@
+import type { ProviderOptionDescriptor, ServerProvider } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type {
@@ -10,11 +11,13 @@ import type {
 import {
   applyRoleEdit,
   checkGuidelineDraft,
+  effortOf,
   entryState,
   guidelinesBadge,
   hasNothingToShow,
   moveEntry,
   parseConcurrency,
+  reasoningDescriptor,
   routeDetail,
   routeSummary,
   sectionStatus,
@@ -24,6 +27,7 @@ import {
   showUseDefault,
   toggleDisabled,
   validateSlug,
+  withEffort,
 } from "./rolesLogic";
 
 const entry = (providerInstanceId: string, model = "m", over: object = {}): RoleChainEntry => ({
@@ -476,5 +480,93 @@ describe("showUseDefault", () => {
     expect(showUseDefault("global", null, "Edited.")).toBe(false);
     expect(showUseDefault("global", undefined, "Edited.")).toBe(false);
     expect(showUseDefault("root", null, "")).toBe(false);
+  });
+});
+
+describe("reasoningDescriptor", () => {
+  const select = (id: string, extra: object = {}): ProviderOptionDescriptor =>
+    ({
+      id,
+      label: id,
+      type: "select",
+      options: [
+        { id: "high", label: "High" },
+        { id: "max", label: "Max" },
+        { id: "ultrathink", label: "Ultrathink" },
+      ],
+      ...extra,
+    }) as ProviderOptionDescriptor;
+  const providerOf = (
+    ...models: ReadonlyArray<{
+      slug: string;
+      aliases?: ReadonlyArray<string>;
+      descriptors: ReadonlyArray<ProviderOptionDescriptor>;
+    }>
+  ) =>
+    ({
+      models: models.map(({ slug, aliases, descriptors }) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        ...(aliases === undefined ? {} : { aliases }),
+        capabilities: { optionDescriptors: descriptors },
+      })),
+    }) as unknown as ServerProvider;
+
+  it.each(["effort", "reasoningEffort", "variant"])(
+    "finds a %s select that carries no reasoning role",
+    (id) => {
+      const provider = providerOf({ slug: "m", descriptors: [select(id)] });
+      expect(reasoningDescriptor(provider, "m")?.id).toBe(id);
+    },
+  );
+
+  it("prefers an agent-marked reasoning select over a known id", () => {
+    const provider = providerOf({
+      slug: "m",
+      descriptors: [select("effort"), select("thought_level", { role: "reasoning" })],
+    });
+    expect(reasoningDescriptor(provider, "m")?.id).toBe("thought_level");
+  });
+
+  it("ignores boolean toggles and selects that are not reasoning", () => {
+    const provider = providerOf({
+      slug: "m",
+      descriptors: [
+        select("agent_mode", { role: "mode" }),
+        { id: "effort", label: "Effort", type: "boolean" } as ProviderOptionDescriptor,
+      ],
+    });
+    expect(reasoningDescriptor(provider, "m")).toBeNull();
+  });
+
+  it("matches the model by slug, then by alias in any case, and reports none for unknowns", () => {
+    const provider = providerOf(
+      { slug: "claude-opus", aliases: ["Opus"], descriptors: [select("effort")] },
+      { slug: "plain", descriptors: [] },
+    );
+    expect(reasoningDescriptor(provider, "claude-opus")?.id).toBe("effort");
+    expect(reasoningDescriptor(provider, "opus")?.id).toBe("effort");
+    expect(reasoningDescriptor(provider, "plain")).toBeNull();
+    expect(reasoningDescriptor(provider, "ghost")).toBeNull();
+    expect(reasoningDescriptor(undefined, "claude-opus")).toBeNull();
+  });
+
+  it("reads the chosen level, including max and ultrathink, as the entry's effort", () => {
+    const descriptor = reasoningDescriptor(
+      providerOf({ slug: "m", descriptors: [select("effort")] }),
+      "m",
+    );
+    for (const [value, label] of [
+      ["max", "Max"],
+      ["ultrathink", "Ultrathink"],
+    ] as const) {
+      expect(
+        effortOf(entry("claude", "m", { options: [{ id: "effort", value }] }), descriptor),
+      ).toEqual({ value, label });
+    }
+    expect(effortOf(entry("claude", "m"), descriptor)).toBeNull();
+    expect(withEffort(descriptor!, "max")).toEqual([{ id: "effort", value: "max" }]);
+    expect(withEffort(descriptor!, null)).toBeUndefined();
   });
 });

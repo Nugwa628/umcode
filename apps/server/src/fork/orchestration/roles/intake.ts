@@ -9,7 +9,7 @@ import { OrchStore, type MemberRow } from "../store.ts";
 import { RoleRoute } from "../wire.ts";
 import { cooldownFromFailure, isPreExecutionFailure, limitReasonOf } from "./cooldowns.ts";
 import { cachedRootRoles, providerSnapshot } from "./cache.ts";
-import { canonicalModel } from "./modelMatch.ts";
+import { canonicalModel, effortOptionValue } from "./modelMatch.ts";
 import { publishRoles, roleRow } from "./store.ts";
 
 const decodeRoute = Schema.decodeUnknownOption(Schema.fromJsonString(RoleRoute));
@@ -67,10 +67,8 @@ const nextTargetText = (rootThreadId: string, route: RoleRoute, failedModel: str
       ),
   );
   if (next === undefined) return "none left";
-  const effort = next.entry.options?.find((option) =>
-    /effort|reasoning|thinking/i.test(option.id),
-  )?.value;
-  return `${next.entry.providerInstanceId}/${next.entry.model} (${effort === undefined ? "default effort" : String(effort)})`;
+  const effort = effortOptionValue(next.entry.options);
+  return `${next.entry.providerInstanceId}/${next.entry.model} (${effort ?? "default effort"})`;
 };
 
 /** One note to the parent when a routed child stops on a limit; the parent decides whether to re-delegate. */
