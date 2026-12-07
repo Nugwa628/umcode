@@ -5,6 +5,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   LayoutGridIcon,
+  ListTodoIcon,
   NetworkIcon,
   PinIcon,
   PlayIcon,
@@ -25,6 +26,12 @@ import { threadEnvironment } from "~/state/threads";
 import { cn, randomUUID } from "~/lib/utils";
 import { useEnvironmentScope } from "~/state/session";
 import { AGENT_NODE_WIDTH, layoutAgentTree, type PositionedAgentNode } from "./agentTreeLayout";
+import {
+  AgentNodeTodosPopover,
+  AgentTreeTodosPanel,
+  summarizeTodosByThread,
+  type ThreadTodoSummary,
+} from "./AgentTreeTodosPanel";
 import { cancelAgentNow, resumeMemberNow } from "./clientAtoms";
 import {
   formatRelativeTime,
@@ -46,7 +53,7 @@ import {
   nextRecentlyEndedExpiryMs,
   viewAgentTree,
 } from "./tree";
-import type { TreeNode } from "./wire";
+import type { TodoItem, TreeNode } from "./wire";
 
 const FILTERS: ReadonlyArray<{ readonly id: AgentTreeFilter; readonly label: string }> = [
   { id: "active", label: "Active" },
@@ -87,23 +94,27 @@ const EMPTY_NOTE_GAP = 32;
 export function AgentTreeTab({
   root,
   tree,
+  todos,
   openPaneCount,
   onOpenAgent,
   onOpenCoordinator,
   onAddSplit,
   onOpenPanes,
   onOpenScripts,
+  onOpenTodosTab,
   onFocusAsker,
   onRefreshOps,
 }: {
   readonly root: ScopedThreadRef;
   readonly tree: ReadonlyArray<TreeNode>;
+  readonly todos: ReadonlyArray<TodoItem>;
   readonly openPaneCount: number;
   readonly onOpenAgent: (threadId: string) => void;
   readonly onOpenCoordinator: () => void;
   readonly onAddSplit: (threadId: string) => void;
   readonly onOpenPanes: () => void;
   readonly onOpenScripts: () => void;
+  readonly onOpenTodosTab?: () => void;
   readonly onFocusAsker: (threadId: string) => void;
   readonly onRefreshOps: () => void;
 }) {
@@ -115,6 +126,14 @@ export function AgentTreeTab({
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [stopping, setStopping] = useState<ReadonlySet<string>>(() => new Set());
   const [resuming, setResuming] = useState<ReadonlySet<string>>(() => new Set());
+  const [todosPanel, setTodosPanel] = useState<
+    { readonly open: false } | { readonly open: true; readonly threadId: string | null }
+  >({ open: false });
+  const [prevRootId, setPrevRootId] = useState(root.threadId);
+  if (prevRootId !== root.threadId) {
+    setPrevRootId(root.threadId);
+    if (todosPanel.open) setTodosPanel({ open: false });
+  }
 
   const toggle = (set: ReadonlySet<string>, key: string) => {
     const next = new Set(set);
@@ -163,6 +182,28 @@ export function AgentTreeTab({
   const contentWidth = layout.width + noteGap;
   const titles = new Map(tree.map((node) => [node.threadId as string, node.title]));
   const titleOf = (threadId: string) => titles.get(threadId) ?? "Agent";
+  const todoSummaryByThread = summarizeTodosByThread(todos);
+  let totalOpenTodos = 0;
+  let anyNeedsOwnerTodo = false;
+  for (const summary of todoSummaryByThread.values()) {
+    totalOpenTodos += summary.openCount;
+    if (summary.hasNeedsOwner) anyNeedsOwnerTodo = true;
+  }
+  const openNodeOrCoordinator = (threadId: string) =>
+    threadId === root.threadId ? onOpenCoordinator() : onOpenAgent(threadId);
+  const todosDrawer = todosPanel.open ? (
+    <AgentTreeTodosPanel
+      rootThreadId={root.threadId}
+      tree={tree}
+      todos={todos}
+      selectedThreadId={todosPanel.threadId}
+      titleOf={titleOf}
+      onSelectThread={(threadId) => setTodosPanel({ open: true, threadId })}
+      onOpenAgent={openNodeOrCoordinator}
+      onOpenTodosTab={onOpenTodosTab}
+      onClose={() => setTodosPanel({ open: false })}
+    />
+  ) : null;
 
   const withBusy = async (
     setBusy: (update: (current: ReadonlySet<string>) => ReadonlySet<string>) => void,
@@ -290,6 +331,34 @@ export function AgentTreeTab({
           ) : null}
         </div>
 
+        <Button
+          size="xs"
+          variant={todosPanel.open ? "secondary" : "outline"}
+          aria-pressed={todosPanel.open}
+          data-umcode-tree-todos-toggle=""
+          onClick={() =>
+            setTodosPanel((current) =>
+              current.open ? { open: false } : { open: true, threadId: null },
+            )
+          }
+        >
+          <ListTodoIcon className="size-3.5" />
+          <span>Todos</span>
+          {totalOpenTodos > 0 ? (
+            <span
+              data-umcode-tree-todos-count=""
+              className={cn(
+                "rounded-full px-1.5 py-0.5 font-mono text-3xs leading-none tabular-nums",
+                anyNeedsOwnerTodo
+                  ? "bg-warning/20 text-warning-foreground"
+                  : "bg-secondary text-muted-foreground",
+              )}
+            >
+              {totalOpenTodos}
+            </span>
+          ) : null}
+        </Button>
+
         {openPaneCount > 0 ? (
           <Button size="xs" variant="outline" onClick={onOpenPanes}>
             <LayoutGridIcon className="size-3.5" />
@@ -305,80 +374,101 @@ export function AgentTreeTab({
           </p>
         </div>
       ) : (
-        <NodeGraphCanvas
-          label="Agent tree canvas"
-          resetKey={root.threadId}
-          content={{ width: contentWidth, height: layout.height }}
-        >
-          <svg
-            aria-hidden
-            width={layout.width}
-            height={layout.height}
-            viewBox={`0 0 ${layout.width} ${layout.height}`}
-            className="pointer-events-none absolute top-0 left-0 max-w-none overflow-visible"
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <NodeGraphCanvas
+            label="Agent tree canvas"
+            resetKey={root.threadId}
+            content={{ width: contentWidth, height: layout.height }}
+            fullscreenAside={
+              todosDrawer === null ? undefined : (
+                <div className="h-full w-80 max-w-[40vw]">{todosDrawer}</div>
+              )
+            }
           >
-            {layout.edges.map((edge) => {
-              const child = placedByKey.get(edge.to)?.view;
-              const live = child?.kind === "thread" && isActiveTreeNode(child.node);
-              const done = child?.kind === "thread" && child.node.status === "completed";
-              return (
-                <path
-                  key={edge.id}
-                  d={edge.path}
-                  fill="none"
-                  strokeWidth={live ? 2 : 1.5}
-                  strokeLinecap="round"
-                  stroke={
-                    live ? "var(--umcode-orch-accent)" : done ? "var(--success)" : "var(--border)"
-                  }
-                  data-umcode-tree-edge={edge.id}
-                />
-              );
-            })}
-          </svg>
+            <svg
+              aria-hidden
+              width={layout.width}
+              height={layout.height}
+              viewBox={`0 0 ${layout.width} ${layout.height}`}
+              className="pointer-events-none absolute top-0 left-0 max-w-none overflow-visible"
+            >
+              {layout.edges.map((edge) => {
+                const child = placedByKey.get(edge.to)?.view;
+                const live = child?.kind === "thread" && isActiveTreeNode(child.node);
+                const done = child?.kind === "thread" && child.node.status === "completed";
+                return (
+                  <path
+                    key={edge.id}
+                    d={edge.path}
+                    fill="none"
+                    strokeWidth={live ? 2 : 1.5}
+                    strokeLinecap="round"
+                    stroke={
+                      live ? "var(--umcode-orch-accent)" : done ? "var(--success)" : "var(--border)"
+                    }
+                    data-umcode-tree-edge={edge.id}
+                  />
+                );
+              })}
+            </svg>
 
-          {layout.nodes.map((placed) => (
-            <AgentNodeCard
-              key={placed.key}
-              placed={placed}
-              rootThreadId={root.threadId}
-              tree={tree}
-              titleOf={titleOf}
-              filter={filter}
-              searching={searching}
-              expanded={expanded}
-              canOperate={canOperate}
-              stopping={stopping}
-              resuming={resuming}
-              onOpen={(threadId) =>
-                threadId === root.threadId ? onOpenCoordinator() : onOpenAgent(threadId)
-              }
-              onToggleCollapse={(key) => setCollapsed((current) => toggle(current, key))}
-              onToggleHistory={(key) => setExpanded((current) => toggle(current, key))}
-              onStop={(node) => void stop(node)}
-              onResume={(node) => void resume(node)}
-              onAddSplit={onAddSplit}
-              onOpenScripts={onOpenScripts}
-              onFocusAsker={onFocusAsker}
-            />
-          ))}
+            {layout.nodes.map((placed) => (
+              <AgentNodeCard
+                key={placed.key}
+                placed={placed}
+                rootThreadId={root.threadId}
+                tree={tree}
+                todos={todos}
+                titleOf={titleOf}
+                todoSummary={
+                  placed.view.kind === "thread"
+                    ? todoSummaryByThread.get(placed.view.node.threadId)
+                    : undefined
+                }
+                filter={filter}
+                searching={searching}
+                expanded={expanded}
+                canOperate={canOperate}
+                stopping={stopping}
+                resuming={resuming}
+                onOpen={openNodeOrCoordinator}
+                onOpenTodos={(threadId) => setTodosPanel({ open: true, threadId })}
+                onToggleCollapse={(key) => setCollapsed((current) => toggle(current, key))}
+                onToggleHistory={(key) => setExpanded((current) => toggle(current, key))}
+                onStop={(node) => void stop(node)}
+                onResume={(node) => void resume(node)}
+                onAddSplit={onAddSplit}
+                onOpenScripts={onOpenScripts}
+                onFocusAsker={onFocusAsker}
+              />
+            ))}
 
-          {showNote && liveRoot !== null ? (
-            <EmptyNote
-              left={(rootPlaced?.x ?? 0) + AGENT_NODE_WIDTH + EMPTY_NOTE_GAP}
-              top={(rootPlaced?.y ?? 0) + (rootPlaced?.height ?? 0) / 2}
-              total={view.totals.all}
-              searching={searching}
-              query={query.trim()}
-              filter={filter}
-              onShowHistory={() => {
-                setQuery("");
-                setFilter("all");
-              }}
-              onClearSearch={() => setQuery("")}
-            />
-          ) : null}
-        </NodeGraphCanvas>
+            {showNote && liveRoot !== null ? (
+              <EmptyNote
+                left={(rootPlaced?.x ?? 0) + AGENT_NODE_WIDTH + EMPTY_NOTE_GAP}
+                top={(rootPlaced?.y ?? 0) + (rootPlaced?.height ?? 0) / 2}
+                total={view.totals.all}
+                searching={searching}
+                query={query.trim()}
+                filter={filter}
+                onShowHistory={() => {
+                  setQuery("");
+                  setFilter("all");
+                }}
+                onClearSearch={() => setQuery("")}
+              />
+            ) : null}
+          </NodeGraphCanvas>
+
+          {todosDrawer === null ? null : (
+            <aside
+              data-umcode-tree-todos-inline=""
+              className="flex min-h-0 w-80 max-w-[45%] shrink-0 flex-col border-l border-border/70 bg-background"
+            >
+              {todosDrawer}
+            </aside>
+          )}
+        </div>
       )}
     </div>
   );
@@ -443,7 +533,9 @@ function AgentNodeCard({
   placed,
   rootThreadId,
   tree,
+  todos,
   titleOf,
+  todoSummary,
   filter,
   searching,
   expanded,
@@ -451,6 +543,7 @@ function AgentNodeCard({
   stopping,
   resuming,
   onOpen,
+  onOpenTodos,
   onToggleCollapse,
   onToggleHistory,
   onStop,
@@ -462,7 +555,9 @@ function AgentNodeCard({
   readonly placed: PositionedAgentNode;
   readonly rootThreadId: string;
   readonly tree: ReadonlyArray<TreeNode>;
+  readonly todos: ReadonlyArray<TodoItem>;
   readonly titleOf: (threadId: string) => string;
+  readonly todoSummary: ThreadTodoSummary | undefined;
   readonly filter: AgentTreeFilter;
   readonly searching: boolean;
   readonly expanded: ReadonlySet<string>;
@@ -470,6 +565,7 @@ function AgentNodeCard({
   readonly stopping: ReadonlySet<string>;
   readonly resuming: ReadonlySet<string>;
   readonly onOpen: (threadId: string) => void;
+  readonly onOpenTodos: (threadId: string) => void;
   readonly onToggleCollapse: (key: string) => void;
   readonly onToggleHistory: (key: string) => void;
   readonly onStop: (node: TreeNode) => void;
@@ -663,6 +759,15 @@ function AgentNodeCard({
           ) : null}
           {historyPill}
           <div className="ml-auto flex shrink-0 items-center">
+            <AgentNodeTodosPopover
+              node={node}
+              isRoot={isRoot}
+              todos={todos}
+              summary={todoSummary}
+              titleOf={titleOf}
+              onOpenAgent={onOpen}
+              onOpenInDrawer={onOpenTodos}
+            />
             {stoppable ? (
               <SharedTooltipTrigger
                 render={
