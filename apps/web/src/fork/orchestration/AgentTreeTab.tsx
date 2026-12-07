@@ -129,10 +129,12 @@ export function AgentTreeTab({
   const [todosPanel, setTodosPanel] = useState<
     { readonly open: false } | { readonly open: true; readonly threadId: string | null }
   >({ open: false });
+  const [showClosedTodos, setShowClosedTodos] = useState(false);
   const [prevRootId, setPrevRootId] = useState(root.threadId);
   if (prevRootId !== root.threadId) {
     setPrevRootId(root.threadId);
     if (todosPanel.open) setTodosPanel({ open: false });
+    if (showClosedTodos) setShowClosedTodos(false);
   }
 
   const toggle = (set: ReadonlySet<string>, key: string) => {
@@ -197,8 +199,10 @@ export function AgentTreeTab({
       tree={tree}
       todos={todos}
       selectedThreadId={todosPanel.threadId}
+      showClosed={showClosedTodos}
       titleOf={titleOf}
       onSelectThread={(threadId) => setTodosPanel({ open: true, threadId })}
+      onToggleShowClosed={() => setShowClosedTodos((current) => !current)}
       onOpenAgent={openNodeOrCoordinator}
       onOpenTodosTab={onOpenTodosTab}
       onClose={() => setTodosPanel({ open: false })}
@@ -351,7 +355,9 @@ export function AgentTreeTab({
                 "rounded-full px-1.5 py-0.5 font-mono text-3xs leading-none tabular-nums",
                 anyNeedsOwnerTodo
                   ? "bg-warning/20 text-warning-foreground"
-                  : "bg-secondary text-muted-foreground",
+                  : todosPanel.open
+                    ? "bg-background/70 text-foreground"
+                    : "bg-secondary text-muted-foreground",
               )}
             >
               {totalOpenTodos}
@@ -721,43 +727,45 @@ function AgentNodeCard({
         <NodeProgress progress={node.progress} />
 
         <div className="flex min-h-5 items-center gap-1.5">
-          <WaitingOnParentMark node={node} titleOf={titleOf} />
-          <QuestionsFromChildrenChip node={node} tree={tree} onFocusAsker={onFocusAsker} />
-          {flagCount > 0 ? (
-            <SharedTooltipTrigger
-              render={
-                <span
-                  tabIndex={0}
-                  aria-label={flagSummary}
-                  className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                />
-              }
-              side="bottom"
-              label={flagSummary}
-            >
-              <Badge size="sm" variant="warning" data-umcode-tree-flags>
-                {flagCount} {flagCount === 1 ? "flag" : "flags"}
-              </Badge>
-            </SharedTooltipTrigger>
-          ) : null}
-          {node.activeBackground > 0 ? (
-            <SharedTooltipTrigger
-              render={
-                <span
-                  tabIndex={0}
-                  aria-label={backgroundLabel}
-                  className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                />
-              }
-              side="bottom"
-              label={backgroundLabel}
-            >
-              <Badge size="sm" variant="info" data-umcode-tree-background>
-                {node.activeBackground} bg
-              </Badge>
-            </SharedTooltipTrigger>
-          ) : null}
-          {historyPill}
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            <WaitingOnParentMark node={node} titleOf={titleOf} />
+            <QuestionsFromChildrenChip node={node} tree={tree} onFocusAsker={onFocusAsker} />
+            {flagCount > 0 ? (
+              <SharedTooltipTrigger
+                render={
+                  <span
+                    tabIndex={0}
+                    aria-label={flagSummary}
+                    className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  />
+                }
+                side="bottom"
+                label={flagSummary}
+              >
+                <Badge size="sm" variant="warning" data-umcode-tree-flags>
+                  {flagCount} {flagCount === 1 ? "flag" : "flags"}
+                </Badge>
+              </SharedTooltipTrigger>
+            ) : null}
+            {node.activeBackground > 0 ? (
+              <SharedTooltipTrigger
+                render={
+                  <span
+                    tabIndex={0}
+                    aria-label={backgroundLabel}
+                    className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  />
+                }
+                side="bottom"
+                label={backgroundLabel}
+              >
+                <Badge size="sm" variant="info" data-umcode-tree-background>
+                  {node.activeBackground} bg
+                </Badge>
+              </SharedTooltipTrigger>
+            ) : null}
+            {historyPill}
+          </div>
           <div className="ml-auto flex shrink-0 items-center">
             <AgentNodeTodosPopover
               node={node}

@@ -341,4 +341,53 @@ describe("AgentTreeTab Todo View", () => {
     await userEvent.click(page.getByRole("button", { name: "Close fullscreen" }));
     expect(document.querySelector("[data-node-graph-fullscreen-header]")).toBeNull();
   });
+
+  it("closes an open node todo popover on first Escape and fullscreen on second Escape without leaking", async () => {
+    const { screen, onOpenAgent, onOpenCoordinator } = await renderTree();
+    await using _ = screen;
+
+    const parentEscape = vi.fn();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") parentEscape();
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    try {
+      await userEvent.click(page.getByRole("button", { name: "Fullscreen" }));
+      expect(document.querySelector("[data-node-graph-fullscreen-header]")).not.toBeNull();
+
+      const todoBtn = document.querySelector<HTMLButtonElement>(
+        `[data-umcode-tree-todos-chip="${LEAD_A}"]`,
+      );
+      expect(todoBtn).not.toBeNull();
+      await userEvent.click(todoBtn!);
+
+      const popover = document.querySelector<HTMLElement>(
+        `[data-umcode-tree-todos-popover="${LEAD_A}"]`,
+      );
+      expect(popover).not.toBeNull();
+      expect(popover?.getAttribute("aria-label")).toBe("Todos for Frontend Lead");
+
+      const heading = popover!.querySelector<HTMLElement>("h4");
+      expect(heading).not.toBeNull();
+      await userEvent.click(heading!);
+      expect(onOpenAgent).not.toHaveBeenCalled();
+      expect(onOpenCoordinator).not.toHaveBeenCalled();
+
+      await userEvent.keyboard("{Escape}");
+      await expect
+        .poll(() => document.querySelector(`[data-umcode-tree-todos-popover="${LEAD_A}"]`))
+        .toBeNull();
+      expect(document.querySelector("[data-node-graph-fullscreen-header]")).not.toBeNull();
+      expect(parentEscape).not.toHaveBeenCalled();
+
+      await userEvent.keyboard("{Escape}");
+      await expect
+        .poll(() => document.querySelector("[data-node-graph-fullscreen-header]"))
+        .toBeNull();
+      expect(parentEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", onKeyDown);
+    }
+  });
 });

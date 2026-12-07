@@ -27,7 +27,6 @@ export interface ThreadTodoSummary {
   readonly closedCount: number;
   readonly totalCount: number;
   readonly hasNeedsOwner: boolean;
-  readonly hasParked: boolean;
 }
 
 const isOpenTodo = (todo: TodoItem) => todo.status === "pending" || todo.status === "in_progress";
@@ -37,19 +36,17 @@ export function summarizeTodosByThread(
 ): ReadonlyMap<string, ThreadTodoSummary> {
   const counts = new Map<
     string,
-    { openCount: number; closedCount: number; hasNeedsOwner: boolean; hasParked: boolean }
+    { openCount: number; closedCount: number; hasNeedsOwner: boolean }
   >();
   for (const todo of todos) {
     const entry = counts.get(todo.threadId) ?? {
       openCount: 0,
       closedCount: 0,
       hasNeedsOwner: false,
-      hasParked: false,
     };
     if (isOpenTodo(todo)) {
       entry.openCount += 1;
       if (todo.front?.state === "needs_owner") entry.hasNeedsOwner = true;
-      if (todo.front?.state === "parked") entry.hasParked = true;
     } else {
       entry.closedCount += 1;
     }
@@ -272,6 +269,114 @@ function TodoCard({
   );
 }
 
+function AgentNodeTodosPopoverBody({
+  node,
+  isRoot,
+  todos,
+  openCount,
+  hasNeedsOwner,
+  titleOf,
+  onClose,
+  onOpenAgent,
+  onOpenInDrawer,
+}: {
+  readonly node: TreeNode;
+  readonly isRoot: boolean;
+  readonly todos: ReadonlyArray<TodoItem>;
+  readonly openCount: number;
+  readonly hasNeedsOwner: boolean;
+  readonly titleOf: (threadId: string) => string;
+  readonly onClose: () => void;
+  readonly onOpenAgent: (threadId: string) => void;
+  readonly onOpenInDrawer: (threadId: string) => void;
+}) {
+  const bucket = todosForThread(todos, node.threadId);
+  return (
+    <div className="flex max-h-96 flex-col">
+      <header className="flex shrink-0 items-center gap-1.5 border-b border-border/70 px-3 py-2">
+        {isRoot ? (
+          <NetworkIcon
+            aria-hidden
+            className="size-3.5 shrink-0"
+            style={{ color: "var(--umcode-orch-accent)" }}
+          />
+        ) : (
+          <RoleGlyph role={node.role} />
+        )}
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+          {isRoot ? `Coordinator · ${node.title}` : node.title}
+        </span>
+        <Badge size="sm" variant={hasNeedsOwner ? "warning" : "secondary"}>
+          {openCount} open
+        </Badge>
+        <Button
+          size="xs"
+          variant="ghost"
+          aria-label={`Open ${node.title} todos in side panel`}
+          onClick={() => {
+            onClose();
+            onOpenInDrawer(node.threadId);
+          }}
+        >
+          Side panel
+        </Button>
+      </header>
+
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
+        {bucket.open.length === 0 && bucket.closed.length === 0 ? (
+          <p className="py-3 text-center text-xs text-muted-foreground">
+            No current tasks for this agent.
+          </p>
+        ) : (
+          <>
+            {bucket.open.length > 0 ? (
+              <div className="flex flex-col gap-1.5">
+                <h4 className="text-2xs font-medium text-muted-foreground">
+                  Current tasks ({bucket.open.length})
+                </h4>
+                <ul className="flex flex-col gap-1.5">
+                  {bucket.open.map((todo) => (
+                    <TodoCard
+                      key={`${todo.threadId}/${todo.id}`}
+                      todo={todo}
+                      titleOf={titleOf}
+                      onOpenAgent={(threadId) => {
+                        onClose();
+                        onOpenAgent(threadId);
+                      }}
+                    />
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            {bucket.closed.length > 0 ? (
+              <div className="flex flex-col gap-1.5">
+                <h4 className="text-2xs font-medium text-muted-foreground">
+                  Completed ({bucket.closed.length})
+                </h4>
+                <ul className="flex flex-col gap-1.5">
+                  {bucket.closed.map((todo) => (
+                    <TodoCard
+                      key={`${todo.threadId}/${todo.id}`}
+                      todo={todo}
+                      titleOf={titleOf}
+                      onOpenAgent={(threadId) => {
+                        onClose();
+                        onOpenAgent(threadId);
+                      }}
+                    />
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function AgentNodeTodosPopover({
   node,
   isRoot,
@@ -290,7 +395,6 @@ export function AgentNodeTodosPopover({
   readonly onOpenInDrawer: (threadId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const bucket = todosForThread(todos, node.threadId);
   const openCount = summary?.openCount ?? 0;
   const closedCount = summary?.closedCount ?? 0;
   const hasNeedsOwner = summary?.hasNeedsOwner ?? false;
@@ -304,6 +408,7 @@ export function AgentNodeTodosPopover({
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <SharedTooltipTrigger
+        disabled={open}
         render={
           <PopoverTrigger
             render={
@@ -339,92 +444,22 @@ export function AgentNodeTodosPopover({
         padding="none"
         side="bottom"
         align="end"
+        aria-label={`Todos for ${node.title}`}
         data-umcode-tree-todos-popover={node.threadId}
         data-node-graph-no-pan=""
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="flex max-h-96 flex-col">
-          <header className="flex shrink-0 items-center gap-1.5 border-b border-border/70 px-3 py-2">
-            {isRoot ? (
-              <NetworkIcon
-                aria-hidden
-                className="size-3.5 shrink-0"
-                style={{ color: "var(--umcode-orch-accent)" }}
-              />
-            ) : (
-              <RoleGlyph role={node.role} />
-            )}
-            <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-              {isRoot ? `Coordinator · ${node.title}` : node.title}
-            </span>
-            <Badge size="sm" variant={hasNeedsOwner ? "warning" : "secondary"}>
-              {openCount} open
-            </Badge>
-            <Button
-              size="xs"
-              variant="ghost"
-              aria-label={`Open ${node.title} todos in side panel`}
-              onClick={() => {
-                setOpen(false);
-                onOpenInDrawer(node.threadId);
-              }}
-            >
-              Side panel
-            </Button>
-          </header>
-
-          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
-            {bucket.open.length === 0 && bucket.closed.length === 0 ? (
-              <p className="py-3 text-center text-xs text-muted-foreground">
-                No current tasks for this agent.
-              </p>
-            ) : (
-              <>
-                {bucket.open.length > 0 ? (
-                  <div className="flex flex-col gap-1.5">
-                    <h4 className="text-2xs font-medium text-muted-foreground">
-                      Current tasks ({bucket.open.length})
-                    </h4>
-                    <ul className="flex flex-col gap-1.5">
-                      {bucket.open.map((todo) => (
-                        <TodoCard
-                          key={`${todo.threadId}/${todo.id}`}
-                          todo={todo}
-                          titleOf={titleOf}
-                          onOpenAgent={(threadId) => {
-                            setOpen(false);
-                            onOpenAgent(threadId);
-                          }}
-                        />
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
-
-                {bucket.closed.length > 0 ? (
-                  <div className="flex flex-col gap-1.5">
-                    <h4 className="text-2xs font-medium text-muted-foreground">
-                      Completed ({bucket.closed.length})
-                    </h4>
-                    <ul className="flex flex-col gap-1.5">
-                      {bucket.closed.map((todo) => (
-                        <TodoCard
-                          key={`${todo.threadId}/${todo.id}`}
-                          todo={todo}
-                          titleOf={titleOf}
-                          onOpenAgent={(threadId) => {
-                            setOpen(false);
-                            onOpenAgent(threadId);
-                          }}
-                        />
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
-              </>
-            )}
-          </div>
-        </div>
+        <AgentNodeTodosPopoverBody
+          node={node}
+          isRoot={isRoot}
+          todos={todos}
+          openCount={openCount}
+          hasNeedsOwner={hasNeedsOwner}
+          titleOf={titleOf}
+          onClose={() => setOpen(false)}
+          onOpenAgent={onOpenAgent}
+          onOpenInDrawer={onOpenInDrawer}
+        />
       </PopoverPopup>
     </Popover>
   );
@@ -435,8 +470,10 @@ export function AgentTreeTodosPanel({
   tree,
   todos,
   selectedThreadId,
+  showClosed,
   titleOf,
   onSelectThread,
+  onToggleShowClosed,
   onOpenAgent,
   onOpenTodosTab,
   onClose,
@@ -445,14 +482,14 @@ export function AgentTreeTodosPanel({
   readonly tree: ReadonlyArray<TreeNode>;
   readonly todos: ReadonlyArray<TodoItem>;
   readonly selectedThreadId: string | null;
+  readonly showClosed: boolean;
   readonly titleOf: (threadId: string) => string;
   readonly onSelectThread: (threadId: string | null) => void;
+  readonly onToggleShowClosed: () => void;
   readonly onOpenAgent: (threadId: string) => void;
   readonly onOpenTodosTab?: (() => void) | undefined;
   readonly onClose: () => void;
 }) {
-  const [showClosed, setShowClosed] = useState(false);
-
   const openTotal = todos.filter(isOpenTodo).length;
   const closedTotal = todos.length - openTotal;
   const nodeById = new Map<string, TreeNode>(tree.map((node) => [node.threadId, node]));
@@ -471,7 +508,7 @@ export function AgentTreeTodosPanel({
         className="flex h-full min-h-0 flex-col bg-background"
       >
         <header className="flex shrink-0 flex-col gap-2 border-b border-border/70 px-3 py-2">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               data-umcode-tree-todos-all-agents
@@ -606,7 +643,7 @@ export function AgentTreeTodosPanel({
                 ? "border-border bg-secondary text-foreground"
                 : "border-border/70 text-muted-foreground hover:bg-secondary/40 hover:text-foreground",
             )}
-            onClick={() => setShowClosed((current) => !current)}
+            onClick={onToggleShowClosed}
           >
             {closedTotal > 0 ? `Show closed (${closedTotal})` : "Show closed"}
           </button>
@@ -632,7 +669,7 @@ export function AgentTreeTodosPanel({
                 : "No open todos across this orchestration."}
             </p>
             {!showClosed && closedTotal > 0 ? (
-              <Button size="xs" variant="outline" onClick={() => setShowClosed(true)}>
+              <Button size="xs" variant="outline" onClick={onToggleShowClosed}>
                 Show {closedTotal} closed
               </Button>
             ) : null}

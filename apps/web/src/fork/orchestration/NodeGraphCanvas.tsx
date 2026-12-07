@@ -15,6 +15,7 @@ import {
 import { flushSync } from "react-dom";
 
 import { Button } from "~/components/ui/button";
+import { closeOpenPopups, hasOpenPopups } from "~/components/ui/open-popups";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { isEditableFocused } from "~/lib/editableFocus";
@@ -677,6 +678,10 @@ export function NodeGraphCanvas({
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
+    if (hasOpenPopups()) {
+      closeOpenPopups();
+      return;
+    }
     setFullscreenMode(false);
   });
 
