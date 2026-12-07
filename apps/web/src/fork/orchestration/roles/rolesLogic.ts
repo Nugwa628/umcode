@@ -66,6 +66,20 @@ export function toggleDisabled(
   });
 }
 
+/** Null when the entry already has these options, so a redundant save is skipped. */
+function setOptions(
+  chain: ReadonlyArray<RoleChainEntry>,
+  index: number,
+  options: ReadonlyArray<RoleOption> | undefined,
+): ReadonlyArray<RoleChainEntry> | null {
+  const current = chain[index]!;
+  const next = options === undefined || options.length === 0 ? undefined : options;
+  if (JSON.stringify(current.options ?? []) === JSON.stringify(next ?? [])) return null;
+  const { options: _options, ...rest } = current;
+  const updated = next === undefined ? rest : { ...rest, options: next };
+  return chain.map((candidate, position) => (position === index ? updated : candidate));
+}
+
 export const rowLabel = (index: number) => (index === 0 ? "Primary" : `Fallback ${index}`);
 
 export type ChainScope = "global" | "root";
@@ -116,6 +130,12 @@ export type RoleEdit =
       readonly index: number;
       readonly delta: number;
     }
+  | {
+      readonly kind: "setEntryOptions";
+      readonly entry: RoleChainEntry;
+      readonly index: number;
+      readonly options: ReadonlyArray<RoleOption> | undefined;
+    }
   | { readonly kind: "setLimits"; readonly limits: RoleLimits }
   | { readonly kind: "setOverride"; readonly on: boolean };
 
@@ -162,6 +182,7 @@ function editChain(
   if (index < 0) return null;
   if (edit.kind === "removeEntry") return removeEntry(chain, index);
   if (edit.kind === "toggleEntry") return toggleDisabled(chain, index);
+  if (edit.kind === "setEntryOptions") return setOptions(chain, index, edit.options);
   const next = moveEntry(chain, index, index + edit.delta);
   return next === chain ? null : next;
 }
@@ -326,6 +347,29 @@ export function effortOf(
   if (typeof chosen !== "string") return null;
   const label = descriptor.options.find((option) => option.id === chosen)?.label ?? chosen;
   return { value: chosen, label };
+}
+
+/** The level the model uses when the entry sets none, or null when the descriptor names no default. */
+export function defaultEffortOf(
+  descriptor: SelectDescriptor | null,
+): { readonly value: string; readonly label: string } | null {
+  if (descriptor === null) return null;
+  const current = descriptor.options.find((option) => option.id === descriptor.currentValue);
+  const found = current ?? descriptor.options.find((option) => option.isDefault);
+  return found === undefined ? null : { value: found.id, label: found.label };
+}
+
+/** Replaces only the reasoning option, keeping any other option the entry carries. */
+export function setEntryEffort(
+  options: ReadonlyArray<RoleOption> | undefined,
+  descriptor: SelectDescriptor,
+  value: string | null,
+): ReadonlyArray<RoleOption> | undefined {
+  const next = [
+    ...(options ?? []).filter((option) => option.id !== descriptor.id),
+    ...(value === null ? [] : [{ id: descriptor.id, value }]),
+  ];
+  return next.length === 0 ? undefined : next;
 }
 
 export const withEffort = (

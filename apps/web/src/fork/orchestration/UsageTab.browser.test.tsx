@@ -867,6 +867,127 @@ describe("roles view", () => {
     },
   );
 
+  describe("inline reasoning effort", () => {
+    const OPUS = "claude-opus-4";
+    const opusEntry = (over: object = {}) => entry("claude", OPUS, over);
+    const openOpus = async (implementerOptions?: ReadonlyArray<object>) => {
+      const chain = [
+        opusEntry(implementerOptions === undefined ? {} : { options: implementerOptions }),
+      ];
+      const stub = install({
+        roles: [
+          role("implementer", "Implementer", { chain }),
+          role("reviewer", "Reviewer", { glyph: "scan-eye", tint: "amber", chain: [opusEntry()] }),
+          role("spec-reviewer", "Spec Reviewer", {
+            kind: "preset",
+            glyph: "file-search",
+            tint: "orange",
+            inheritsFrom: "reviewer",
+            upstreamRole: "review",
+            sortKey: 1,
+            effectiveChain: effective([opusEntry()], "reviewer", true),
+          }),
+        ],
+      });
+      state.providers = PROVIDERS.map((candidate) =>
+        candidate.instanceId === "claude"
+          ? {
+              ...candidate,
+              models: [
+                {
+                  slug: OPUS,
+                  name: "Claude Opus 4",
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [
+                      {
+                        id: "effort",
+                        label: "Effort",
+                        type: "select",
+                        options: [
+                          { id: "low", label: "Low" },
+                          { id: "medium", label: "Medium" },
+                          { id: "high", label: "High" },
+                          { id: "xhigh", label: "Extra High" },
+                        ],
+                        currentValue: "high",
+                      },
+                    ],
+                  },
+                },
+              ],
+            }
+          : candidate,
+      );
+      const screen = await mount();
+      await clickButton("Roles");
+      await expect.element(page.getByRole("article", { name: "Implementer" })).toBeVisible();
+      return { stub, screen };
+    };
+    const implementerChip = () =>
+      document.querySelector<HTMLElement>("[data-umcode-role='implementer'] [data-umcode-effort]");
+    const chooseEffort = async (level: string | RegExp) => {
+      const trigger = page
+        .getByRole("article", { name: "Implementer" })
+        .getByRole("button", { name: "Reasoning effort for Primary Claude Opus 4" });
+      await expect.element(trigger).toBeVisible();
+      await act(() => (trigger.element() as HTMLElement).click());
+      const item = page.getByRole("menuitemradio", { name: level });
+      await expect.element(item).toBeVisible();
+      await act(() => (item.element() as HTMLElement).click());
+    };
+
+    it("shows the model's default level on a Default entry", async () => {
+      const { stub, screen } = await openOpus();
+      using _s = stub;
+      await using _m = screen;
+      expect(implementerChip()?.getAttribute("data-umcode-effort")).toBe("default");
+      expect(implementerChip()?.textContent).toBe("Default · High");
+    });
+
+    it("saves the level picked from the chip's menu", async () => {
+      const { stub, screen } = await openOpus();
+      using _s = stub;
+      await using _m = screen;
+      await chooseEffort("Extra High");
+      await expect.poll(() => lastCall(stub)?.path).toBe("/roles/implementer");
+      expect(lastCall(stub)?.body).toMatchObject({
+        chain: [opusEntry({ options: [{ id: "effort", value: "xhigh" }] })],
+        expectedRevision: 7,
+      });
+    });
+
+    it("clears the options when Default is picked again", async () => {
+      const { stub, screen } = await openOpus([{ id: "effort", value: "xhigh" }]);
+      using _s = stub;
+      await using _m = screen;
+      expect(implementerChip()?.getAttribute("data-umcode-effort")).toBe("xhigh");
+      await chooseEffort("Default (High)");
+      await expect.poll(() => lastCall(stub)?.path).toBe("/roles/implementer");
+      const body = lastCall(stub)?.body as { chain: Array<Record<string, unknown>> };
+      expect(body.chain).toEqual([opusEntry()]);
+      expect(body.chain[0]).not.toHaveProperty("options");
+    });
+
+    it("shows the effort of an inherited row without a menu", async () => {
+      const { stub, screen } = await openOpus();
+      using _s = stub;
+      await using _m = screen;
+      await act(() =>
+        (
+          page.getByRole("button", { name: /^Specialized & custom roles/ }).element() as HTMLElement
+        ).click(),
+      );
+      const inherited = document.querySelector<HTMLElement>(
+        "[data-umcode-role='spec-reviewer'] [data-chain-inherited='reviewer']",
+      )!;
+      const chip = inherited.querySelector<HTMLElement>("[data-umcode-effort]");
+      expect(chip?.textContent).toBe("Default · High");
+      expect(chip?.tagName).toBe("SPAN");
+      expect(inherited.querySelector("button")).toBeNull();
+    });
+  });
+
   it("moves and selects the reasoning effort with the arrow keys as one tab stop", async () => {
     const { stub, screen } = await openRoles();
     using _s = stub;
