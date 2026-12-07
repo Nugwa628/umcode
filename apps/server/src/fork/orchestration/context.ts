@@ -58,24 +58,19 @@ const rolesNoteOf = (roles: RootRoles, enabledAt: string): ContextNote => {
   const lines: Array<RolesNoteLine> = roles.roles.flatMap((role) => {
     const route = roles.routes[role.slug];
     if (route === undefined || route.via === "unconfigured") return [];
-    const target = route.target;
-    const skipped = [...new Set(route.skipped.map((skip) => skip.reason))].join(", ");
     return [
       {
         slug: role.slug,
         label: role.label,
-        next:
-          target === null
-            ? "no usable target"
-            : `${target.model} (${target.effort ?? "default effort"})`,
-        skipped: skipped === "" ? null : skipped,
+        available: route.target !== null,
       },
     ];
   });
+  const hasUnavailable = lines.some((line) => !line.available);
   const times = [
     enabledAt,
     ...rolesSnapshot().map((row) => row.updatedAt),
-    ...roles.cooldowns.map((cooldown) => cooldown.startedAt),
+    ...(hasUnavailable ? roles.cooldowns.map((cooldown) => cooldown.startedAt) : []),
   ].filter((at) => at !== "");
   return {
     key: ROLES_NOTE_KEY,

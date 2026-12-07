@@ -93,8 +93,7 @@ export const hasRoleGuidelines = (task: string): boolean => task.includes(GUIDEL
 export interface RolesNoteLine {
   readonly slug: string;
   readonly label: string;
-  readonly next: string;
-  readonly skipped: string | null;
+  readonly available: boolean;
 }
 
 const ROLES_NOTE_TAIL =
@@ -131,7 +130,9 @@ export const rolesNote = (
   const kept: Array<string> = [];
   let used = 0;
   for (const line of lines) {
-    const text = `${line.slug} | ${line.label} | ${line.next}${line.skipped === null ? "" : ` | skipped: ${line.skipped}`}`;
+    const text = line.available
+      ? `${line.slug} | ${line.label}`
+      : `${line.slug} | ${line.label} | unavailable`;
     const size = encoder.encode(`${text}\n`).length;
     if (used + size > budget) break;
     kept.push(text);
