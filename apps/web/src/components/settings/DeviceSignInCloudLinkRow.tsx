@@ -289,7 +289,7 @@ export function DeviceSignInCloudLinkRow({
       title={setting("t3-connect").title}
       description={description}
       status={error === null ? undefined : <span className="block text-destructive">{error}</span>}
-      managed={linked ? undefined : connectDenial}
+      managed={linked || revoked ? undefined : connectDenial}
       control={
         signingIn ? (
           <div className="flex gap-2">

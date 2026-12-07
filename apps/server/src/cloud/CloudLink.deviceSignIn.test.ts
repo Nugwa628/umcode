@@ -128,7 +128,17 @@ function makeHarness(
       expires_in: 600,
       interval: 5,
     } as Record<string, unknown>,
-    token: approvedToken("access-a", "a@example.test"),
+    token: approvedToken("access-a", "a@example.test") as
+      | (() => Response)
+      | Effect.Effect<Response>,
+    getExisting: undefined as
+      | ((
+          stored: Option.Option<CliTokenManager.PersistedToken>,
+        ) => Effect.Effect<
+          Option.Option<CliTokenManager.PersistedToken>,
+          CliTokenManager.CloudCliTokenManagerError
+        >)
+      | undefined,
     link: Effect.sync(() => linkResponse("user-a")),
     deleteLink: () => Response.json({ ok: true }),
     onLockRequest: Effect.void as Effect.Effect<void>,
@@ -147,7 +157,9 @@ function makeHarness(
     if (url === CLERK_DEVICE_URL) {
       return Effect.sync(() => Response.json(harness.deviceAuthorization));
     }
-    if (url === CLERK_TOKEN_URL) return Effect.sync(harness.token);
+    if (url === CLERK_TOKEN_URL) {
+      return typeof harness.token === "function" ? Effect.sync(harness.token) : harness.token;
+    }
     if (url === `${RELAY_URL}/v1/client/environment-link-challenges`) {
       return signRelayJwt({
         privateKey: cloudMintKeys.privateKey,
@@ -246,12 +258,13 @@ function makeHarness(
         CliTokenManager.CloudCliTokenManager,
         CliTokenManager.CloudCliTokenManager.of({
           get: Effect.die("unused"),
-          getExisting: Effect.sync(() =>
-            Option.map(
+          getExisting: Effect.suspend(() => {
+            const stored = Option.map(
               harness.cliToken(),
               (json) => JSON.parse(json) as CliTokenManager.PersistedToken,
-            ),
-          ),
+            );
+            return harness.getExisting ? harness.getExisting(stored) : Effect.succeed(stored);
+          }),
           hasCredential: Effect.die("unused"),
           store: (token) =>
             Effect.sync(() => void values.set(CLI_TOKEN_KEY, encode(JSON.stringify(token)))),
@@ -574,6 +587,67 @@ describe("CloudLink device sign-in completion", () => {
       }).pipe(provide);
     },
   );
+
+  it.effect(
+    "completes re-sign-in when refreshing the previous CLI credential fails with CloudCliCredentialRefreshError",
+    () => {
+      const { harness, provide } = makeHarness([
+        [CLI_TOKEN_KEY, JSON.stringify(previousToken)],
+        [CLOUD_LINKED_USER_ID, "user-old"],
+        [CLOUD_LINK_REVOKED, "true"],
+        [CLOUD_CLI_DESIRED_LINK_SECRET, "managed"],
+      ]);
+      harness.getExisting = (stored) =>
+        Option.isSome(stored) && stored.value.accessToken === previousToken.accessToken
+          ? Effect.fail(
+              new CliTokenManager.CloudCliCredentialRefreshError({
+                cause: new Error("refresh token revoked"),
+                status: 400,
+              }),
+            )
+          : Effect.succeed(stored);
+      return Effect.gen(function* () {
+        const { link, attemptId } = yield* signIn("managed");
+        expect(yield* link.pollDeviceSignIn({ attemptId })).toMatchObject({
+          status: "linked",
+          identity: "a@example.test",
+        });
+        expect(JSON.parse(Option.getOrThrow(harness.cliToken()))).toMatchObject({
+          accessToken: "access-a",
+        });
+        expect(harness.read(CLOUD_LINKED_USER_ID)).toEqual(Option.some("user-a"));
+        expect(harness.read(CLOUD_LINK_REVOKED)).toEqual(Option.none());
+      }).pipe(provide);
+    },
+  );
+
+  it.effect("does not link when cancelled while polling Clerk for approval", () => {
+    const { harness, provide } = makeHarness();
+    return Effect.gen(function* () {
+      const tokenPollStarted = yield* Deferred.make<void>();
+      const releaseTokenPoll = yield* Deferred.make<void>();
+      harness.token = Deferred.succeed(tokenPollStarted, undefined).pipe(
+        Effect.andThen(Deferred.await(releaseTokenPoll)),
+        Effect.andThen(Effect.sync(approvedToken("access-a", "a@example.test"))),
+      );
+      const { link, attemptId } = yield* signIn("managed");
+      const poll = yield* link.pollDeviceSignIn({ attemptId }).pipe(Effect.forkChild);
+      yield* Deferred.await(tokenPollStarted);
+      yield* link.cancelDeviceSignIn({ attemptId });
+      yield* Deferred.succeed(releaseTokenPoll, undefined);
+      expect(yield* Effect.flip(Fiber.join(poll))).toMatchObject({
+        _tag: "CloudLinkDeviceSignInRejectedError",
+        reason: "expired",
+      });
+      expect(Option.isNone(harness.cliToken())).toBe(true);
+      expect(harness.read(CLOUD_LINKED_USER_ID)).toEqual(Option.none());
+      expect(
+        harness.requests.some(
+          (request) => request.url === `${RELAY_URL}/v1/client/environment-links`,
+        ),
+      ).toBe(false);
+    }).pipe(provide);
+  });
 });
 
 describe("CloudLink device sign-out", () => {

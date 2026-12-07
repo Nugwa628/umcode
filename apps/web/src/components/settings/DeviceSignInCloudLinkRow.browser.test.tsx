@@ -241,4 +241,19 @@ describe("DeviceSignInCloudLinkRow", () => {
       .toBeDisabled();
     expect(server.starts).toEqual([]);
   });
+
+  it("keeps Sign out clickable on a revoked link when the managed policy turns T3 Connect off", async () => {
+    setup({
+      linkState: { ...UNLINKED, linked: true, linkRevoked: true, cloudUserId: "old" },
+      policy: { organization: "Example Corp", lockedSettings: [], limits: { connect: false } },
+    });
+    await using screen = await render(<Row environmentId="revoked-policy" />);
+
+    await expect.element(screen.getByRole("button", { name: "Sign in again" })).toBeDisabled();
+    await expect.element(screen.getByRole("button", { name: "Notifications only" })).toBeDisabled();
+    const signOutButton = screen.getByRole("button", { name: "Sign out" });
+    await expect.element(signOutButton).toBeEnabled();
+    await signOutButton.click();
+    await expect.poll(() => server.signOuts).toBe(1);
+  });
 });
