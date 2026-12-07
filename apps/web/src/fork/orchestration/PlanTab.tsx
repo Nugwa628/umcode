@@ -44,8 +44,8 @@ import {
   archivePlanAtom,
   planOpsAtomFamily,
   reopenPlanDecisionAtom,
-  resolvePlanDecisionAtom,
-  resolvePlanDecisionsBatchAtom,
+  resolvePlanDecisionNow,
+  resolvePlanDecisionsBatchNow,
   setPlanReviewAtom,
 } from "./clientAtoms";
 import { NodeGraphCanvas } from "./NodeGraphCanvas";
@@ -246,6 +246,40 @@ const EMPTY_ANSWER_DRAFT: AnswerDraft = { kind: "none" };
 
 const decisionDraftKey = (planId: string, decisionId: string) => `${planId}:${decisionId}`;
 
+let busyTokenSeq = 0;
+
+const nextBatchBusyToken = (planId: PlanHeader["planId"]) => `${planId}:${++busyTokenSeq}`;
+
+const nextSingleBusyToken = (
+  planId: PlanHeader["planId"],
+  decisionId: DecisionView["decisionId"],
+  revision: number,
+) => `${planId}:${decisionId}:${revision}:${++busyTokenSeq}`;
+
+function hasSetPrefix(values: ReadonlySet<string>, prefix: string): boolean {
+  for (const value of values) {
+    if (value.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function updateTokenSet(
+  current: ReadonlySet<string>,
+  token: string,
+  busy: boolean,
+): ReadonlySet<string> {
+  if (busy) {
+    if (current.has(token)) return current;
+    const next = new Set(current);
+    next.add(token);
+    return next;
+  }
+  if (!current.has(token)) return current;
+  const next = new Set(current);
+  next.delete(token);
+  return next;
+}
+
 function emptyDecisionDraft(revision: number): DecisionDraft {
   return { revision, answer: EMPTY_ANSWER_DRAFT, deferLinkedFindings: false };
 }
@@ -301,6 +335,7 @@ function PendingDecisionCard({
   canOperate,
   draft,
   batchBusy,
+  singleBusy,
   onDraftChange,
   onClearDraft,
   onBusyChange,
@@ -313,18 +348,17 @@ function PendingDecisionCard({
   readonly canOperate: boolean;
   readonly draft: DecisionDraft;
   readonly batchBusy: boolean;
+  readonly singleBusy: boolean;
   readonly onDraftChange: (updater: (current: DecisionDraft) => DecisionDraft) => void;
   readonly onClearDraft: () => void;
-  readonly onBusyChange: (busy: boolean) => void;
+  readonly onBusyChange: (token: string, busy: boolean) => void;
   readonly onMutated: () => void;
 }) {
-  const resolveDecision = useAtomSet(resolvePlanDecisionAtom, { mode: "promiseExit" });
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [affectedNodes, setAffectedNodes] = useState<ReadonlyArray<string>>([]);
 
   const { answer, deferLinkedFindings } = draft;
-  const isBusy = busy || batchBusy;
+  const isBusy = singleBusy || batchBusy;
   const supersedesId = nonEmptyText(decision.supersedesDecisionId);
   const contextText = nonEmptyText(decision.context);
   const incompletePrereqs = decision.prerequisites.filter((prereq) => prereq.status !== "done");
@@ -337,11 +371,11 @@ function PendingDecisionCard({
 
   const submit = async () => {
     if (!canOperate || isBusy || payloadAnswer === null) return;
-    setBusy(true);
-    onBusyChange(true);
+    const busyToken = nextSingleBusyToken(planId, decision.decisionId, decision.revision);
+    onBusyChange(busyToken, true);
     setError(null);
     setAffectedNodes([]);
-    const exit = await resolveDecision({
+    const result = await resolvePlanDecisionNow({
       threadId: rootThreadId,
       planId,
       decisionId: decision.decisionId,
@@ -351,13 +385,7 @@ function PendingDecisionCard({
         deferLinkedFindings: decision.linkedFindingIds.length > 0 ? deferLinkedFindings : false,
       },
     });
-    setBusy(false);
-    onBusyChange(false);
-    if (Exit.isFailure(exit)) {
-      setError("Could not reach the server.");
-      return;
-    }
-    const result = exit.value;
+    onBusyChange(busyToken, false);
     switch (result._tag) {
       case "Done":
         onClearDraft();
@@ -1645,7 +1673,6 @@ export function PlanTab({
   const planState = Option.getOrUndefined(AsyncResult.value(useAtomValue(planAtom)));
   const refreshPlan = useAtomRefresh(planAtom);
   const archivePlan = useAtomSet(archivePlanAtom, { mode: "promiseExit" });
-  const resolveDecisionsBatch = useAtomSet(resolvePlanDecisionsBatchAtom, { mode: "promiseExit" });
   const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
   const openThread = useOpenPlanThread(shown, panelRef, onOpenThread);
 
@@ -1660,8 +1687,12 @@ export function PlanTab({
   const [busySingleDecisions, setBusySingleDecisions] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const [batchBusy, setBatchBusy] = useState(false);
-  const [batchFeedback, setBatchFeedback] = useState<BatchFeedback | null>(null);
+  const [busyBatchSubmissions, setBusyBatchSubmissions] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [batchFeedbackByPlan, setBatchFeedbackByPlan] = useState<
+    Readonly<Record<string, BatchFeedback>>
+  >(() => ({}));
 
   const selectViewMode = (next: PlanViewMode) => {
     setViewModeState(next);
@@ -1695,14 +1726,16 @@ export function PlanTab({
     });
   };
 
-  const clearDecisionDrafts = (keys: ReadonlyArray<string>) => {
-    if (keys.length === 0) return;
+  const clearDecisionDrafts = (
+    entries: ReadonlyArray<{ readonly key: string; readonly revision: number }>,
+  ) => {
+    if (entries.length === 0) return;
     setDecisionDrafts((current) => {
-      const drop = new Set(keys);
+      const dropByKey = new Map(entries.map((entry) => [entry.key, entry.revision]));
       let changed = false;
       const next: Record<string, DecisionDraft> = {};
       for (const [draftKey, draftValue] of Object.entries(current)) {
-        if (drop.has(draftKey)) {
+        if (dropByKey.get(draftKey) === draftValue.revision) {
           changed = true;
         } else {
           next[draftKey] = draftValue;
@@ -1712,19 +1745,25 @@ export function PlanTab({
     });
   };
 
-  const setSingleDecisionBusy = (decisionId: string, busy: boolean) => {
-    setBusySingleDecisions((current) => {
-      if (busy) {
-        if (current.has(decisionId)) return current;
-        const next = new Set(current);
-        next.add(decisionId);
-        return next;
+  const setSingleDecisionBusy = (token: string, busy: boolean) =>
+    setBusySingleDecisions((current) => updateTokenSet(current, token, busy));
+
+  const setBatchSubmissionBusy = (token: string, busy: boolean) =>
+    setBusyBatchSubmissions((current) => updateTokenSet(current, token, busy));
+
+  const clearBatchFeedback = (planId: PlanHeader["planId"]) => {
+    setBatchFeedbackByPlan((current) => {
+      if (!(planId in current)) return current;
+      const next: Record<string, BatchFeedback> = {};
+      for (const [id, feedback] of Object.entries(current)) {
+        if (id !== planId) next[id] = feedback;
       }
-      if (!current.has(decisionId)) return current;
-      const next = new Set(current);
-      next.delete(decisionId);
       return next;
     });
+  };
+
+  const setPlanBatchFeedback = (feedback: BatchFeedback) => {
+    setBatchFeedbackByPlan((current) => ({ ...current, [feedback.planId]: feedback }));
   };
 
   const onMutated = () => {
@@ -1802,11 +1841,10 @@ export function PlanTab({
       },
     });
   }
-  const anySingleBusy = pendingDecisions.some((decision) =>
-    busySingleDecisions.has(decision.decisionId),
-  );
-  const activeBatchFeedback =
-    batchFeedback !== null && batchFeedback.planId === plan.planId ? batchFeedback : null;
+  const planBusyPrefix = `${plan.planId}:`;
+  const isBatchBusy = hasSetPrefix(busyBatchSubmissions, planBusyPrefix);
+  const anySingleBusyForPlan = hasSetPrefix(busySingleDecisions, planBusyPrefix);
+  const activeBatchFeedback = batchFeedbackByPlan[plan.planId] ?? null;
 
   const selectedNode = selectedNodeId === null ? null : (nodeById.get(selectedNodeId) ?? null);
   const selectedNodeFindings =
@@ -1821,35 +1859,30 @@ export function PlanTab({
         );
 
   const handleBatchSubmit = async () => {
-    if (!canOperate || batchBusy || anySingleBusy || readyDraftItems.length < 2) return;
-    const submittedKeys = readyDraftItems.map((entry) => entry.key);
+    if (!canOperate || isBatchBusy || anySingleBusyForPlan || readyDraftItems.length < 2) return;
+    const submittedDrafts = readyDraftItems.map((entry) => ({
+      key: entry.key,
+      revision: entry.item.expectedRevision,
+    }));
     const items = readyDraftItems.map((entry) => entry.item);
     const targetPlanId = plan.planId;
-    setBatchBusy(true);
-    setBatchFeedback(null);
-    const exit = await resolveDecisionsBatch({
+    const batchToken = nextBatchBusyToken(targetPlanId);
+    setBatchSubmissionBusy(batchToken, true);
+    clearBatchFeedback(targetPlanId);
+    const result = await resolvePlanDecisionsBatchNow({
       threadId: root.threadId,
       planId: targetPlanId,
       request: { items },
     });
-    setBatchBusy(false);
-    if (Exit.isFailure(exit)) {
-      setBatchFeedback({
-        planId: targetPlanId,
-        message: "Could not reach the server.",
-        affectedNodes: [],
-      });
-      return;
-    }
-    const result = exit.value;
+    setBatchSubmissionBusy(batchToken, false);
     switch (result._tag) {
       case "Done":
-        clearDecisionDrafts(submittedKeys);
-        setBatchFeedback(null);
+        clearDecisionDrafts(submittedDrafts);
+        clearBatchFeedback(targetPlanId);
         onMutated();
         return;
       case "Stale":
-        setBatchFeedback({
+        setPlanBatchFeedback({
           planId: targetPlanId,
           message: "Decisions changed elsewhere; reloaded.",
           affectedNodes: [],
@@ -1857,7 +1890,7 @@ export function PlanTab({
         onMutated();
         return;
       case "NotFound":
-        setBatchFeedback({
+        setPlanBatchFeedback({
           planId: targetPlanId,
           message: "One or more decisions no longer exist; reloaded.",
           affectedNodes: [],
@@ -1865,7 +1898,7 @@ export function PlanTab({
         onMutated();
         return;
       case "Conflict":
-        setBatchFeedback({
+        setPlanBatchFeedback({
           planId: targetPlanId,
           message: formatConflictMessage(result),
           affectedNodes: result.affected ?? [],
@@ -1875,7 +1908,7 @@ export function PlanTab({
       case "Invalid":
       case "Forbidden":
       case "Failed":
-        setBatchFeedback({
+        setPlanBatchFeedback({
           planId: targetPlanId,
           message: result.message,
           affectedNodes: [],
@@ -1975,15 +2008,15 @@ export function PlanTab({
             <h4 className="font-medium text-xs text-muted-foreground">
               Pending decisions ({pendingDecisions.length})
             </h4>
-            {canOperate && (readyDraftItems.length >= 2 || batchBusy) ? (
+            {canOperate && (readyDraftItems.length >= 2 || isBatchBusy) ? (
               <Button
                 type="button"
                 size="xs"
-                disabled={batchBusy || anySingleBusy || readyDraftItems.length < 2}
+                disabled={isBatchBusy || anySingleBusyForPlan || readyDraftItems.length < 2}
                 data-umcode-plan-decisions-submit-batch
                 onClick={() => void handleBatchSubmit()}
               >
-                {batchBusy ? "Submitting..." : `Submit ${readyDraftItems.length} answers`}
+                {isBatchBusy ? "Submitting..." : `Submit ${readyDraftItems.length} answers`}
               </Button>
             ) : null}
           </div>
@@ -1998,6 +2031,10 @@ export function PlanTab({
                 rawDraft !== undefined && rawDraft.revision === decision.revision
                   ? rawDraft
                   : emptyDecisionDraft(decision.revision);
+              const singleBusy = hasSetPrefix(
+                busySingleDecisions,
+                `${plan.planId}:${decision.decisionId}:${decision.revision}:`,
+              );
               return (
                 <PendingDecisionCard
                   key={`${plan.planId}/${decision.decisionId}/${decision.revision}`}
@@ -2007,10 +2044,13 @@ export function PlanTab({
                   findingById={findingById}
                   canOperate={canOperate}
                   draft={draft}
-                  batchBusy={batchBusy}
+                  batchBusy={isBatchBusy}
+                  singleBusy={singleBusy}
                   onDraftChange={(updater) => updateDecisionDraft(plan.planId, decision, updater)}
-                  onClearDraft={() => clearDecisionDrafts([draftKey])}
-                  onBusyChange={(busy) => setSingleDecisionBusy(decision.decisionId, busy)}
+                  onClearDraft={() =>
+                    clearDecisionDrafts([{ key: draftKey, revision: decision.revision }])
+                  }
+                  onBusyChange={setSingleDecisionBusy}
                   onMutated={onMutated}
                 />
               );

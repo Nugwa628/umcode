@@ -605,8 +605,14 @@ export interface ResolvePlanDecisionInput {
   readonly request: ResolveDecisionRequest;
 }
 
-export const resolvePlanDecisionAtom = orchestrationRuntime.fn<ResolvePlanDecisionInput>()(
-  ({ threadId, planId, decisionId, request }) =>
+// One run per call so concurrent decision resolves across plans or revisions never interrupt each other.
+export const resolvePlanDecisionNow = ({
+  threadId,
+  planId,
+  decisionId,
+  request,
+}: ResolvePlanDecisionInput) =>
+  Effect.runPromise(
     planUrlOrOff(
       () =>
         threadUrl(
@@ -614,8 +620,13 @@ export const resolvePlanDecisionAtom = orchestrationRuntime.fn<ResolvePlanDecisi
           `plans/${encodeURIComponent(planId)}/decisions/${encodeURIComponent(decisionId)}/resolve`,
         ),
       (url) => resolvePlanDecisionAt(url, request),
+    ).pipe(
+      Effect.provide(PrimaryEnvironmentHttpLayer.layer),
+      Effect.catchCause(() =>
+        Effect.succeed({ _tag: "Failed", message: "Could not reach the server." } as const),
+      ),
     ),
-);
+  );
 
 export interface ResolvePlanDecisionsBatchInput {
   readonly threadId: string;
@@ -623,11 +634,21 @@ export interface ResolvePlanDecisionsBatchInput {
   readonly request: ResolveDecisionsBatchRequest;
 }
 
-export const resolvePlanDecisionsBatchAtom =
-  orchestrationRuntime.fn<ResolvePlanDecisionsBatchInput>()(({ threadId, planId, request }) =>
+// One run per call so concurrent batch submits across plans never interrupt each other.
+export const resolvePlanDecisionsBatchNow = ({
+  threadId,
+  planId,
+  request,
+}: ResolvePlanDecisionsBatchInput) =>
+  Effect.runPromise(
     planUrlOrOff(
       () => threadUrl(threadId, `plans/${encodeURIComponent(planId)}/decisions/resolve-batch`),
       (url) => resolvePlanDecisionsBatchAt(url, request),
+    ).pipe(
+      Effect.provide(PrimaryEnvironmentHttpLayer.layer),
+      Effect.catchCause(() =>
+        Effect.succeed({ _tag: "Failed", message: "Could not reach the server." } as const),
+      ),
     ),
   );
 

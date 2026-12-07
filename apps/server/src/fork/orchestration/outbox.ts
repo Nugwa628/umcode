@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { barrierOver } from "./admission.ts";
+import { parsePlanBatchDecisions } from "./planStore.ts";
 import { retargetQuestion } from "./questionNotes.ts";
 import { QUESTION_CLOSED, type QuestionRow } from "./questionStore.ts";
 import { hasWaiter } from "./questionWaiters.ts";
@@ -38,8 +39,6 @@ type Delivered = Exit.Exit<OutboxRow | null, OrchStoreError>;
 
 const inflight = new Map<string, Deferred.Deferred<Delivered>>();
 
-const PLAN_BATCH_DECISION_ENTRY = /^(D[1-9][0-9]{0,4}):([1-9][0-9]*)$/;
-
 const parsePlanSubject = (
   subjectId: string | null,
 ): { readonly planId: string; readonly decisionId: string } | null => {
@@ -47,25 +46,6 @@ const parsePlanSubject = (
   const slash = subjectId.indexOf("/");
   if (slash <= 0 || slash >= subjectId.length - 1) return null;
   return { planId: subjectId.slice(0, slash), decisionId: subjectId.slice(slash + 1) };
-};
-
-const parsePlanBatchDecisions = (
-  title: string | null,
-): ReadonlyArray<{ readonly decisionId: string; readonly revision: number }> | null => {
-  if (title === null || title.length === 0) return null;
-  const parts = title.split(",");
-  const entries: Array<{ readonly decisionId: string; readonly revision: number }> = [];
-  const seen = new Set<string>();
-  for (const part of parts) {
-    const match = PLAN_BATCH_DECISION_ENTRY.exec(part);
-    if (match === null) return null;
-    const decisionId = match[1]!;
-    const revision = Number(match[2]!);
-    if (!Number.isSafeInteger(revision) || seen.has(decisionId)) return null;
-    seen.add(decisionId);
-    entries.push({ decisionId, revision });
-  }
-  return entries.length > 0 ? entries : null;
 };
 
 const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {

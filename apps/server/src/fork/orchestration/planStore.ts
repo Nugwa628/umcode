@@ -2278,6 +2278,27 @@ export const planOutboxPrefixRange = (planId: string) => ({
   high: `${planId}0`,
 });
 
+const PLAN_BATCH_DECISION_ENTRY = /^(D[1-9][0-9]{0,4}):([1-9][0-9]*)$/;
+
+export const parsePlanBatchDecisions = (
+  title: string | null,
+): ReadonlyArray<{ readonly decisionId: string; readonly revision: number }> | null => {
+  if (title === null || title.length === 0) return null;
+  const parts = title.split(",");
+  const entries: Array<{ readonly decisionId: string; readonly revision: number }> = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const match = PLAN_BATCH_DECISION_ENTRY.exec(part);
+    if (match === null) return null;
+    const decisionId = match[1]!;
+    const revision = Number(match[2]!);
+    if (!Number.isSafeInteger(revision) || seen.has(decisionId)) return null;
+    seen.add(decisionId);
+    entries.push({ decisionId, revision });
+  }
+  return entries.length > 0 ? entries : null;
+};
+
 // Reopening a done non-decision node invalidates plan review; runtime transitions and their notes do not.
 const isStructuralTransition = (current: PlanNodeRow | null, status: PlanNodeStatus): boolean =>
   current !== null && current.status === "done" && status !== "done" && current.kind !== "decision";
@@ -2380,26 +2401,69 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       }),
     );
 
-  const abandonDecisionOutboxSql = (
+  const abandonDecisionOutboxSql = Effect.fn("PlanStore.abandonDecisionOutboxSql")(function* (
     planId: string,
     reason: string,
     at: string,
     decisionId?: string,
-  ) => {
+  ) {
     if (decisionId !== undefined) {
       const subjectId = `${planId}/${decisionId}`;
-      return sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
+      const singleRows = yield* sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
         SET state = 'abandoned', last_error = ${reason}, updated_at = ${at}
         WHERE kind = 'plan_decision' AND state = 'pending' AND subject_id = ${subjectId}
-        RETURNING command_id`.pipe(Effect.map((rows) => rows.length));
+        RETURNING command_id`;
+      const batchLow = `${planId}/batch:`;
+      const batchHigh = `${planId}/batch;`;
+      const pendingBatches = yield* sql<{
+        readonly command_id: string;
+        readonly title: string | null;
+      }>`SELECT command_id, title FROM fork_orch_outbox
+        WHERE kind = 'plan_decision' AND state = 'pending'
+          AND subject_id >= ${batchLow} AND subject_id < ${batchHigh}
+        ORDER BY created_at, command_id`;
+      const abandonedBatchRows: Array<{ readonly threadId: string; readonly title: string }> = [];
+      for (const batchRow of pendingBatches) {
+        const parsed = parsePlanBatchDecisions(batchRow.title);
+        if (parsed === null || !parsed.some((entry) => entry.decisionId === decisionId)) {
+          continue;
+        }
+        const updated = yield* sql<{
+          readonly command_id: string;
+          readonly thread_id: string;
+          readonly title: string | null;
+        }>`UPDATE fork_orch_outbox
+          SET state = 'abandoned', last_error = ${reason}, updated_at = ${at}
+          WHERE command_id = ${batchRow.command_id} AND state = 'pending'
+          RETURNING command_id, thread_id, title`;
+        for (const abandoned of updated) {
+          if (abandoned.title !== null) {
+            abandonedBatchRows.push({ threadId: abandoned.thread_id, title: abandoned.title });
+          }
+        }
+      }
+      return {
+        count: singleRows.length + abandonedBatchRows.length,
+        abandonedBatchRows: abandonedBatchRows as ReadonlyArray<{
+          readonly threadId: string;
+          readonly title: string;
+        }>,
+      };
     }
     const range = planOutboxPrefixRange(planId);
-    return sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
+    const rows = yield* sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
       SET state = 'abandoned', last_error = ${reason}, updated_at = ${at}
       WHERE kind = 'plan_decision' AND state = 'pending'
         AND subject_id >= ${range.low} AND subject_id < ${range.high}
-      RETURNING command_id`.pipe(Effect.map((rows) => rows.length));
-  };
+      RETURNING command_id`;
+    return {
+      count: rows.length,
+      abandonedBatchRows: [] as ReadonlyArray<{
+        readonly threadId: string;
+        readonly title: string;
+      }>,
+    };
+  });
 
   const insertNodeSql = (planId: string, input: PlanNodeCreateInput, sortKey: number, at: string) =>
     sql`INSERT INTO fork_orch_plan_nodes (
@@ -2572,11 +2636,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             SET state = 'archived', archive_reason = 'agent_replace', archived_at = ${at},
               revision = revision + 1, updated_at = ${at}
             WHERE plan_id = ${existing.planId} AND state = 'active'`;
-          abandonedOutbox = yield* abandonDecisionOutboxSql(
+          abandonedOutbox = (yield* abandonDecisionOutboxSql(
             existing.planId,
             input.abandonReason ?? "plan replaced",
             at,
-          );
+          )).count;
           archivedPlanId = existing.planId;
         }
         const plan = yield* insertPlanGraphSql(input, at);
@@ -3271,6 +3335,10 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     readonly node: PlanNodeRow;
     readonly reopenedFindingIds: ReadonlyArray<string>;
     readonly abandonedOutbox: number;
+    readonly abandonedBatchRows: ReadonlyArray<{
+      readonly threadId: string;
+      readonly title: string;
+    }>;
   } | null> =>
     query(
       "Could not reopen the plan decision.",
@@ -3295,12 +3363,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             revision = revision + 1,
             updated_at = ${at}
           WHERE plan_id = ${planId} AND decision_id = ${decisionId}`;
-        const abandonedOutbox = yield* abandonDecisionOutboxSql(
-          planId,
-          outboxReason,
-          at,
-          decisionId,
-        );
+        const abandoned = yield* abandonDecisionOutboxSql(planId, outboxReason, at, decisionId);
         yield* bumpPlanSql(planId, at);
         return {
           decision: (yield* readDecision(planId, decisionId))!,
@@ -3308,7 +3371,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           reopenedFindingIds: reopenedRows
             .map((row) => row.finding_id)
             .toSorted((a, b) => numericSuffix(a) - numericSuffix(b)),
-          abandonedOutbox,
+          abandonedOutbox: abandoned.count,
+          abandonedBatchRows: abandoned.abandonedBatchRows,
         };
       }),
     );
@@ -3516,7 +3580,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
   ): StoreResult<number> =>
     query(
       "Could not abandon plan decision notes.",
-      Effect.flatMap(now, (at) => abandonDecisionOutboxSql(planId, reason, at, decisionId)),
+      Effect.flatMap(now, (at) =>
+        abandonDecisionOutboxSql(planId, reason, at, decisionId).pipe(
+          Effect.map((result) => result.count),
+        ),
+      ),
     );
 
   const loadSnapshotSql = Effect.fn("PlanStore.loadSnapshot")(function* (plan: PlanRow) {

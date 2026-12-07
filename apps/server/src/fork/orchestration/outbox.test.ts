@@ -375,7 +375,7 @@ it.live(
 );
 
 it.live(
-  "delivers valid batch plan_decision rows and abandons them when any listed decision is reopened or superseded",
+  "delivers valid batch plan_decision rows, replaces surviving entries on partial reopen, and rejects stale revisions in planDecisionHolds",
   () => {
     resetPlanRuntimeForTests();
     const fake = achatWorld();
@@ -476,7 +476,7 @@ it.live(
           expect(fake.sent).toHaveLength(1);
           expect(fake.sent[0]!.threadId).toBe("lead-a");
 
-          // Reopening D3 supersedes the pending root batch row covering D1, D2, D3.
+          // Reopening D3 immediately abandons matching pending batches and replaces Root with surviving D1, D2.
           const d3After = resolvedRes.body.view.decisions.find(
             (d: { decisionId: string }) => d.decisionId === d3.decision.decisionId,
           );
@@ -486,14 +486,38 @@ it.live(
             { expectedRevision: d3After.revision },
           );
           expect(reopenRes.status).toBe(200);
-          const abandonedRoot = yield* deliver(rootRow);
-          expect(abandonedRoot).toMatchObject({
+          expect(yield* store.getOutbox(rootRow.commandId)).toMatchObject({
             state: "abandoned",
-            lastError: "plan decision superseded",
+            lastError: "decision reopened",
           });
-          expect(fake.sent).toHaveLength(1);
+          expect(yield* store.getOutbox(leadBRow.commandId)).toMatchObject({
+            state: "abandoned",
+            lastError: "decision reopened",
+          });
 
-          // Even after D3 is re-resolved at a higher revision, lead-b's stale batch row stays superseded.
+          const afterReopenPending = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 10);
+          expect(afterReopenPending).toHaveLength(1);
+          const replacementRoot = afterReopenPending[0]!;
+          expect(replacementRoot.threadId).toBe("root");
+          expect(replacementRoot.title).toBe("D1:2,D2:2");
+          expect(replacementRoot.text).toContain("D1: First?");
+          expect(replacementRoot.text).toContain("D2: Second?");
+          expect(replacementRoot.text).not.toContain("D3: Third?");
+
+          const sentReplacement = yield* deliver(replacementRoot);
+          expect(sentReplacement?.state).toBe("sent");
+          expect(fake.sent).toHaveLength(2);
+          expect(fake.sent[1]).toMatchObject({ threadId: "root" });
+          expect(fake.sent[1]!.text).toContain("alpha");
+          expect(fake.sent[1]!.text).toContain("beta");
+          expect(fake.sent[1]!.text).not.toContain("gamma");
+
+          // Re-delivering already-abandoned rows sends nothing.
+          expect((yield* deliver(rootRow))?.state).toBe("abandoned");
+          expect((yield* deliver(leadBRow))?.state).toBe("abandoned");
+          expect(fake.sent).toHaveLength(2);
+
+          // Final outbox safety check still rejects a pending batch row carrying an outdated decision revision.
           const reresolved = yield* postJson(
             client,
             `/api/fork/orchestration/threads/root/plans/${planId}/decisions/${d3.decision.decisionId}/resolve`,
@@ -504,12 +528,24 @@ it.live(
             },
           );
           expect(reresolved.status).toBe(200);
-          const abandonedLeadB = yield* deliver(leadBRow);
-          expect(abandonedLeadB).toMatchObject({
+          const staleBatchRow = yield* store.enqueueOutbox({
+            commandId: `command:umcode-orch:plan-decision-batch:${planId}:stale:lead-b`,
+            messageId: `message:umcode-orch:plan-decision-batch:${planId}:stale:lead-b`,
+            threadId: "lead-b",
+            kind: "plan_decision",
+            dedupeKey: `plan_decision_batch:${planId}:stale:lead-b`,
+            subjectId: `${planId}/batch:999`,
+            fromRevision: 999,
+            title: "D3:2",
+            text: "stale batch for lead-b",
+            createdBy: "user",
+          });
+          const abandonedStale = yield* deliver(staleBatchRow);
+          expect(abandonedStale).toMatchObject({
             state: "abandoned",
             lastError: "plan decision superseded",
           });
-          expect(fake.sent).toHaveLength(1);
+          expect(fake.sent).toHaveLength(2);
         }).pipe(Effect.provideContext(storeContext), Effect.provide(threads));
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
     );

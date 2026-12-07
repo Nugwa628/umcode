@@ -31,7 +31,7 @@ import {
   type PlanError,
 } from "./plan.ts";
 import { compareUtf8, readySet, validatePlanGate1 } from "./planGate.ts";
-import { buildPlanView, type PlanDecisionRow } from "./planStore.ts";
+import { buildPlanView, parsePlanBatchDecisions, type PlanDecisionRow } from "./planStore.ts";
 import {
   ArchivePlanRequest,
   PLAN_API_VERSION,
@@ -53,8 +53,10 @@ import { OrchStore, type OutboxRow } from "./store.ts";
 import { ORCH_ROUTE, type OrchErrorResponse } from "./wire.ts";
 
 const BODY_LIMIT_BYTES = 16 * 1024;
-const BATCH_BODY_LIMIT_BYTES = 128 * 1024;
+const BATCH_BODY_LIMIT_BYTES = 384 * 1024;
 const OUTBOX_TEXT_MAX_CHARS = 6_000;
+const OUTBOX_TRUNCATION_MARKER =
+  '\n... [truncated; call t3_orch_plan action="plan_decisions" for full answers]';
 const OUTBOX_CREATOR_KEY_MAX_CHARS = 200;
 const NO_STORE = { "cache-control": "no-store" };
 
@@ -279,6 +281,12 @@ const encodeOutboxCreatorKey = (creatorId: string): string => {
   return `sha256:${NodeCrypto.createHash("sha256").update(creatorId).digest("hex").slice(0, 32)}`;
 };
 
+const truncateOutboxText = (text: string): string => {
+  if (text.length <= OUTBOX_TEXT_MAX_CHARS) return text;
+  const budget = Math.max(0, OUTBOX_TEXT_MAX_CHARS - OUTBOX_TRUNCATION_MARKER.length);
+  return `${truncateCodeUnits(text, budget).trimEnd()}${OUTBOX_TRUNCATION_MARKER}`;
+};
+
 const formatDecisionOutboxText = (input: {
   readonly planId: string;
   readonly decision: PlanDecisionRow;
@@ -297,7 +305,7 @@ const formatDecisionOutboxText = (input: {
   if (input.newlyReady.length > 0) {
     lines.push(`Newly ready nodes: ${input.newlyReady.join(", ")}`);
   }
-  return truncateCodeUnits(lines.join("\n"), OUTBOX_TEXT_MAX_CHARS);
+  return truncateOutboxText(lines.join("\n"));
 };
 
 const formatBatchDecisionTitle = (entries: ReadonlyArray<ResolvedBatchEntry>): string =>
@@ -322,6 +330,9 @@ const formatBatchDecisionOutboxText = (input: {
   const lines: Array<string> = [
     `[Umcode Plan Decisions resolved in ${input.planId} (${input.entries.length}): ${ids}]`,
   ];
+  if (input.newlyReady.length > 0) {
+    lines.push(`Newly ready nodes: ${input.newlyReady.join(", ")}`);
+  }
   for (const entry of input.entries) {
     lines.push(
       `${entry.decision.decisionId}: ${entry.decision.question}`,
@@ -331,10 +342,7 @@ const formatBatchDecisionOutboxText = (input: {
       lines.push(`Owner-deferred findings: ${entry.deferredFindingIds.join(", ")}`);
     }
   }
-  if (input.newlyReady.length > 0) {
-    lines.push(`Newly ready nodes: ${input.newlyReady.join(", ")}`);
-  }
-  return truncateCodeUnits(lines.join("\n"), OUTBOX_TEXT_MAX_CHARS);
+  return truncateOutboxText(lines.join("\n"));
 };
 
 const deliverDecisionOutbox = Effect.fn("OrchPlan.deliverDecisionOutbox")(function* (
@@ -342,7 +350,7 @@ const deliverDecisionOutbox = Effect.fn("OrchPlan.deliverDecisionOutbox")(functi
   outboxRows: ReadonlyArray<OutboxRow>,
   deliverMode?: "fork" | "skip",
 ) {
-  if (deliverMode === "skip") return;
+  if (deliverMode === "skip" || outboxRows.length === 0) return;
   const threadsOpt = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   if (Option.isNone(threadsOpt)) return;
   for (const row of outboxRows) {
@@ -741,6 +749,7 @@ const ownerReopenDecision = Effect.fn("OrchPlan.ownerReopenDecision")(function* 
     readonly planId: string;
     readonly decisionId: string;
     readonly expectedRevision: number;
+    readonly deliverMode?: "fork" | "skip" | undefined;
   },
 ): Effect.fn.Return<ReopenDecisionResponse, PlanError, OrchStore> {
   const store = yield* OrchStore;
@@ -802,21 +811,128 @@ const ownerReopenDecision = Effect.fn("OrchPlan.ownerReopenDecision")(function* 
             "decision reopened",
           ))!;
           const afterSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+
+          const outboxRows: Array<OutboxRow> = [];
+          if (reopened.abandonedBatchRows.length > 0) {
+            const decisionsById = new Map(afterSnap.decisions.map((d) => [d.decisionId, d]));
+            const survivingByThread = new Map<string, Array<ResolvedBatchEntry>>();
+            const seenByThread = new Map<string, Set<string>>();
+
+            for (const abandoned of reopened.abandonedBatchRows) {
+              const parsed = parsePlanBatchDecisions(abandoned.title);
+              if (parsed === null) continue;
+              let list = survivingByThread.get(abandoned.threadId);
+              let seen = seenByThread.get(abandoned.threadId);
+              for (const entry of parsed) {
+                if (entry.decisionId === decision.decisionId) continue;
+                if (seen?.has(entry.decisionId)) continue;
+                const current = decisionsById.get(entry.decisionId);
+                if (
+                  current === undefined ||
+                  current.status !== "resolved" ||
+                  current.revision !== entry.revision ||
+                  current.answer === null
+                ) {
+                  continue;
+                }
+                if (list === undefined || seen === undefined) {
+                  list = [];
+                  seen = new Set<string>();
+                  survivingByThread.set(abandoned.threadId, list);
+                  seenByThread.set(abandoned.threadId, seen);
+                }
+                seen.add(entry.decisionId);
+                list.push({
+                  decision: current,
+                  answer: current.answer,
+                  deferredFindingIds: current.deferredFindingIds,
+                });
+              }
+            }
+
+            if (survivingByThread.size > 0) {
+              const afterGate = validatePlanGate1(
+                toGateNodes(afterSnap.nodes),
+                toGateEdges(afterSnap.edges),
+                toGateFindings(afterSnap.findings),
+                { ambientFiles: afterSnap.plan.ambientFiles },
+              );
+              const afterReady = readySet(
+                toGateNodes(afterSnap.nodes),
+                toGateEdges(afterSnap.edges),
+                afterGate,
+              ).ready;
+              const planRev = afterSnap.plan.revision;
+              const encPlan = encodeURIComponent(plan.planId);
+              const subjectId = `${plan.planId}/batch:${planRev}`;
+
+              for (const [threadId, survivingEntries] of survivingByThread) {
+                if (survivingEntries.length === 0) continue;
+                const isRoot = threadId === input.rootThreadId;
+                if (!isRoot) {
+                  const member = yield* store.getMember(threadId);
+                  if (
+                    member === null ||
+                    member.deletedAt !== null ||
+                    member.rootThreadId !== input.rootThreadId
+                  ) {
+                    continue;
+                  }
+                }
+                const survivingNodeIds = new Set(
+                  survivingEntries.map((entry) => entry.decision.nodeId),
+                );
+                const dependentNodeIds = new Set<string>();
+                for (const edge of afterSnap.edges) {
+                  if (survivingNodeIds.has(edge.dependsOn)) {
+                    dependentNodeIds.add(edge.nodeId);
+                  }
+                }
+                const survivingNewlyReady = afterReady.filter((nodeId) =>
+                  dependentNodeIds.has(nodeId),
+                );
+                const keySuffix = isRoot ? "root" : `creator:${encodeOutboxCreatorKey(threadId)}`;
+                const replacementRow = yield* store.enqueueOutbox({
+                  commandId: `command:umcode-orch:plan-decision-batch:${encPlan}:${planRev}:${keySuffix}`,
+                  messageId: `message:umcode-orch:plan-decision-batch:${encPlan}:${planRev}:${keySuffix}`,
+                  threadId,
+                  kind: "plan_decision",
+                  dedupeKey: `plan_decision_batch:${plan.planId}:${planRev}:${keySuffix}`,
+                  subjectId,
+                  fromRevision: planRev,
+                  title: formatBatchDecisionTitle(survivingEntries),
+                  text: formatBatchDecisionOutboxText({
+                    planId: plan.planId,
+                    entries: survivingEntries,
+                    newlyReady: survivingNewlyReady,
+                  }),
+                  createdBy: "user",
+                });
+                outboxRows.push(replacementRow);
+              }
+            }
+          }
+
           const view = buildPlanView(afterSnap);
           const decisionView = view.decisions.find((d) => d.decisionId === decision.decisionId)!;
           return {
-            version: PLAN_API_VERSION,
-            planRevision: afterSnap.plan.revision,
-            decision: decisionView,
-            reopenedFindings: [...reopened.reopenedFindingIds],
-          } satisfies ReopenDecisionResponse;
+            response: {
+              version: PLAN_API_VERSION,
+              planRevision: afterSnap.plan.revision,
+              decision: decisionView,
+              reopenedFindings: [...reopened.reopenedFindingIds],
+            } satisfies ReopenDecisionResponse,
+            outboxRows,
+          };
         }),
       ),
     ),
   );
 
   publishPlanAndDecisions(input.rootThreadId);
-  return committed;
+  yield* deliverDecisionOutbox(store, committed.outboxRows, input.deliverMode);
+
+  return committed.response;
 });
 
 const ownerArchivePlan = Effect.fn("OrchPlan.ownerArchivePlan")(function* (
@@ -915,7 +1031,7 @@ const resolveDecisionRoute = (services: PlanServices, deliverMode?: "fork" | "sk
     ),
   );
 
-const reopenDecisionRoute = (services: PlanServices) =>
+const reopenDecisionRoute = (services: PlanServices, deliverMode?: "fork" | "skip") =>
   HttpRouter.add(
     "POST",
     `${ORCH_ROUTE}/threads/:threadId/plans/:planId/decisions/:decisionId/reopen`,
@@ -932,6 +1048,7 @@ const reopenDecisionRoute = (services: PlanServices) =>
           planId,
           decisionId,
           expectedRevision: body.expectedRevision,
+          deliverMode,
         }).pipe(Effect.mapError(planFailure("reopen the decision")));
         return ok(result);
       }),
@@ -988,7 +1105,7 @@ export const planRoutes = (options?: { readonly deliverMode?: "fork" | "skip" | 
       Layer.mergeAll(
         resolveDecisionRoute(services, options?.deliverMode),
         resolveDecisionsBatchRoute(services, options?.deliverMode),
-        reopenDecisionRoute(services),
+        reopenDecisionRoute(services, options?.deliverMode),
         archivePlanRoute(services),
         setPlanReviewRoute(services),
       ),

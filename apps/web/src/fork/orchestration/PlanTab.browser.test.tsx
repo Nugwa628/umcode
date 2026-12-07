@@ -131,6 +131,7 @@ interface Posted {
 
 interface Stub {
   planResponse: { status: number; body: unknown };
+  planHandler?: (path: string) => { status: number; body: unknown };
   mutationResponse: { status: number; body: unknown };
   postHandler?: (posted: Posted) => Promise<{ status: number; body: unknown }>;
   planFetches: number;
@@ -212,7 +213,9 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
       const sections = url.searchParams.get("sections");
       if (sections === "plan") {
         active.planFetches += 1;
-        return json(active.planResponse.status, active.planResponse.body);
+        const reply =
+          active.planHandler === undefined ? active.planResponse : active.planHandler(path);
+        return json(reply.status, reply.body);
       }
       return json(200, {
         version: 1,
@@ -645,7 +648,7 @@ describe("PlanTab pending and resolved decisions", () => {
     expect(resolvedDetails.open).toBe(false);
     const summary = resolvedDetails.querySelector("summary")!;
     expect(summary.textContent?.trim()).toBe("Context");
-    await act(() => summary.click());
+    await userEvent.click(summary);
     expect(resolvedDetails.open).toBe(true);
     expect(resolvedDetails.textContent).toContain(resolvedContext);
   });
@@ -690,7 +693,7 @@ describe("PlanTab pending and resolved decisions", () => {
         expect(rect.right).toBeLessThanOrEqual(cardRect.right + 1);
       }
 
-      await act(() => optionButtons[0]!.click());
+      await userEvent.click(optionButtons[0]!);
       expect(optionButtons[0]!.getAttribute("aria-pressed")).toBe("true");
       await expect.element(page.getByText(`Option: ${longSpaced}`)).toBeVisible();
     } finally {
@@ -731,11 +734,11 @@ describe("PlanTab pending and resolved decisions", () => {
     expect(document.querySelector("[data-umcode-plan-decisions-submit-batch]")).toBeNull();
 
     // Fill only 1 decision: batch button must stay hidden.
-    await press("Use option A");
+    await userEvent.click(page.getByRole("button", { name: "Use option A", exact: true }));
     const noteInput = page.getByLabelText("Option note for D1").element() as HTMLInputElement;
     await typeInto(noteInput, "With gradual rollout");
     const deferBox = page.getByRole("checkbox");
-    await act(() => (deferBox.element() as HTMLElement).click());
+    await userEvent.click(deferBox);
     expect(document.querySelector("[data-umcode-plan-decisions-submit-batch]")).toBeNull();
 
     // Fill 2nd decision: batch button appears with exact count.
@@ -751,7 +754,7 @@ describe("PlanTab pending and resolved decisions", () => {
         finishBatch = resolve;
       });
     const fetchesBefore = stub.planFetches;
-    await act(() => (batchButton.element() as HTMLElement).click());
+    await userEvent.click(batchButton);
 
     await expect.element(page.getByRole("button", { name: "Submitting..." })).toBeVisible();
     const d1Card = document.querySelector('[data-umcode-plan-decision="D1"]')!;
@@ -866,7 +869,7 @@ describe("PlanTab pending and resolved decisions", () => {
     const d1Resolve = [...d1Card.querySelectorAll("button")].find(
       (btn) => btn.textContent?.trim() === "Resolve",
     )!;
-    await act(() => d1Resolve.click());
+    await userEvent.click(d1Resolve);
 
     await expect.poll(() => stub.posts).toHaveLength(1);
     expect(stub.posts[0]?.path).toBe(`/threads/${threadId}/plans/plan_1/decisions/D1/resolve`);
@@ -897,7 +900,8 @@ describe("PlanTab pending and resolved decisions", () => {
       status: 409,
       body: { error: "stale", message: "Stale revision.", currentRevision: 2 },
     };
-    await press("Submit 2 answers");
+    const submitBatchButton = page.getByRole("button", { name: "Submit 2 answers", exact: true });
+    await userEvent.click(submitBatchButton);
     await expect.element(page.getByText("Decisions changed elsewhere; reloaded.")).toBeVisible();
     await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeStale);
 
@@ -912,7 +916,7 @@ describe("PlanTab pending and resolved decisions", () => {
         affected: ["lane-x"],
       },
     };
-    await press("Submit 2 answers");
+    await userEvent.click(submitBatchButton);
     await expect.element(page.getByText(/D1 is already resolved/)).toBeVisible();
     expect(
       document.querySelector("[data-umcode-plan-decisions-batch-error]")?.textContent,
@@ -924,10 +928,318 @@ describe("PlanTab pending and resolved decisions", () => {
       status: 422,
       body: { error: "bad_request", message: "Answer exceeds maximum length." },
     };
-    await press("Submit 2 answers");
+    await userEvent.click(submitBatchButton);
     await expect.element(page.getByText("Answer exceeds maximum length.")).toBeVisible();
     expect(d1Input.value).toBe("Answer D1");
     expect(d2Input.value).toBe("Answer D2");
+  });
+
+  it("scopes batch busy state and errors to planId across plan switches", async () => {
+    const planA = activePlan(
+      {
+        decisions: [
+          decision("D1", { question: "Plan A first?", options: [] }),
+          decision("D2", { question: "Plan A second?", options: [] }),
+        ],
+      },
+      "plan_a",
+      1,
+    );
+    let planB = activePlan(
+      {
+        decisions: [
+          decision("D1", { question: "Plan B first?", options: [] }),
+          decision("D2", { question: "Plan B second?", options: [] }),
+        ],
+      },
+      "plan_b",
+      1,
+    );
+    const threadA = nextThread("batch-scope-a");
+    const threadB = nextThread("batch-scope-b");
+    const refA = ref(threadA);
+    const refB = ref(threadB);
+    using stub = installStub(planA);
+    stub.planHandler = (path) => ({
+      status: 200,
+      body: { version: 1, plan: path.includes(threadB) ? planB : planA },
+    });
+
+    const pendingReplies = new Map<string, (reply: { status: number; body: unknown }) => void>();
+    stub.postHandler = (posted) =>
+      new Promise((resolve) => {
+        pendingReplies.set(posted.path, resolve);
+      });
+
+    await using screen = await mountPlan(threadA);
+    await expect.element(page.getByText("Plan A first?")).toBeVisible();
+    await typeInto(
+      page.getByLabelText("Custom answer for D1").element() as HTMLTextAreaElement,
+      "Plan A D1",
+    );
+    await typeInto(
+      page.getByLabelText("Custom answer for D2").element() as HTMLTextAreaElement,
+      "Plan A D2",
+    );
+    await userEvent.click(page.getByRole("button", { name: "Submit 2 answers", exact: true }));
+    await expect.element(page.getByRole("button", { name: "Submitting..." })).toBeVisible();
+
+    await screen.rerender(<PlanTab shown={refB} panelRef={refB} root={refB} />);
+    await expect.element(page.getByText("Plan B first?")).toBeVisible();
+    expect(page.getByRole("button", { name: "Submitting..." }).elements()).toHaveLength(0);
+
+    const planBD1Input = page
+      .getByLabelText("Custom answer for D1")
+      .element() as HTMLTextAreaElement;
+    const planBD2Input = page
+      .getByLabelText("Custom answer for D2")
+      .element() as HTMLTextAreaElement;
+    expect(planBD1Input.disabled).toBe(false);
+    await typeInto(planBD1Input, "Plan B D1");
+    await typeInto(planBD2Input, "Plan B D2");
+
+    const planBBatchButton = page.getByRole("button", { name: "Submit 2 answers", exact: true });
+    await expect.element(planBBatchButton).toBeVisible();
+    expect((planBBatchButton.element() as HTMLButtonElement).disabled).toBe(false);
+    const planBD1Card = document.querySelector('[data-umcode-plan-decision="D1"]')!;
+    const planBD1Resolve = [...planBD1Card.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Resolve",
+    )!;
+    expect(planBD1Resolve.disabled).toBe(false);
+
+    await userEvent.click(planBBatchButton);
+    await expect.element(page.getByRole("button", { name: "Submitting..." })).toBeVisible();
+
+    const planAPostPath = `/threads/${threadA}/plans/plan_a/decisions/resolve-batch`;
+    const planBPostPath = `/threads/${threadB}/plans/plan_b/decisions/resolve-batch`;
+    await expect.poll(() => pendingReplies.has(planAPostPath)).toBe(true);
+    await expect.poll(() => pendingReplies.has(planBPostPath)).toBe(true);
+
+    await act(async () => {
+      pendingReplies.get(planAPostPath)!({
+        status: 422,
+        body: { error: "bad_request", message: "Plan A batch failed." },
+      });
+    });
+    await expect.element(page.getByRole("button", { name: "Submitting..." })).toBeVisible();
+    expect(document.querySelector("[data-umcode-plan-decisions-batch-error]")).toBeNull();
+
+    planB = activePlan(
+      {
+        decisions: planB.decisions.map((item, idx) => ({
+          ...item,
+          status: "resolved",
+          answer: idx === 0 ? "Plan B D1" : "Plan B D2",
+          resolvedBy: "owner",
+          resolvedAt: "2026-12-04T10:30:00.000Z",
+          revision: 2,
+        })),
+      },
+      "plan_b",
+      2,
+    );
+    await act(async () => {
+      pendingReplies.get(planBPostPath)!({
+        status: 200,
+        body: {
+          version: 1,
+          planRevision: 2,
+          resolvedDecisionIds: ["D1", "D2"],
+          deferredFindingIds: [],
+          newlyReady: [],
+          notified: [],
+          view: planB,
+        },
+      });
+    });
+    await expect
+      .poll(() => document.querySelector("[data-umcode-plan-decisions-submit-batch]"))
+      .toBeNull();
+    expect(document.querySelector("[data-umcode-plan-decisions-batch-error]")).toBeNull();
+
+    await screen.rerender(<PlanTab shown={refA} panelRef={refA} root={refA} />);
+    await expect.element(page.getByText("Plan A batch failed.")).toBeVisible();
+    const planARetryButton = page.getByRole("button", { name: "Submit 2 answers", exact: true });
+    await expect.element(planARetryButton).toBeVisible();
+    expect((planARetryButton.element() as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("scopes single-decision busy state to planId and revision across plan switches and revision bumps", async () => {
+    let planA = activePlan(
+      {
+        decisions: [
+          decision("D1", { question: "Single A1?", options: [], revision: 1 }),
+          decision("D2", { question: "Single A2?", options: [], revision: 1 }),
+        ],
+      },
+      "plan_a",
+      1,
+    );
+    const planB = activePlan(
+      {
+        decisions: [
+          decision("D1", { question: "Single B1?", options: [], revision: 1 }),
+          decision("D2", { question: "Single B2?", options: [], revision: 1 }),
+        ],
+      },
+      "plan_b",
+      1,
+    );
+    const threadA = nextThread("single-scope-a");
+    const threadB = nextThread("single-scope-b");
+    const refA = ref(threadA);
+    const refB = ref(threadB);
+    using stub = installStub(planA);
+    stub.planHandler = (path) => ({
+      status: 200,
+      body: { version: 1, plan: path.includes(threadB) ? planB : planA },
+    });
+
+    const singleReplies: Array<(reply: { status: number; body: unknown }) => void> = [];
+    stub.postHandler = () =>
+      new Promise((resolve) => {
+        singleReplies.push(resolve);
+      });
+
+    await using screen = await mountPlan(threadA);
+    await expect.element(page.getByText("Single A1?")).toBeVisible();
+    await typeInto(
+      page.getByLabelText("Custom answer for D1").element() as HTMLTextAreaElement,
+      "Rev 1 answer",
+    );
+    await typeInto(
+      page.getByLabelText("Custom answer for D2").element() as HTMLTextAreaElement,
+      "Plan A D2",
+    );
+
+    const resolveButtonFor = (decisionId: string) => {
+      const card = document.querySelector(`[data-umcode-plan-decision="${decisionId}"]`)!;
+      return [...card.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "Resolve",
+      )!;
+    };
+
+    await userEvent.click(resolveButtonFor("D1"));
+    await expect.poll(() => singleReplies).toHaveLength(1);
+    expect(resolveButtonFor("D1").disabled).toBe(true);
+    expect(
+      (
+        page
+          .getByRole("button", { name: "Submit 2 answers", exact: true })
+          .element() as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    await screen.rerender(<PlanTab shown={refB} panelRef={refB} root={refB} />);
+    await expect.element(page.getByText("Single B1?")).toBeVisible();
+    await typeInto(
+      page.getByLabelText("Custom answer for D1").element() as HTMLTextAreaElement,
+      "Plan B D1",
+    );
+    await typeInto(
+      page.getByLabelText("Custom answer for D2").element() as HTMLTextAreaElement,
+      "Plan B D2",
+    );
+    expect(resolveButtonFor("D1").disabled).toBe(false);
+    expect(
+      (
+        page
+          .getByRole("button", { name: "Submit 2 answers", exact: true })
+          .element() as HTMLButtonElement
+      ).disabled,
+    ).toBe(false);
+
+    await screen.rerender(<PlanTab shown={refA} panelRef={refA} root={refA} />);
+    await expect.element(page.getByText("Single A1?")).toBeVisible();
+    expect(resolveButtonFor("D1").disabled).toBe(true);
+    expect(
+      (
+        page
+          .getByRole("button", { name: "Submit 2 answers", exact: true })
+          .element() as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    planA = activePlan(
+      {
+        decisions: [
+          decision("D1", { question: "Single A1?", options: [], revision: 2 }),
+          decision("D2", { question: "Single A2?", options: [], revision: 1 }),
+        ],
+      },
+      "plan_a",
+      2,
+    );
+    await stub.publishPlanChanged();
+    await expect
+      .poll(
+        () => (page.getByLabelText("Custom answer for D1").element() as HTMLTextAreaElement).value,
+      )
+      .toBe("");
+    await typeInto(
+      page.getByLabelText("Custom answer for D1").element() as HTMLTextAreaElement,
+      "Rev 2 answer",
+    );
+    expect(resolveButtonFor("D1").disabled).toBe(false);
+
+    await userEvent.click(resolveButtonFor("D1"));
+    await expect.poll(() => singleReplies).toHaveLength(2);
+    expect(resolveButtonFor("D1").disabled).toBe(true);
+
+    const fetchesBeforeStale = stub.planFetches;
+    await act(async () => {
+      singleReplies[0]!({
+        status: 409,
+        body: { error: "stale", message: "Stale rev 1.", currentRevision: 2 },
+      });
+    });
+    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeStale);
+    expect(resolveButtonFor("D1").disabled).toBe(true);
+    expect(
+      (
+        page
+          .getByRole("button", { name: "Submit 2 answers", exact: true })
+          .element() as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    planA = activePlan(
+      {
+        decisions: [
+          decision("D1", {
+            question: "Single A1?",
+            options: [],
+            status: "resolved",
+            answer: "Rev 2 answer",
+            resolvedBy: "owner",
+            resolvedAt: "2026-12-04T10:30:00.000Z",
+            revision: 3,
+          }),
+          decision("D2", { question: "Single A2?", options: [], revision: 1 }),
+        ],
+      },
+      "plan_a",
+      3,
+    );
+    await act(async () => {
+      singleReplies[1]!({
+        status: 200,
+        body: {
+          version: 1,
+          planRevision: 3,
+          decision: planA.decisions[0]!,
+          newlyReady: [],
+          notified: [],
+        },
+      });
+    });
+    await expect
+      .poll(() =>
+        document.querySelector(
+          '[data-umcode-plan-decision="D1"][data-umcode-decision-status="resolved"]',
+        ),
+      )
+      .not.toBeNull();
   });
 });
 

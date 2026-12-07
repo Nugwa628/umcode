@@ -1227,6 +1227,9 @@ describe("planHttp owner routes", () => {
             expect(rootRow.text).toContain("D3: Lead B Q3?");
             expect(rootRow.text).toContain("D4: Root Q4?");
             expect(rootRow.text).toContain("Newly ready nodes: after-ab, after-root");
+            expect(rootRow.text.indexOf("Newly ready nodes: after-ab, after-root")).toBeLessThan(
+              rootRow.text.indexOf("D1: Lead A Q1?"),
+            );
 
             expect(leadARow.title).toBe("D1:2,D2:2");
             expect(leadARow.text).toContain("D1: Lead A Q1?");
@@ -1234,6 +1237,9 @@ describe("planHttp owner routes", () => {
             expect(leadARow.text).not.toContain("D3: Lead B Q3?");
             expect(leadARow.text).not.toContain("D4: Root Q4?");
             expect(leadARow.text).toContain("Newly ready nodes: after-ab, after-root");
+            expect(leadARow.text.indexOf("Newly ready nodes: after-ab, after-root")).toBeLessThan(
+              leadARow.text.indexOf("D1: Lead A Q1?"),
+            );
 
             expect(leadBRow.title).toBe("D3:2");
             expect(leadBRow.text).toContain("D3");
@@ -1444,7 +1450,7 @@ describe("planHttp owner routes", () => {
     );
 
     it.live(
-      "enforces batch request validation (400 empty/duplicate/>24, 413 >128KB) and accepts valid >16KB batches",
+      "enforces batch request validation (400 empty/duplicate/>24, 413 >384KB) and accepts valid >128KB non-ASCII batches with bounded truncated outbox text",
       () =>
         runWith({ deliverMode: "skip" }, (client) =>
           Effect.gen(function* () {
@@ -1453,7 +1459,10 @@ describe("planHttp owner routes", () => {
               rootThreadId: ROOT,
               callerId: ROOT,
               title: "Batch Limits Plan",
-              nodes: [{ nodeId: "work", title: "Work", kind: "review" }],
+              nodes: [
+                { nodeId: "work", title: "Work", kind: "review" },
+                { nodeId: "after-large", title: "After Large", kind: "review" },
+              ],
             });
             const planId = view.plan!.planId;
 
@@ -1487,7 +1496,7 @@ describe("planHttp owner routes", () => {
                     {
                       decisionId: "D1",
                       expectedRevision: 1,
-                      answer: { kind: "custom", text: "x".repeat(132_000) },
+                      answer: { kind: "custom", text: "x".repeat(394_000) },
                     },
                   ],
                 }),
@@ -1497,38 +1506,70 @@ describe("planHttp owner routes", () => {
             expect(tooLargeRes.status).toBe(413);
             expect(((yield* tooLargeRes.json) as any).error).toBe("too_large");
 
-            // 12 decisions x 2,000-char answers (~25KB JSON) exceeds the 16KB single-item limit and succeeds under 128KB.
-            const created = [];
-            for (let i = 0; i < 12; i += 1) {
+            // Resolve and reopen 4 initial decisions so all 24 plan decisions are pending for a full-size non-ASCII batch.
+            const initialFour: Array<string> = [];
+            for (let i = 0; i < 4; i += 1) {
               const dec = yield* addPlanDecision({
+                rootThreadId: ROOT,
+                callerId: ROOT,
+                canGate: i === 0,
+                planId,
+                question: `Large batch question ${i + 1}?`,
+                ...(i === 0 ? { gates: ["after-large"] } : {}),
+              });
+              initialFour.push(dec.decision.decisionId);
+              yield* store.plans.resolveDecision(planId, dec.decision.decisionId, {
+                answer: "temporary",
+                optionId: null,
+                deferredFindingIds: [],
+                resolvedBy: "session:owner-1",
+              });
+            }
+            for (let i = 4; i < 24; i += 1) {
+              yield* addPlanDecision({
                 rootThreadId: ROOT,
                 callerId: ROOT,
                 canGate: false,
                 planId,
                 question: `Large batch question ${i + 1}?`,
               });
-              created.push(dec.decision);
             }
-            const bigItems = created.map((dec, i) => ({
+            for (const decisionId of initialFour) {
+              yield* store.plans.reopenDecision(planId, decisionId, "reset for batch limit test");
+            }
+            const allPending = yield* store.plans.listDecisions(planId);
+            expect(allPending).toHaveLength(24);
+            const bigItems = allPending.map((dec, i) => ({
               decisionId: dec.decisionId,
               expectedRevision: dec.revision,
               answer: {
                 kind: "custom" as const,
-                text: `${String(i + 1).padStart(2, "0")}:${"a".repeat(1997)}`,
+                text: `${String(i + 1).padStart(2, "0")}:${"漢".repeat(1997)}`,
               },
             }));
-            expect(Buffer.byteLength(JSON.stringify({ items: bigItems }))).toBeGreaterThan(
-              16 * 1024,
-            );
+            const payloadBytes = Buffer.byteLength(JSON.stringify({ items: bigItems }));
+            expect(payloadBytes).toBeGreaterThan(128 * 1024);
+            expect(payloadBytes).toBeLessThan(384 * 1024);
 
             const bigRes = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
               items: bigItems,
             });
             expect(bigRes.status).toBe(200);
-            expect(bigRes.body.resolvedDecisionIds).toHaveLength(12);
+            expect(bigRes.body.resolvedDecisionIds).toHaveLength(24);
+            expect(bigRes.body.newlyReady).toEqual(["after-large"]);
             const pending = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
             expect(pending).toHaveLength(1);
-            expect(pending[0]!.text.length).toBeLessThanOrEqual(6_000);
+            const outboxText = pending[0]!.text;
+            expect(outboxText.length).toBeLessThanOrEqual(6_000);
+            expect(outboxText).toContain("Newly ready nodes: after-large");
+            expect(outboxText.indexOf("Newly ready nodes: after-large")).toBeLessThan(
+              outboxText.indexOf("D1: Large batch question 1?"),
+            );
+            expect(
+              outboxText.endsWith(
+                '\n... [truncated; call t3_orch_plan action="plan_decisions" for full answers]',
+              ),
+            ).toBe(true);
           }),
         ),
     );
@@ -1603,6 +1644,266 @@ describe("planHttp owner routes", () => {
               status: "owner_deferred",
               deferredBy: d1.decision.decisionId,
             });
+          }),
+        ),
+    );
+
+    it.live(
+      "partial reopen abandons pending batch rows and enqueues deliverable replacements for Root and surviving multi-decision creators",
+      () => {
+        const fake = baseWorld();
+        const LEAD_A = "thread-lead-a";
+        fake.child(ROOT, LEAD_A, "task-lead-a");
+        return runWith({ fake, deliverMode: "skip" }, (client) =>
+          Effect.gen(function* () {
+            const store = yield* OrchStore;
+            yield* store.upsertMember({
+              threadId: LEAD_A,
+              rootThreadId: ROOT,
+              parentThreadId: ROOT,
+              depth: 1,
+              kind: "subagent",
+              taskId: "task-lead-a",
+              source: "delegate",
+            });
+            putMember(LEAD_A, {
+              rootThreadId: ROOT,
+              depth: 1,
+              kind: "subagent",
+              roleSlug: null,
+              parentThreadId: ROOT,
+            });
+
+            const view = yield* initPlan({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              title: "Partial Reopen Batch Plan",
+              nodes: [
+                { nodeId: "after-d1", title: "After D1", kind: "review" },
+                { nodeId: "after-d3", title: "After D3", kind: "review" },
+                { nodeId: "after-d1-d3", title: "After D1 and D3", kind: "review" },
+              ],
+            });
+            const planId = view.plan!.planId;
+            const d1 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: LEAD_A,
+              canGate: true,
+              planId,
+              nodeId: "dec-1",
+              title: "Decision 1",
+              question: "First choice?",
+              gates: ["after-d1", "after-d1-d3"],
+            });
+            const d2 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: LEAD_A,
+              canGate: false,
+              planId,
+              nodeId: "dec-2",
+              title: "Decision 2",
+              question: "Second choice?",
+            });
+            const d3 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: LEAD_A,
+              canGate: true,
+              planId,
+              nodeId: "dec-3",
+              title: "Decision 3",
+              question: "Third choice?",
+              gates: ["after-d3", "after-d1-d3"],
+            });
+
+            const batchRes = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
+              items: [
+                {
+                  decisionId: d1.decision.decisionId,
+                  expectedRevision: d1.decision.revision,
+                  answer: { kind: "custom", text: "answer-1" },
+                },
+                {
+                  decisionId: d2.decision.decisionId,
+                  expectedRevision: d2.decision.revision,
+                  answer: { kind: "custom", text: "answer-2" },
+                },
+                {
+                  decisionId: d3.decision.decisionId,
+                  expectedRevision: d3.decision.revision,
+                  answer: { kind: "custom", text: "answer-3" },
+                },
+              ],
+            });
+            expect(batchRes.status).toBe(200);
+
+            const initialPending = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
+            expect(initialPending).toHaveLength(2);
+            const origRootRow = initialPending.find((r) => r.threadId === ROOT)!;
+            const origLeadRow = initialPending.find((r) => r.threadId === LEAD_A)!;
+            expect(origRootRow.title).toBe("D1:2,D2:2,D3:2");
+            expect(origLeadRow.title).toBe("D1:2,D2:2,D3:2");
+
+            const d3Resolved = batchRes.body.view.decisions.find(
+              (d: any) => d.decisionId === d3.decision.decisionId,
+            );
+            const reopenRes = yield* postJson(
+              client,
+              reopenUrl(ROOT, planId, d3.decision.decisionId),
+              { expectedRevision: d3Resolved.revision },
+            );
+            expect(reopenRes.status).toBe(200);
+
+            expect(yield* store.getOutbox(origRootRow.commandId)).toMatchObject({
+              state: "abandoned",
+              lastError: "decision reopened",
+            });
+            expect(yield* store.getOutbox(origLeadRow.commandId)).toMatchObject({
+              state: "abandoned",
+              lastError: "decision reopened",
+            });
+
+            const replacementRows = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
+            expect(replacementRows).toHaveLength(2);
+            const replRootRow = replacementRows.find((r) => r.threadId === ROOT)!;
+            const replLeadRow = replacementRows.find((r) => r.threadId === LEAD_A)!;
+
+            for (const row of [replRootRow, replLeadRow]) {
+              expect(row.subjectId).toBe(`${planId}/batch:${reopenRes.body.planRevision}`);
+              expect(row.fromRevision).toBe(reopenRes.body.planRevision);
+              expect(row.title).toBe("D1:2,D2:2");
+              expect(row.text).toContain("Newly ready nodes: after-d1");
+              expect(row.text.indexOf("Newly ready nodes: after-d1")).toBeLessThan(
+                row.text.indexOf("D1: First choice?"),
+              );
+              expect(row.text).toContain("answer-1");
+              expect(row.text).toContain("answer-2");
+              expect(row.text).not.toContain("D3");
+              expect(row.text).not.toContain("after-d3");
+              expect(row.text).not.toContain("after-d1-d3");
+            }
+
+            expect((yield* deliver(replRootRow))?.state).toBe("sent");
+            expect((yield* deliver(replLeadRow))?.state).toBe("sent");
+            expect(fake.sent.map((m) => m.threadId)).toEqual([ROOT, LEAD_A]);
+            expect(fake.sent[0]!.text).toContain("D1: First choice?");
+            expect(fake.sent[0]!.text).toContain("D2: Second choice?");
+            expect(fake.sent[0]!.text).not.toContain("Third choice?");
+          }),
+        );
+      },
+    );
+
+    it.live(
+      "reopening the only remaining decision in a batch enqueues zero replacement rows and never abandons a D10 batch when reopening D1",
+      () =>
+        runWith({ deliverMode: "skip" }, (client) =>
+          Effect.gen(function* () {
+            const store = yield* OrchStore;
+            const view = yield* initPlan({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              title: "Sequential Reopen Batch Plan",
+              nodes: [{ nodeId: "work", title: "Work", kind: "review" }],
+            });
+            const planId = view.plan!.planId;
+            const created = [];
+            for (let i = 1; i <= 10; i += 1) {
+              const dec = yield* addPlanDecision({
+                rootThreadId: ROOT,
+                callerId: ROOT,
+                canGate: false,
+                planId,
+                question: `Question ${i}?`,
+              });
+              created.push(dec.decision);
+            }
+            const d1 = created[0]!;
+            const d2 = created[1]!;
+            const d10 = created[9]!;
+            expect(d1.decisionId).toBe("D1");
+            expect(d2.decisionId).toBe("D2");
+            expect(d10.decisionId).toBe("D10");
+
+            const batch12 = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
+              items: [
+                {
+                  decisionId: d1.decisionId,
+                  expectedRevision: d1.revision,
+                  answer: { kind: "custom", text: "one" },
+                },
+                {
+                  decisionId: d2.decisionId,
+                  expectedRevision: d2.revision,
+                  answer: { kind: "custom", text: "two" },
+                },
+              ],
+            });
+            expect(batch12.status).toBe(200);
+
+            const batch10 = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
+              items: [
+                {
+                  decisionId: d10.decisionId,
+                  expectedRevision: d10.revision,
+                  answer: { kind: "custom", text: "ten" },
+                },
+              ],
+            });
+            expect(batch10.status).toBe(200);
+
+            const pendingInitial = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
+            expect(pendingInitial).toHaveLength(2);
+            const row12 = pendingInitial.find((r) => r.title === "D1:2,D2:2")!;
+            const row10 = pendingInitial.find((r) => r.title === "D10:2")!;
+
+            const d1Rev = batch12.body.view.decisions.find(
+              (d: any) => d.decisionId === "D1",
+            ).revision;
+            const d2Rev = batch12.body.view.decisions.find(
+              (d: any) => d.decisionId === "D2",
+            ).revision;
+            const d10Rev = batch10.body.view.decisions.find(
+              (d: any) => d.decisionId === "D10",
+            ).revision;
+
+            // Reopening D1 replaces D1,D2 with D2 only and leaves D10 pending.
+            const reopenD1 = yield* postJson(client, reopenUrl(ROOT, planId, "D1"), {
+              expectedRevision: d1Rev,
+            });
+            expect(reopenD1.status).toBe(200);
+            expect(yield* store.getOutbox(row12.commandId)).toMatchObject({
+              state: "abandoned",
+              lastError: "decision reopened",
+            });
+            expect(yield* store.getOutbox(row10.commandId)).toMatchObject({ state: "pending" });
+
+            const pendingAfterD1 = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
+            expect(pendingAfterD1).toHaveLength(2);
+            const rowD2Only = pendingAfterD1.find((r) => r.title === "D2:2")!;
+            expect(rowD2Only.subjectId).toBe(`${planId}/batch:${reopenD1.body.planRevision}`);
+
+            // Reopening D2 leaves zero surviving decisions in rowD2Only so zero replacements are enqueued.
+            const reopenD2 = yield* postJson(client, reopenUrl(ROOT, planId, "D2"), {
+              expectedRevision: d2Rev,
+            });
+            expect(reopenD2.status).toBe(200);
+            expect(yield* store.getOutbox(rowD2Only.commandId)).toMatchObject({
+              state: "abandoned",
+              lastError: "decision reopened",
+            });
+            const pendingAfterD2 = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
+            expect(pendingAfterD2.map((r) => r.commandId)).toEqual([row10.commandId]);
+
+            // Reopening D10 abandons the 1-decision batch row and leaves zero pending outbox rows.
+            const reopenD10 = yield* postJson(client, reopenUrl(ROOT, planId, "D10"), {
+              expectedRevision: d10Rev,
+            });
+            expect(reopenD10.status).toBe(200);
+            expect(yield* store.getOutbox(row10.commandId)).toMatchObject({
+              state: "abandoned",
+              lastError: "decision reopened",
+            });
+            expect(yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50)).toHaveLength(0);
           }),
         ),
     );

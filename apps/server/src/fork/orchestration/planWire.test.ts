@@ -204,8 +204,6 @@ const buildWorstCasePlanView = (
     revision: 99999,
     createdAt: ts,
     updatedAt: ts,
-    context: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionContext),
-    supersedesDecisionId: "D99999",
   }));
 
   const decisions: DecisionView[] = Array.from({ length: PLAN_LIMITS.maxDecisions }, (_, idx) => ({

@@ -18,6 +18,7 @@ import {
   V15_TO_V14_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { planDelegateNamespace } from "./plan.ts";
+import { parsePlanBatchDecisions } from "./planStore.ts";
 import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
 import {
   KNOWN_VERSION,
@@ -3461,4 +3462,153 @@ it.effect(
         expect(doneWithNotes).toMatchObject({ spec: "spec B", notes: "post-done note" });
       }),
     ),
+);
+
+it.effect(
+  "reopenDecision abandons matching pending batch outbox rows by exact decision ID token without touching D10",
+  () =>
+    Effect.gen(function* () {
+      expect(parsePlanBatchDecisions("D1:2,D2:3")).toEqual([
+        { decisionId: "D1", revision: 2 },
+        { decisionId: "D2", revision: 3 },
+      ]);
+      expect(parsePlanBatchDecisions("D10:2")).toEqual([{ decisionId: "D10", revision: 2 }]);
+      expect(parsePlanBatchDecisions(null)).toBeNull();
+      expect(parsePlanBatchDecisions("")).toBeNull();
+      expect(parsePlanBatchDecisions("D0:1")).toBeNull();
+      expect(parsePlanBatchDecisions("D1:2,D1:3")).toBeNull();
+      expect(parsePlanBatchDecisions("D1:99999999999999999999")).toBeNull();
+
+      const store = yield* OrchStore;
+      yield* store.putMode("root-batch-reopen", { enabled: true, source: "owner" }, null);
+      yield* store.putMode("root-batch-other", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_batch_reopen",
+        rootThreadId: "root-batch-reopen",
+        title: "Batch Reopen Store Plan",
+        createdBy: "root-batch-reopen",
+      });
+      yield* store.plans.init({
+        planId: "plan_batch_reopen_other",
+        rootThreadId: "root-batch-other",
+        title: "Other Plan",
+        createdBy: "root-batch-other",
+      });
+
+      const decisionIds: Array<string> = [];
+      for (let i = 1; i <= 10; i += 1) {
+        const added = yield* store.plans.addDecision("plan_batch_reopen", {
+          nodeId: `dec-${i}`,
+          title: `Decision ${i}`,
+          question: `Question ${i}?`,
+          createdBy: i <= 2 ? "lead-a" : "root-batch-reopen",
+        });
+        decisionIds.push(added.decision.decisionId);
+      }
+      expect(decisionIds[0]).toBe("D1");
+      expect(decisionIds[1]).toBe("D2");
+      expect(decisionIds[9]).toBe("D10");
+
+      for (const decisionId of ["D1", "D2", "D10"] as const) {
+        yield* store.plans.resolveDecision("plan_batch_reopen", decisionId, {
+          answer: `answer-${decisionId}`,
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "session:owner",
+        });
+      }
+
+      const singleRow = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision:plan_batch_reopen:D1:2:root",
+        messageId: "message:umcode-orch:plan-decision:plan_batch_reopen:D1:2:root",
+        threadId: "root-batch-reopen",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision:plan_batch_reopen:D1:2:root",
+        subjectId: "plan_batch_reopen/D1",
+        fromRevision: 2,
+        text: "single D1",
+        createdBy: "user",
+      });
+      const rootBatch12 = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision-batch:plan_batch_reopen:20:root",
+        messageId: "message:umcode-orch:plan-decision-batch:plan_batch_reopen:20:root",
+        threadId: "root-batch-reopen",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision_batch:plan_batch_reopen:20:root",
+        subjectId: "plan_batch_reopen/batch:20",
+        fromRevision: 20,
+        title: "D1:2,D2:2",
+        text: "batch D1 D2 for root",
+        createdBy: "user",
+      });
+      const leadBatch12 = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision-batch:plan_batch_reopen:20:creator:lead-a",
+        messageId: "message:umcode-orch:plan-decision-batch:plan_batch_reopen:20:creator:lead-a",
+        threadId: "lead-a",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision_batch:plan_batch_reopen:20:creator:lead-a",
+        subjectId: "plan_batch_reopen/batch:20",
+        fromRevision: 20,
+        title: "D1:2,D2:2",
+        text: "batch D1 D2 for lead-a",
+        createdBy: "user",
+      });
+      const rootBatch10 = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision-batch:plan_batch_reopen:21:root",
+        messageId: "message:umcode-orch:plan-decision-batch:plan_batch_reopen:21:root",
+        threadId: "root-batch-reopen",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision_batch:plan_batch_reopen:21:root",
+        subjectId: "plan_batch_reopen/batch:21",
+        fromRevision: 21,
+        title: "D10:2",
+        text: "batch D10 only",
+        createdBy: "user",
+      });
+      const otherPlanBatch = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision-batch:plan_batch_reopen_other:20:root",
+        messageId: "message:umcode-orch:plan-decision-batch:plan_batch_reopen_other:20:root",
+        threadId: "root-batch-other",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision_batch:plan_batch_reopen_other:20:root",
+        subjectId: "plan_batch_reopen_other/batch:20",
+        fromRevision: 20,
+        title: "D1:2",
+        text: "other plan D1",
+        createdBy: "user",
+      });
+
+      const reopened = (yield* store.plans.reopenDecision(
+        "plan_batch_reopen",
+        "D1",
+        "decision reopened",
+      ))!;
+      expect(reopened.decision.status).toBe("pending");
+      expect(reopened.abandonedOutbox).toBe(3);
+      expect(
+        reopened.abandonedBatchRows.toSorted((a, b) => a.threadId.localeCompare(b.threadId)),
+      ).toEqual([
+        { threadId: "lead-a", title: "D1:2,D2:2" },
+        { threadId: "root-batch-reopen", title: "D1:2,D2:2" },
+      ]);
+
+      expect(yield* store.getOutbox(singleRow.commandId)).toMatchObject({
+        state: "abandoned",
+        lastError: "decision reopened",
+      });
+      expect(yield* store.getOutbox(rootBatch12.commandId)).toMatchObject({
+        state: "abandoned",
+        lastError: "decision reopened",
+      });
+      expect(yield* store.getOutbox(leadBatch12.commandId)).toMatchObject({
+        state: "abandoned",
+        lastError: "decision reopened",
+      });
+      expect(yield* store.getOutbox(rootBatch10.commandId)).toMatchObject({
+        state: "pending",
+      });
+      expect(yield* store.getOutbox(otherPlanBatch.commandId)).toMatchObject({
+        state: "pending",
+      });
+    }).pipe(Effect.provide(layerMemory)),
 );
