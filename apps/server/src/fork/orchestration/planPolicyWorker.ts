@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 export const POLICY_PATTERN_MAX_LENGTH = 200;
 const POLICY_MAX_QUANTIFIERS = 4;
 export const POLICY_MAX_INPUT_BYTES = 4 * 1024 * 1024;
-const POLICY_MAX_METADATA_BYTES = 1024 * 1024;
+export const POLICY_MAX_METADATA_BYTES = 1024 * 1024;
 export const POLICY_MAX_VIOLATIONS = 500;
 const POLICY_MAX_OUTPUT_BYTES = 512 * 1024;
 export const POLICY_VIOLATION_TEXT_MAX_CHARS = 200;
@@ -649,6 +649,33 @@ export type MeasurePolicyInputResult =
   | { readonly ok: true; readonly textBytes: number; readonly metadataBytes: number }
   | { readonly ok: false; readonly bytes: number; readonly limitBytes: number };
 
+const measurePolicyRuleMetadataBytes = (rule: PolicyScanRule): number =>
+  Buffer.byteLength(rule.id, "utf8") + Buffer.byteLength(rule.pattern, "utf8") + 32;
+
+export const measurePolicyRulesMetadataBytes = (rules: ReadonlyArray<PolicyScanRule>): number => {
+  let bytes = 0;
+  for (const rule of rules) bytes += measurePolicyRuleMetadataBytes(rule);
+  return bytes;
+};
+
+export const measurePolicyFileBytes = (
+  file: PolicyScanFile,
+): { readonly textBytes: number; readonly metadataBytes: number } => {
+  let metadataBytes = Buffer.byteLength(file.path, "utf8") + 32;
+  if (file.addedLines !== "all") {
+    metadataBytes += file.addedLines.length * 8;
+  }
+  if (file.ruleIds !== undefined) {
+    for (const id of file.ruleIds) metadataBytes += Buffer.byteLength(id, "utf8") + 4;
+  }
+  const lineCount = file.lines.length;
+  let textBytes = lineCount > 1 ? lineCount - 1 : 0;
+  for (let i = 0; i < lineCount; i++) {
+    textBytes += Buffer.byteLength(file.lines[i]!, "utf8");
+  }
+  return { textBytes, metadataBytes };
+};
+
 const measurePolicyInputBytes = (
   input: PolicyScanInput,
   maxInputBytes: number = POLICY_MAX_INPUT_BYTES,
@@ -658,37 +685,22 @@ const measurePolicyInputBytes = (
   let metadataBytes = 0;
 
   for (const rule of input.rules) {
-    metadataBytes +=
-      Buffer.byteLength(rule.id, "utf8") + Buffer.byteLength(rule.pattern, "utf8") + 32;
+    metadataBytes += measurePolicyRuleMetadataBytes(rule);
     if (metadataBytes > maxMetadataBytes) {
       return { ok: false, bytes: metadataBytes, limitBytes: maxMetadataBytes };
     }
   }
 
   for (const file of input.files) {
-    metadataBytes += Buffer.byteLength(file.path, "utf8") + 32;
-    if (file.addedLines !== "all") {
-      metadataBytes += file.addedLines.length * 8;
-    }
-    if (file.ruleIds !== undefined) {
-      for (const id of file.ruleIds) metadataBytes += Buffer.byteLength(id, "utf8") + 4;
-    }
+    const fileBytes = measurePolicyFileBytes(file);
+    metadataBytes += fileBytes.metadataBytes;
     if (metadataBytes > maxMetadataBytes) {
       return { ok: false, bytes: metadataBytes, limitBytes: maxMetadataBytes };
     }
 
-    const lineCount = file.lines.length;
-    if (lineCount > 1) {
-      textBytes += lineCount - 1;
-      if (textBytes > maxInputBytes) {
-        return { ok: false, bytes: textBytes, limitBytes: maxInputBytes };
-      }
-    }
-    for (let i = 0; i < lineCount; i++) {
-      textBytes += Buffer.byteLength(file.lines[i]!, "utf8");
-      if (textBytes > maxInputBytes) {
-        return { ok: false, bytes: textBytes, limitBytes: maxInputBytes };
-      }
+    textBytes += fileBytes.textBytes;
+    if (textBytes > maxInputBytes) {
+      return { ok: false, bytes: textBytes, limitBytes: maxInputBytes };
     }
   }
 

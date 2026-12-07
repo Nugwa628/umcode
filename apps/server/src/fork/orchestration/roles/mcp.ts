@@ -42,11 +42,11 @@ import {
   RoleRoute,
   SkipReason,
   UPSTREAM_ROLES,
-  type RoleOption,
 } from "../wire.ts";
 import { defaultRoleGuideline } from "./catalog.ts";
 import { roleGuidelinesPreview } from "./guidelines.ts";
 import { computeRootRoles, rootLaunchOf } from "./live.ts";
+import { effortOptionValue } from "./modelMatch.ts";
 import {
   loadRoles,
   RoleInvalid,
@@ -376,11 +376,6 @@ const asFailure = (
   });
 };
 
-const effortOf = (options: ReadonlyArray<RoleOption> | undefined): string | null => {
-  const value = options?.find((option) => /effort|reasoning|thinking/i.test(option.id))?.value;
-  return value === undefined ? null : String(value);
-};
-
 const handleRoles = Effect.fn("orchestration.roles")(function* () {
   const scope = yield* McpInvocationContext.McpInvocationContext;
   const caller = yield* requireMember(scope, "t3_orch_roles");
@@ -399,7 +394,7 @@ const handleRoles = Effect.fn("orchestration.roles")(function* () {
         chain: role.effectiveChain.map(({ entry }) => ({
           providerInstanceId: entry.providerInstanceId,
           model: entry.model,
-          effort: effortOf(entry.options),
+          effort: effortOptionValue(entry.options),
           ...(entry.disabled === true ? { disabled: true as const } : {}),
         })),
         overridden: role.overridden,

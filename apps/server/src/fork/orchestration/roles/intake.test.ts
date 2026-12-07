@@ -8,7 +8,7 @@ import { putMember, resetForTests } from "../membershipCache.ts";
 import { layerMemory, OrchStore } from "../store.ts";
 import { fakeProvider } from "../testkit.ts";
 import type { RoleRoute } from "../wire.ts";
-import { resetLiveRolesForTests, setProviders } from "./cache.ts";
+import { cacheRootRoles, resetLiveRolesForTests, setProviders } from "./cache.ts";
 import { enqueueFailoverNote, intakeTurnError } from "./intake.ts";
 import { resetRolesSnapshotForTests } from "./store.ts";
 
@@ -123,4 +123,47 @@ it.effect("says a child that stopped after a provider turn may have done part of
     const [note] = yield* store.pendingOutbox("2026-12-04T12:01:00.000Z", 10);
     expect(note!.text).toContain("after it started, so it may have done part of the task");
   }).pipe(Effect.provide(Layer.mergeAll(layerMemory, threads([{ id: "turn-1" }])))),
+);
+
+it.effect.each([
+  ["claudeAgent", "effort"],
+  ["codex", "reasoningEffort"],
+  ["opencode", "variant"],
+  ["antigravity", "thought_level"],
+] as const)("names the next target's %s effort from its %s option", ([instanceId, id]) =>
+  Effect.gen(function* () {
+    yield* setup;
+    const store = yield* OrchStore;
+    cacheRootRoles("root", {
+      roles: [
+        {
+          slug: "reviewer",
+          effectiveChain: [
+            { entry: route.target!, from: "reviewer", inherited: false },
+            {
+              entry: {
+                providerInstanceId: instanceId,
+                model: "next",
+                options: [{ id, value: "high" }],
+              },
+              from: "reviewer",
+              inherited: false,
+            },
+            {
+              entry: { providerInstanceId: "codex", model: "bare" },
+              from: "reviewer",
+              inherited: false,
+            },
+          ],
+        },
+      ],
+      routes: {},
+      cooldowns: [],
+      shared: {},
+    } as never);
+    const row = yield* member("thread-kid", JSON.stringify(route));
+    yield* enqueueFailoverNote(row, "task-1", "2026-12-04T12:00:00.000Z");
+    const [note] = yield* store.pendingOutbox("2026-12-04T12:01:00.000Z", 10);
+    expect(note!.text).toContain(`the role's next target is ${instanceId}/next (high)`);
+  }).pipe(Effect.provide(Layer.mergeAll(layerMemory, threads([])))),
 );

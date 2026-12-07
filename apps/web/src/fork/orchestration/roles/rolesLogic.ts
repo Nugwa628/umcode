@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { isReasoningSelect } from "@t3tools/client-runtime/model-traits";
 import type { ProviderOptionDescriptor, ServerProvider } from "@t3tools/contracts";
 
 import { cooldownFor, formatRemaining } from "../usage/limits";
@@ -295,15 +296,25 @@ export function routeSummary(
 
 type SelectDescriptor = Extract<ProviderOptionDescriptor, { type: "select" }>;
 
-const isReasoningSelect = (descriptor: ProviderOptionDescriptor): descriptor is SelectDescriptor =>
-  descriptor.type === "select" && descriptor.role === "reasoning";
-
 export function reasoningDescriptor(
   provider: ServerProvider | undefined,
   model: string,
 ): SelectDescriptor | null {
-  const found = provider?.models.find((candidate) => candidate.slug === model);
-  return found?.capabilities?.optionDescriptors?.find(isReasoningSelect) ?? null;
+  const lowered = model.toLowerCase();
+  const found =
+    provider?.models.find((candidate) => candidate.slug === model) ??
+    provider?.models.find((candidate) =>
+      candidate.aliases?.some((alias) => alias.toLowerCase() === lowered),
+    );
+  const descriptors = found?.capabilities?.optionDescriptors;
+  return (
+    descriptors?.find(
+      (descriptor): descriptor is SelectDescriptor =>
+        descriptor.type === "select" && descriptor.role === "reasoning",
+    ) ??
+    descriptors?.find(isReasoningSelect) ??
+    null
+  );
 }
 
 export function effortOf(

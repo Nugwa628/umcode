@@ -29,6 +29,7 @@ const reasoning = {
     { id: "high", label: "High" },
   ],
 } as const;
+const { role: _role, ...unmarked } = reasoning;
 const agentMode = {
   id: "agent_mode",
   label: "Mode",
@@ -242,6 +243,43 @@ describe("pickTarget", () => {
       options: [{ id: "effort", value: "high" }],
       effort: "high",
     });
+  });
+
+  it.each([
+    ["claudeAgent", "effort", false],
+    ["codex", "reasoningEffort", false],
+    ["opencode", "variant", false],
+    ["antigravity", "thought_level", true],
+  ] as const)("reports the effort of a %s model from its %s select", (instanceId, id, marked) => {
+    const driver = instanceId;
+    const provider = fakeProvider({
+      instanceId,
+      driver,
+      models: [
+        {
+          slug: "m",
+          capabilities: {
+            optionDescriptors: [marked ? { ...reasoning, id } : { ...unmarked, id }, agentMode],
+          },
+        },
+      ],
+    });
+    const route = pickTarget(
+      chainOf({ providerInstanceId: instanceId, model: "m", options: [{ id, value: "high" }] }),
+      input({
+        providers: [provider],
+        capable: new Set([instanceId]),
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            antigravity: { driver: "antigravity", enabled: true },
+            opencode: { driver: "opencode", enabled: true },
+          },
+        } as never,
+      }),
+    );
+    expect(route.skipped).toEqual([]);
+    expect(route.target).toMatchObject({ options: [{ id, value: "high" }], effort: "high" });
   });
 
   it("drops the entry's agent-mode pick for a narrower caller and overlays the caller's options", () => {

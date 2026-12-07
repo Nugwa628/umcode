@@ -42,6 +42,7 @@ import {
   advertisedModel,
   antigravitySuffixedModel,
   canonicalModel,
+  reasoningSelectDescriptor,
   sameModel,
 } from "./modelMatch.ts";
 import { effectiveChain } from "./store.ts";
@@ -89,8 +90,8 @@ const effortOf = (
   model: string,
   options: ReadonlyArray<ProviderOptionSelection> | undefined,
 ): string | null => {
-  const descriptor = advertisedModel(provider, model)?.capabilities?.optionDescriptors?.find(
-    (candidate) => candidate.type === "select" && candidate.role === "reasoning",
+  const descriptor = reasoningSelectDescriptor(
+    advertisedModel(provider, model)?.capabilities?.optionDescriptors,
   );
   if (descriptor === undefined) return null;
   const picked = options?.find((selection) => selection.id === descriptor.id)?.value;

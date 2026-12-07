@@ -16,6 +16,10 @@ import {
 } from "./planGate.ts";
 import {
   isBuiltinApplicablePath,
+  measurePolicyFileBytes,
+  measurePolicyRulesMetadataBytes,
+  POLICY_MAX_INPUT_BYTES,
+  POLICY_MAX_METADATA_BYTES,
   runPolicyScan,
   type PolicyScanFile,
   type PolicyScanOptions,
@@ -45,7 +49,8 @@ const SMALL_GIT_OUTPUT_BYTES = 64 * 1024;
 const STATUS_GIT_OUTPUT_BYTES = 4 * 1024 * 1024;
 const DIFF_TREE_GIT_OUTPUT_BYTES = 4 * 1024 * 1024;
 const BATCH_CHECK_OUTPUT_BYTES = 1024 * 1024;
-const BATCH_READ_OUTPUT_BYTES = PLAN_LIMITS.maxVerifyTotalBytes + 256 * 1024;
+const BATCH_READ_CHUNK_BYTES = 4 * 1024 * 1024;
+const BATCH_READ_OUTPUT_BYTES = BATCH_READ_CHUNK_BYTES + 256 * 1024;
 const SYMLINK_BATCH_READ_OUTPUT_BYTES =
   PLAN_LIMITS.maxVerifyChangedFiles * (VERIFY_SYMLINK_TARGET_MAX_BYTES + 128);
 const PER_FILE_DIFF_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -853,6 +858,45 @@ const inspectSymlinkRecords = Effect.fn("PlanVerify.inspectSymlinkRecords")(func
   }
 });
 
+interface CandidateReadBatch {
+  readonly candidates: ReadonlyArray<TextCandidate>;
+  readonly uniqueNewOids: ReadonlyArray<string>;
+}
+
+const partitionCandidateBatches = (
+  textCandidates: ReadonlyArray<TextCandidate>,
+  sizeEntries: ReadonlyMap<string, BatchCheckEntry>,
+): ReadonlyArray<CandidateReadBatch> => {
+  const batches: Array<CandidateReadBatch> = [];
+  let candidates: Array<TextCandidate> = [];
+  let uniqueNewOids: Array<string> = [];
+  let seenOids = new Set<string>();
+  let batchBytes = 0;
+
+  for (const candidate of textCandidates) {
+    const size = sizeEntries.get(candidate.newOid)?.size ?? 0;
+    const marginalBytes = seenOids.has(candidate.newOid) ? 0 : size;
+    if (candidates.length > 0 && batchBytes + marginalBytes > BATCH_READ_CHUNK_BYTES) {
+      batches.push({ candidates, uniqueNewOids });
+      candidates = [];
+      uniqueNewOids = [];
+      seenOids = new Set();
+      batchBytes = 0;
+    }
+    candidates.push(candidate);
+    if (!seenOids.has(candidate.newOid)) {
+      seenOids.add(candidate.newOid);
+      uniqueNewOids.push(candidate.newOid);
+      batchBytes += size;
+    }
+  }
+
+  if (candidates.length > 0) {
+    batches.push({ candidates, uniqueNewOids });
+  }
+  return batches;
+};
+
 const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(function* (
   cwd: string,
   textCandidates: ReadonlyArray<TextCandidate>,
@@ -862,10 +906,10 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
   policyWorkerOptions: PolicyScanOptions | undefined,
 ) {
   let scanBlocked = false;
-  const policyFiles: Array<PolicyScanFile> = [];
+  const oversizedOldPaths = new Set<string>();
+  let sizeEntries: ReadonlyMap<string, BatchCheckEntry> | null = null;
 
   if (textCandidates.length > 0) {
-    const oversizedOldPaths = new Set<string>();
     const preflightOids: Array<string> = [];
     const preflightSet = new Set<string>();
     const addPreflightOid = (oid: string) => {
@@ -904,6 +948,7 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
           detail: parsedSizes.detail,
         });
       } else {
+        sizeEntries = parsedSizes.entries;
         let totalBytes = 0;
         for (const candidate of textCandidates) {
           const newMeta = parsedSizes.entries.get(candidate.newOid);
@@ -949,24 +994,127 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
         }
 
         state.totalBytes = totalBytes;
-        if (totalBytes > PLAN_LIMITS.maxVerifyTotalBytes) {
-          scanBlocked = true;
+      }
+    }
+  }
+
+  if (!scanBlocked && hooks?.duringPolicyScan !== undefined) {
+    yield* hooks.duringPolicyScan();
+  }
+
+  if (!scanBlocked && textCandidates.length > 0 && sizeEntries !== null) {
+    const scanRules: ReadonlyArray<PolicyScanRule> = policy.rules.map((rule) => ({
+      id: rule.id,
+      description: rule.description,
+      pattern: rule.pattern,
+      ...(rule.flags === undefined ? {} : { flags: rule.flags }),
+      scope: rule.scope,
+    }));
+    const effectiveMaxInputBytes =
+      policyWorkerOptions?.maxInputBytes !== undefined &&
+      Number.isFinite(policyWorkerOptions.maxInputBytes) &&
+      policyWorkerOptions.maxInputBytes > 0
+        ? Math.trunc(policyWorkerOptions.maxInputBytes)
+        : POLICY_MAX_INPUT_BYTES;
+    const effectiveMaxViolations =
+      policyWorkerOptions?.maxViolations !== undefined &&
+      Number.isFinite(policyWorkerOptions.maxViolations) &&
+      policyWorkerOptions.maxViolations >= 1
+        ? Math.trunc(policyWorkerOptions.maxViolations)
+        : PLAN_LIMITS.maxPolicyViolations;
+    const rulesMetadataBytes = measurePolicyRulesMetadataBytes(scanRules);
+
+    let pendingFiles: Array<PolicyScanFile> = [];
+    let pendingTextBytes = 0;
+    let pendingMetadataBytes = rulesMetadataBytes;
+    let workerTruncated = false;
+    let stopScanning = false;
+
+    const flushPolicyChunk = Effect.fn("PlanVerify.flushPolicyChunk")(function* () {
+      if (pendingFiles.length === 0 || scanBlocked || stopScanning) {
+        pendingFiles = [];
+        pendingTextBytes = 0;
+        pendingMetadataBytes = rulesMetadataBytes;
+        return;
+      }
+      const chunkFiles = pendingFiles;
+      pendingFiles = [];
+      pendingTextBytes = 0;
+      pendingMetadataBytes = rulesMetadataBytes;
+
+      const remaining = effectiveMaxViolations - state.violationsCount;
+      const probeMode = remaining <= 0;
+      const chunkOptions: PolicyScanOptions = {
+        ...policyWorkerOptions,
+        maxViolations: probeMode ? 1 : remaining,
+      };
+
+      const scanOutcome = yield* runPolicyScan(
+        {
+          rules: scanRules,
+          builtins: policy.builtins,
+          files: chunkFiles,
+        },
+        chunkOptions,
+      ).pipe(
+        Effect.map((result) => ({ ok: true as const, result })),
+        Effect.catch((err) => Effect.succeed({ ok: false as const, error: err })),
+      );
+
+      if (!scanOutcome.ok) {
+        const err = scanOutcome.error;
+        if (err.code === "policy_timeout") {
+          state.policyErrors.push({ code: "policy_timeout", detail: err.message });
+        } else if (err.code === "input_too_large") {
           state.policyErrors.push({
             code: "scan_incomplete",
-            totalBytes,
-            detail: `Total in-scope old+new bytes (${totalBytes} B) exceed ${PLAN_LIMITS.maxVerifyTotalBytes} B limit.`,
+            ...(err.bytes === undefined ? {} : { totalBytes: err.bytes }),
+            detail: err.message,
+          });
+        } else {
+          state.policyErrors.push({ code: "policy_crash", detail: err.message });
+        }
+        stopScanning = true;
+        return;
+      }
+
+      const { violations, truncated } = scanOutcome.result;
+      if (probeMode) {
+        if (violations.length > 0 || truncated) {
+          workerTruncated = true;
+          state.violationsTruncated = true;
+          stopScanning = true;
+        }
+        return;
+      }
+
+      for (const v of violations) {
+        if (state.violations.length < PLAN_LIMITS.maxVerifyListItems) {
+          state.violations.push({
+            ruleId: v.ruleId,
+            path: v.path,
+            line: v.line,
+            text: v.text,
           });
         }
       }
-    }
+      state.violationsCount += violations.length;
+      if (truncated) {
+        workerTruncated = true;
+        stopScanning = true;
+      }
+      state.violationsTruncated =
+        workerTruncated || state.violationsCount > PLAN_LIMITS.maxVerifyListItems;
+    });
 
-    if (!scanBlocked) {
-      const uniqueNewOids = [...new Set(textCandidates.map((item) => item.newOid))];
+    const batches = partitionCandidateBatches(textCandidates, sizeEntries);
+    for (const batch of batches) {
+      if (scanBlocked || stopScanning) break;
       const batchReadRes = yield* runRawGit({
         operation: "PlanVerify.blobBatchRead",
         cwd,
         args: ["cat-file", "--batch"],
-        stdin: `${uniqueNewOids.join("\n")}\n`,
+        stdin: `${batch.uniqueNewOids.join("\n")}\n`,
         maxOutputBytes: BATCH_READ_OUTPUT_BYTES,
       }).pipe(Effect.orElseSucceed(() => null));
 
@@ -976,157 +1124,122 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
           code: "scan_incomplete",
           detail: "git cat-file --batch failed while reading in-scope blobs.",
         });
-      } else {
-        const parsedBlobs = parseCatFileBatch(batchReadRes.stdout, uniqueNewOids);
-        if (!parsedBlobs.ok) {
+        break;
+      }
+
+      const parsedBlobs = parseCatFileBatch(batchReadRes.stdout, batch.uniqueNewOids);
+      if (!parsedBlobs.ok) {
+        scanBlocked = true;
+        state.policyErrors.push({
+          code: "scan_incomplete",
+          detail: parsedBlobs.detail,
+        });
+        break;
+      }
+
+      for (const candidate of batch.candidates) {
+        if (stopScanning) break;
+        const rawBlob = parsedBlobs.blobs.get(candidate.newOid);
+        if (rawBlob === undefined) {
           scanBlocked = true;
           state.policyErrors.push({
             code: "scan_incomplete",
-            detail: parsedBlobs.detail,
+            path: candidate.path,
+            detail: `Missing blob content for ${candidate.path}.`,
           });
-        } else {
-          for (const candidate of textCandidates) {
-            const rawBlob = parsedBlobs.blobs.get(candidate.newOid);
-            if (rawBlob === undefined) {
-              scanBlocked = true;
-              state.policyErrors.push({
-                code: "scan_incomplete",
-                path: candidate.path,
-                detail: `Missing blob content for ${candidate.path}.`,
-              });
-              continue;
-            }
-            if (isBinaryBuffer(rawBlob)) {
-              state.binary.push(candidate.path);
-              continue;
-            }
-            const text = decodeUtf8Fatal(rawBlob);
-            if (text === null) {
-              state.binary.push(candidate.path);
-              continue;
-            }
-            const lines = splitTextLines(text);
-            let addedLines: "all" | ReadonlyArray<number>;
-            if (!candidate.isRegularToRegularModify || oversizedOldPaths.has(candidate.path)) {
-              addedLines = "all";
-            } else if (candidate.oldOid === candidate.newOid || !candidate.needsAddedLines) {
-              addedLines = [];
-            } else {
-              const perFileDiffRes = yield* runRawGit({
-                operation: "PlanVerify.blobDiff",
-                cwd,
-                args: [
-                  "diff",
-                  "--inter-hunk-context=0",
-                  "-U0",
-                  "--no-renames",
-                  "--no-color",
-                  "--no-ext-diff",
-                  "--no-textconv",
-                  "--text",
-                  "--diff-algorithm=myers",
-                  "--no-indent-heuristic",
-                  "--full-index",
-                  "--end-of-options",
-                  candidate.oldOid,
-                  candidate.newOid,
-                ],
-                maxOutputBytes: PER_FILE_DIFF_OUTPUT_BYTES,
-              }).pipe(Effect.orElseSucceed(() => null));
-
-              if (perFileDiffRes === null || perFileDiffRes.exitCode !== 0) {
-                scanBlocked = true;
-                state.policyErrors.push({
-                  code: "unparseable_patch",
-                  path: candidate.path,
-                  detail: `Per-file blob diff failed for ${candidate.path}.`,
-                });
-                continue;
-              }
-              const parsedAdded = parseUnifiedBlobDiffAddedLines(
-                perFileDiffRes.stdout,
-                lines.length,
-              );
-              if (!parsedAdded.ok) {
-                scanBlocked = true;
-                state.policyErrors.push({
-                  code: "unparseable_patch",
-                  path: candidate.path,
-                  detail: parsedAdded.detail,
-                });
-                continue;
-              }
-              addedLines = parsedAdded.addedLines;
-            }
-
-            policyFiles.push({
-              path: candidate.path,
-              lines,
-              addedLines,
-              ruleIds: candidate.ruleIds,
-              builtins: candidate.builtins,
-            });
-          }
+          continue;
         }
+        if (isBinaryBuffer(rawBlob)) {
+          state.binary.push(candidate.path);
+          continue;
+        }
+        const text = decodeUtf8Fatal(rawBlob);
+        if (text === null) {
+          state.binary.push(candidate.path);
+          continue;
+        }
+        const lines = splitTextLines(text);
+        let addedLines: "all" | ReadonlyArray<number>;
+        if (!candidate.isRegularToRegularModify || oversizedOldPaths.has(candidate.path)) {
+          addedLines = "all";
+        } else if (candidate.oldOid === candidate.newOid || !candidate.needsAddedLines) {
+          addedLines = [];
+        } else {
+          const perFileDiffRes = yield* runRawGit({
+            operation: "PlanVerify.blobDiff",
+            cwd,
+            args: [
+              "diff",
+              "--inter-hunk-context=0",
+              "-U0",
+              "--no-renames",
+              "--no-color",
+              "--no-ext-diff",
+              "--no-textconv",
+              "--text",
+              "--diff-algorithm=myers",
+              "--no-indent-heuristic",
+              "--full-index",
+              "--end-of-options",
+              candidate.oldOid,
+              candidate.newOid,
+            ],
+            maxOutputBytes: PER_FILE_DIFF_OUTPUT_BYTES,
+          }).pipe(Effect.orElseSucceed(() => null));
+
+          if (perFileDiffRes === null || perFileDiffRes.exitCode !== 0) {
+            scanBlocked = true;
+            state.policyErrors.push({
+              code: "unparseable_patch",
+              path: candidate.path,
+              detail: `Per-file blob diff failed for ${candidate.path}.`,
+            });
+            continue;
+          }
+          const parsedAdded = parseUnifiedBlobDiffAddedLines(perFileDiffRes.stdout, lines.length);
+          if (!parsedAdded.ok) {
+            scanBlocked = true;
+            state.policyErrors.push({
+              code: "unparseable_patch",
+              path: candidate.path,
+              detail: parsedAdded.detail,
+            });
+            continue;
+          }
+          addedLines = parsedAdded.addedLines;
+        }
+
+        const file: PolicyScanFile = {
+          path: candidate.path,
+          lines,
+          addedLines,
+          ruleIds: candidate.ruleIds,
+          builtins: candidate.builtins,
+        };
+        state.scannedFiles += 1;
+        if (scanBlocked) continue;
+
+        const fileBytes = measurePolicyFileBytes(file);
+        if (
+          pendingFiles.length > 0 &&
+          (pendingTextBytes + fileBytes.textBytes > effectiveMaxInputBytes ||
+            pendingMetadataBytes + fileBytes.metadataBytes > POLICY_MAX_METADATA_BYTES)
+        ) {
+          yield* flushPolicyChunk();
+          if (stopScanning) break;
+        }
+        pendingFiles.push(file);
+        pendingTextBytes += fileBytes.textBytes;
+        pendingMetadataBytes += fileBytes.metadataBytes;
       }
+    }
+
+    if (!scanBlocked && !stopScanning && pendingFiles.length > 0) {
+      yield* flushPolicyChunk();
     }
   }
 
   state.binary.sort(compareUtf8);
-  state.scannedFiles = policyFiles.length;
-
-  if (hooks?.duringPolicyScan !== undefined) {
-    yield* hooks.duringPolicyScan();
-  }
-
-  if (!scanBlocked && policyFiles.length > 0) {
-    const scanRules: ReadonlyArray<PolicyScanRule> = policy.rules.map((rule) => ({
-      id: rule.id,
-      description: rule.description,
-      pattern: rule.pattern,
-      ...(rule.flags === undefined ? {} : { flags: rule.flags }),
-      scope: rule.scope,
-    }));
-
-    const scanOutcome = yield* runPolicyScan(
-      {
-        rules: scanRules,
-        builtins: policy.builtins,
-        files: policyFiles,
-      },
-      policyWorkerOptions,
-    ).pipe(
-      Effect.map((result) => ({ ok: true as const, result })),
-      Effect.catch((err) => Effect.succeed({ ok: false as const, error: err })),
-    );
-
-    if (!scanOutcome.ok) {
-      const err = scanOutcome.error;
-      if (err.code === "policy_timeout") {
-        state.policyErrors.push({ code: "policy_timeout", detail: err.message });
-      } else if (err.code === "input_too_large") {
-        state.policyErrors.push({
-          code: "scan_incomplete",
-          ...(err.bytes === undefined ? {} : { totalBytes: err.bytes }),
-          detail: err.message,
-        });
-      } else {
-        state.policyErrors.push({ code: "policy_crash", detail: err.message });
-      }
-    } else {
-      const { violations, truncated } = scanOutcome.result;
-      state.violationsCount = violations.length;
-      state.violationsTruncated = truncated || violations.length > PLAN_LIMITS.maxVerifyListItems;
-      for (const v of violations.slice(0, PLAN_LIMITS.maxVerifyListItems)) {
-        state.violations.push({
-          ruleId: v.ruleId,
-          path: v.path,
-          line: v.line,
-          text: v.text,
-        });
-      }
-    }
-  }
 });
 
 type WorktreeFreshnessResult =
