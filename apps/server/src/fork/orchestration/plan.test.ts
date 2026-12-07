@@ -810,6 +810,8 @@ describe("plan engine", () => {
           nodeId: decNodeId,
           title: worstCtrl(PLAN_LIMITS.maxNodeTitle),
           question: worstCtrl(PLAN_LIMITS.maxDecisionQuestion),
+          context: worstCtrl(PLAN_LIMITS.maxDecisionContext),
+          supersedesDecisionId: d > 0 ? `D${d}` : null,
           options: Array.from({ length: PLAN_LIMITS.maxDecisionOptions }, (_, o) => ({
             id: `o${o}${"x".repeat(PLAN_LIMITS.maxDecisionOptionId - 2)}`,
             label: worstBmp(PLAN_LIMITS.maxDecisionOptionLabel),
@@ -4015,6 +4017,205 @@ describe("plan review gate on manual bind", () => {
           ),
         ),
       );
+    },
+  );
+
+  it.effect(
+    "validates addPlanDecision context and supersedesDecisionId, and enforces spec lifecycle rules",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return Effect.gen(function* () {
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child-spec" });
+        const store = yield* OrchStore;
+
+        // initPlan rejects oversize spec.
+        const initOverflow = yield* flipMessage(
+          initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Spec Overflow",
+            nodes: [
+              {
+                nodeId: "n1",
+                title: "N1",
+                kind: "build",
+                spec: "s".repeat(PLAN_LIMITS.maxNodeSpecStored + 1),
+              },
+            ],
+          }),
+        );
+        expect(initOverflow).toContain(String(PLAN_LIMITS.maxNodeSpecStored));
+
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Spec And Decisions",
+          nodes: [
+            { nodeId: "a", title: "Node A", kind: "build", spec: "  Build A carefully  " },
+            { nodeId: "b", title: "Node B", kind: "build", spec: "   " },
+          ],
+        });
+        const planId = init.plan!.planId;
+        expect((yield* store.plans.getNode(planId, "a"))?.spec).toBe("Build A carefully");
+        expect((yield* store.plans.getNode(planId, "b"))?.spec).toBeNull();
+
+        // addPlanNode trims spec, treats blank as null, and rejects overflow.
+        expect(
+          yield* flipMessage(
+            addPlanNode({
+              rootThreadId: ROOT,
+              planId,
+              node: {
+                nodeId: "bad-spec",
+                title: "Bad",
+                kind: "build",
+                spec: "x".repeat(PLAN_LIMITS.maxNodeSpecStored + 1),
+              },
+            }),
+          ),
+        ).toContain(String(PLAN_LIMITS.maxNodeSpecStored));
+
+        yield* addPlanNode({
+          rootThreadId: ROOT,
+          planId,
+          node: { nodeId: "c", title: "Node C", kind: "build", spec: "  Do C  " },
+        });
+        expect((yield* store.plans.getNode(planId, "c"))?.spec).toBe("Do C");
+
+        // Decision context trim/blank/overflow and supersedesDecisionId validation.
+        const ctxOverflow = yield* flipMessage(
+          addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            canGate: true,
+            planId,
+            question: "Q1?",
+            context: "c".repeat(PLAN_LIMITS.maxDecisionContext + 1),
+          }),
+        );
+        expect(ctxOverflow).toContain(String(PLAN_LIMITS.maxDecisionContext));
+
+        const missingSup = yield* flipMessage(
+          addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            canGate: true,
+            planId,
+            question: "Q1?",
+            supersedesDecisionId: "D99",
+          }),
+        );
+        expect(missingSup).toContain("D99");
+
+        const d1 = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          question: "  " + "q".repeat(PLAN_LIMITS.maxDecisionQuestion) + "  ",
+          context: "   ",
+        });
+        expect(d1.decision.question).toBe("q".repeat(PLAN_LIMITS.maxDecisionQuestion));
+        expect(d1.decision.context).toBeNull();
+        expect(d1.decision.supersedesDecisionId).toBeNull();
+
+        const d2 = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          question: "Follow-up?",
+          context: "  Refines D1 with extra detail  ",
+          supersedesDecisionId: d1.decision.decisionId,
+        });
+        expect(d2.decision.context).toBe("Refines D1 with extra detail");
+        expect(d2.decision.supersedesDecisionId).toBe(d1.decision.decisionId);
+
+        // Spec is disallowed on decision nodes.
+        expect(
+          yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: d1.node.nodeId,
+              spec: "not allowed",
+            }),
+          ),
+        ).toContain("Decision node topology fields cannot be modified");
+
+        // updatePlanNode trims spec, clears on blank/null, rejects overflow.
+        expect(
+          yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "b",
+              spec: "z".repeat(PLAN_LIMITS.maxNodeSpecStored + 1),
+            }),
+          ),
+        ).toContain(String(PLAN_LIMITS.maxNodeSpecStored));
+
+        yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "  Spec B  " });
+        expect((yield* store.plans.getNode(planId, "b"))?.spec).toBe("Spec B");
+        yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "   " });
+        expect((yield* store.plans.getNode(planId, "b"))?.spec).toBeNull();
+
+        // Approve, bind to running: editing spec while running is disallowed.
+        yield* approvePlanForTest(ROOT, planId);
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "a",
+          status: "running",
+          threadId: CHILD,
+        });
+        expect(
+          yield* flipMessage(
+            updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", spec: "cannot edit" }),
+          ),
+        ).toContain('while node "a" is running');
+
+        // Fail and retry preserves spec alongside runtime notes; brief renders both sections.
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "a",
+          status: "failed",
+          notes: "unit test failed in foo.test.ts",
+        });
+        expect(yield* store.plans.getNode(planId, "a")).toMatchObject({
+          status: "failed",
+          spec: "Build A carefully",
+          notes: "unit test failed in foo.test.ts",
+        });
+        yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", status: "pending" });
+        expect(yield* store.plans.getNode(planId, "a")).toMatchObject({
+          status: "pending",
+          spec: "Build A carefully",
+          notes: "unit test failed in foo.test.ts",
+          launchCount: 1,
+        });
+        const retryBrief = yield* getPlanBrief(ROOT, "a", planId);
+        expect(retryBrief.brief).toContain("### spec\nBuild A carefully");
+        expect(retryBrief.brief).toContain(
+          "### notes (last outcome)\nunit test failed in foo.test.ts",
+        );
+
+        // Spec is disallowed while done.
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "c",
+          status: "done",
+          notes: "completed directly",
+        });
+        expect(
+          yield* flipMessage(
+            updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "c", spec: "too late" }),
+          ),
+        ).toContain('while node "c" is done');
+      }).pipe(Effect.provide(env(world)));
     },
   );
 });

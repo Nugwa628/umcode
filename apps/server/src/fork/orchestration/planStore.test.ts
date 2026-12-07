@@ -3303,3 +3303,162 @@ it.effect("migrates a populated v14 file to v15 preserving FKs, triggers, and da
     }
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+it.effect(
+  "round-trips decision context/supersedesDecisionId, enforces T-D1/FK/self-check, and separates structural spec from runtime notes",
+  () =>
+    withRawFile((_filename, store, db) =>
+      Effect.gen(function* () {
+        yield* store.putMode("root-v16", { enabled: true, source: "owner" }, null);
+        yield* store.putMode("root-v16-other", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_v16",
+          rootThreadId: "root-v16",
+          title: "V16 Features",
+          createdBy: "root-v16",
+          nodes: [
+            { nodeId: "a", title: "Node A", kind: "build", spec: "initial spec", notes: null },
+            { nodeId: "b", title: "Node B", kind: "build", spec: "spec B" },
+          ],
+        });
+        yield* store.plans.init({
+          planId: "plan_v16_other",
+          rootThreadId: "root-v16-other",
+          title: "Other Plan",
+          createdBy: "root-v16-other",
+        });
+
+        const d1 = yield* store.plans.addDecision("plan_v16", {
+          nodeId: "decision-d1",
+          title: "D1",
+          question: "q".repeat(PLAN_LIMITS.maxDecisionQuestion),
+          context: "c".repeat(PLAN_LIMITS.maxDecisionContext),
+          createdBy: "root-v16",
+        });
+        expect(d1.decision.context).toBe("c".repeat(PLAN_LIMITS.maxDecisionContext));
+        expect(d1.decision.supersedesDecisionId).toBeNull();
+
+        const d2 = yield* store.plans.addDecision("plan_v16", {
+          nodeId: "decision-d2",
+          title: "D2",
+          question: "Follow-up?",
+          context: "Narrowing D1",
+          supersedesDecisionId: d1.decision.decisionId,
+          createdBy: "root-v16",
+        });
+        expect(d2.decision.context).toBe("Narrowing D1");
+        expect(d2.decision.supersedesDecisionId).toBe(d1.decision.decisionId);
+
+        const view = yield* store.plans.getPlanView("root-v16");
+        const decoded = yield* decodePlanView(view);
+        expect(
+          decoded.decisions.find((d) => d.decisionId === d1.decision.decisionId),
+        ).toMatchObject({
+          context: "c".repeat(PLAN_LIMITS.maxDecisionContext),
+          supersedesDecisionId: null,
+        });
+        expect(
+          decoded.decisions.find((d) => d.decisionId === d2.decision.decisionId),
+        ).toMatchObject({
+          context: "Narrowing D1",
+          supersedesDecisionId: d1.decision.decisionId,
+        });
+        const viewA = decoded.nodes.find((n) => n.nodeId === "a")!;
+        expect("spec" in viewA).toBe(false);
+
+        expectSqlFailure(
+          db,
+          `UPDATE fork_orch_plan_decisions SET context = 'mutated' WHERE plan_id = 'plan_v16' AND decision_id = 'D2'`,
+          "T-D1",
+        );
+        expectSqlFailure(
+          db,
+          `UPDATE fork_orch_plan_decisions SET supersedes_decision_id = NULL WHERE plan_id = 'plan_v16' AND decision_id = 'D2'`,
+          "T-D1",
+        );
+        expectSqlFailure(
+          db,
+          `UPDATE fork_orch_plan_decisions SET supersedes_decision_id = 'D2' WHERE plan_id = 'plan_v16' AND decision_id = 'D1'`,
+          "T-D1",
+        );
+
+        db.exec(
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at)
+            VALUES ('plan_v16', 'decision-self', 'Self', 'decision', 'pending', 9, 1, 'x', 'x')`,
+        );
+        expectSqlFailure(
+          db,
+          `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at, supersedes_decision_id)
+            VALUES ('plan_v16', 'D9', 'decision-self', 'Self?', 'pending', 'root-v16', 1, 'x', 'x', 'D9')`,
+          "CHECK constraint failed",
+        );
+        expectSqlFailure(
+          db,
+          `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at, supersedes_decision_id)
+            VALUES ('plan_v16', 'D9', 'decision-self', 'Missing?', 'pending', 'root-v16', 1, 'x', 'x', 'D99')`,
+          "FOREIGN KEY constraint failed",
+        );
+        db.exec(
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at)
+            VALUES ('plan_v16_other', 'decision-cross', 'Cross', 'decision', 'pending', 0, 1, 'x', 'x')`,
+        );
+        expectSqlFailure(
+          db,
+          `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at, supersedes_decision_id)
+            VALUES ('plan_v16_other', 'D1', 'decision-cross', 'Cross?', 'pending', 'root-v16-other', 1, 'x', 'x', 'D2')`,
+          "FOREIGN KEY constraint failed",
+        );
+
+        // Notes updates are non-structural; spec updates bump structuralRevision.
+        const beforeNotes = (yield* store.plans.get("plan_v16"))!;
+        yield* store.plans.updateNode("plan_v16", "a", { notes: "runtime progress" });
+        const afterNotes = (yield* store.plans.get("plan_v16"))!;
+        expect(afterNotes.structuralRevision).toBe(beforeNotes.structuralRevision);
+        expect(yield* store.plans.getNode("plan_v16", "a")).toMatchObject({
+          spec: "initial spec",
+          notes: "runtime progress",
+        });
+
+        yield* store.plans.updateNode("plan_v16", "a", { spec: "revised spec" });
+        const afterSpec = (yield* store.plans.get("plan_v16"))!;
+        expect(afterSpec.structuralRevision).toBe(beforeNotes.structuralRevision + 1);
+        expect(yield* store.plans.getNode("plan_v16", "a")).toMatchObject({
+          spec: "revised spec",
+          notes: "runtime progress",
+        });
+
+        // Claim -> fail -> retry with notes does not bump structuralRevision and preserves spec.
+        yield* store.plans.claimNode("plan_v16", "a", claimInput("la_v16_a"));
+        yield* store.plans.transitionNodeStatus("plan_v16", "a", {
+          status: "failed",
+          notes: "attempt 1 crashed",
+        });
+        yield* store.plans.transitionNodeToPending("plan_v16", "a", {
+          notes: "retrying with fix",
+        });
+        expect((yield* store.plans.get("plan_v16"))!.structuralRevision).toBe(
+          afterSpec.structuralRevision,
+        );
+        expect(yield* store.plans.getNode("plan_v16", "a")).toMatchObject({
+          spec: "revised spec",
+          notes: "retrying with fix",
+        });
+
+        // T-N8 freezes spec on done nodes while keeping notes editable.
+        yield* store.plans.transitionNodeStatus("plan_v16", "b", {
+          status: "done",
+          doneVia: "direct",
+          notes: "done B",
+        });
+        expectSqlFailure(
+          db,
+          `UPDATE fork_orch_plan_nodes SET spec = 'altered' WHERE plan_id = 'plan_v16' AND node_id = 'b'`,
+          "T-N8",
+        );
+        const doneWithNotes = yield* store.plans.updateNode("plan_v16", "b", {
+          notes: "post-done note",
+        });
+        expect(doneWithNotes).toMatchObject({ spec: "spec B", notes: "post-done note" });
+      }),
+    ),
+);

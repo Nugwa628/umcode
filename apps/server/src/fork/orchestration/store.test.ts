@@ -12,7 +12,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { DEFAULT_ROLE_GUIDELINES } from "./roles/catalog.ts";
-import { buildPlanView, PLAN_MIGRATION } from "./planStore.ts";
+import { buildPlanView, PLAN_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
 import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView } from "./planWire.ts";
 import {
   V10_DROP_STATEMENTS,
@@ -65,7 +65,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 15 and reopens it", () =>
+it.effect("migrates a fresh file to version 16 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -81,7 +81,7 @@ it.effect("migrates a fresh file to version 15 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(15);
+    expect(KNOWN_VERSION).toBe(16);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -1930,4 +1930,270 @@ it.effect("migrates a v14 file to v15, widening produces/consumes CHECK and drop
       ),
     ).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "migrates a populated v15 file to v16, rebuilding decisions and backfilling node spec across active and archived plans",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+
+      const ddl = (migration: ReadonlyArray<string>, prefix: string) => {
+        const found = migration.find((statement) => statement.startsWith(prefix));
+        if (found === undefined) throw new Error(`Missing DDL ${prefix}`);
+        return found;
+      };
+      const crossTriggers = [
+        "fork_orch_plans_tp4",
+        "fork_orch_plan_nodes_tn4",
+        "fork_orch_plan_edges_te1",
+        "fork_orch_plan_edges_te4_ins",
+        "fork_orch_plan_edges_te4_del",
+        "fork_orch_plan_findings_tf5",
+      ];
+      execRaw(
+        filename,
+        "PRAGMA foreign_keys = OFF",
+        ...crossTriggers.map((name) => `DROP TRIGGER IF EXISTS ${name}`),
+        "DROP TABLE fork_orch_plan_decisions",
+        ddl(PLAN_MIGRATION, "CREATE TABLE fork_orch_plan_decisions "),
+        ddl(PLAN_MIGRATION, "CREATE INDEX fork_orch_plan_decisions_pending "),
+        ddl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td1 "),
+        ddl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td2 "),
+        ddl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td3 "),
+        ddl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td4 "),
+        ddl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td5 "),
+        ddl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_ins "),
+        ddl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_upd "),
+        ddl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_del "),
+        ...crossTriggers.map((name) => ddl(PLAN_MIGRATION, `CREATE TRIGGER ${name} `)),
+        "DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn8",
+        "ALTER TABLE fork_orch_plan_nodes DROP COLUMN spec",
+        ddl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn8 "),
+        "PRAGMA user_version = 15",
+        "PRAGMA foreign_keys = ON",
+      );
+
+      const v15Db = new NodeSqlite.DatabaseSync(filename);
+      try {
+        v15Db.exec("PRAGMA foreign_keys = ON");
+        for (const root of ["root-v16-act", "root-v16-arch"]) {
+          v15Db.exec(
+            `INSERT INTO fork_orch_modes (thread_id, enabled, source, revision, updated_at)
+              VALUES ('${root}', 1, 'owner', 1, 'x')`,
+          );
+        }
+        v15Db.exec(
+          `INSERT INTO fork_orch_plans (plan_id, root_thread_id, title, state, next_decision, revision, created_by, created_at, updated_at)
+            VALUES ('plan_v16_act', 'root-v16-act', 'Active', 'active', 2, 1, 'root-v16-act', 'x', 'x')`,
+        );
+        v15Db.exec(
+          `INSERT INTO fork_orch_plans (plan_id, root_thread_id, title, state, revision, created_by, created_at, updated_at)
+            VALUES ('plan_v16_arch', 'root-v16-arch', 'Archived', 'active', 1, 'root-v16-arch', 'x', 'x')`,
+        );
+        const insertNode = (
+          planId: string,
+          nodeId: string,
+          kind: string,
+          notesSql: string,
+          sortKey: number,
+        ) =>
+          v15Db.exec(
+            `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, notes, sort_key, revision, created_at, updated_at)
+              VALUES ('${planId}', '${nodeId}', '${nodeId}', '${kind}', 'pending', ${notesSql}, ${sortKey}, 1, 'x', 'x')`,
+          );
+        insertNode("plan_v16_act", "n-pend", "build", "'pending spec'", 0);
+        insertNode("plan_v16_act", "n-run0", "build", "'unlaunched running spec'", 1);
+        v15Db.exec(
+          `UPDATE fork_orch_plan_nodes SET status = 'running', launch_attempt_id = 'la_run0', claimed_at = 'x'
+            WHERE plan_id = 'plan_v16_act' AND node_id = 'n-run0'`,
+        );
+        insertNode("plan_v16_act", "n-pend-launched", "build", "'after retry'", 2);
+        v15Db.exec(
+          `UPDATE fork_orch_plan_nodes SET launch_count = 1
+            WHERE plan_id = 'plan_v16_act' AND node_id = 'n-pend-launched'`,
+        );
+        insertNode("plan_v16_act", "n-run1", "build", "'launched running note'", 3);
+        v15Db.exec(
+          `UPDATE fork_orch_plan_nodes SET status = 'running', launch_attempt_id = 'la_run1', launch_count = 1, claimed_at = 'x'
+            WHERE plan_id = 'plan_v16_act' AND node_id = 'n-run1'`,
+        );
+        insertNode("plan_v16_act", "n-fail", "build", "'failed note'", 4);
+        v15Db.exec(
+          `UPDATE fork_orch_plan_nodes SET status = 'failed', launch_count = 1
+            WHERE plan_id = 'plan_v16_act' AND node_id = 'n-fail'`,
+        );
+        insertNode("plan_v16_act", "n-block", "build", "'blocked note'", 5);
+        v15Db.exec(
+          `UPDATE fork_orch_plan_nodes SET status = 'blocked'
+            WHERE plan_id = 'plan_v16_act' AND node_id = 'n-block'`,
+        );
+        insertNode("plan_v16_act", "n-done", "build", "'done evidence'", 6);
+        v15Db.exec(
+          `UPDATE fork_orch_plan_nodes SET status = 'done', done_via = 'direct', finished_at = 'x'
+            WHERE plan_id = 'plan_v16_act' AND node_id = 'n-done'`,
+        );
+        insertNode("plan_v16_act", "n-null", "build", "NULL", 7);
+        insertNode("plan_v16_act", "decision-d1", "decision", "NULL", 8);
+        v15Db.exec(
+          `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at)
+            VALUES ('plan_v16_act', 'D1', 'decision-d1', 'Existing v15 decision?', 'pending', 'root-v16-act', 1, 'x', 'x')`,
+        );
+
+        insertNode("plan_v16_arch", "a-pend", "build", "'archived pending spec'", 0);
+        insertNode("plan_v16_arch", "a-done", "build", "'archived done note'", 1);
+        v15Db.exec(
+          `UPDATE fork_orch_plan_nodes SET status = 'done', done_via = 'direct', finished_at = 'x'
+            WHERE plan_id = 'plan_v16_arch' AND node_id = 'a-done'`,
+        );
+        v15Db.exec(
+          `UPDATE fork_orch_plans SET state = 'archived', archive_reason = 'owner_archive', archived_at = 'x'
+            WHERE plan_id = 'plan_v16_arch'`,
+        );
+        v15Db.exec("BEGIN");
+        try {
+          v15Db.exec(
+            `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at)
+              VALUES ('plan_v16_act', 'dec-too-long', 'D', 'decision', 'pending', 9, 1, 'x', 'x')`,
+          );
+          expect(() =>
+            v15Db.exec(
+              `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at)
+                VALUES ('plan_v16_act', 'D9', 'dec-too-long', '${"q".repeat(800)}', 'pending', 'root-v16-act', 1, 'x', 'x')`,
+            ),
+          ).toThrow("CHECK constraint failed");
+        } finally {
+          v15Db.exec("ROLLBACK");
+        }
+      } finally {
+        v15Db.close();
+      }
+
+      const escapedOptions = Array.from({ length: PLAN_LIMITS.maxDecisionOptions }, (_, idx) => ({
+        id: `opt-${idx}-${"a".repeat(PLAN_LIMITS.maxDecisionOptionId - 6)}`,
+        label: "\u001f".repeat(PLAN_LIMITS.maxDecisionOptionLabel),
+      }));
+      expect(JSON.stringify(escapedOptions).length).toBeGreaterThan(3200);
+      expect(JSON.stringify(escapedOptions).length).toBeLessThanOrEqual(6400);
+
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const actNodes = yield* store.plans.listNodes("plan_v16_act");
+        const byId = new Map(actNodes.map((node) => [node.nodeId, node]));
+        expect(byId.get("n-pend")).toMatchObject({ spec: "pending spec", notes: null });
+        expect(byId.get("n-run0")).toMatchObject({ spec: "unlaunched running spec", notes: null });
+        expect(byId.get("n-pend-launched")).toMatchObject({
+          spec: "after retry",
+          notes: "after retry",
+        });
+        expect(byId.get("n-run1")).toMatchObject({
+          spec: "launched running note",
+          notes: "launched running note",
+        });
+        expect(byId.get("n-fail")).toMatchObject({ spec: "failed note", notes: "failed note" });
+        expect(byId.get("n-block")).toMatchObject({ spec: "blocked note", notes: "blocked note" });
+        expect(byId.get("n-done")).toMatchObject({ spec: "done evidence", notes: "done evidence" });
+        expect(byId.get("n-null")).toMatchObject({ spec: null, notes: null });
+
+        const archNodes = yield* store.plans.listNodes("plan_v16_arch");
+        const archById = new Map(archNodes.map((node) => [node.nodeId, node]));
+        expect(archById.get("a-pend")).toMatchObject({
+          spec: "archived pending spec",
+          notes: null,
+        });
+        expect(archById.get("a-done")).toMatchObject({
+          spec: "archived done note",
+          notes: "archived done note",
+        });
+
+        const existingDec = yield* store.plans.getDecision("plan_v16_act", "D1");
+        expect(existingDec).toMatchObject({
+          decisionId: "D1",
+          question: "Existing v15 decision?",
+          context: null,
+          supersedesDecisionId: null,
+        });
+
+        const created = yield* store.plans.addDecision("plan_v16_act", {
+          nodeId: "decision-d2",
+          title: "Follow-up",
+          question: "q".repeat(800),
+          context: "c".repeat(1200),
+          supersedesDecisionId: "D1",
+          options: escapedOptions,
+          createdBy: "root-v16-act",
+        });
+        expect(created.decision).toMatchObject({
+          decisionId: "D2",
+          question: "q".repeat(800),
+          context: "c".repeat(1200),
+          supersedesDecisionId: "D1",
+          options: escapedOptions,
+        });
+      }).pipe(Effect.provide(layerFile(filename)));
+
+      const postDb = new NodeSqlite.DatabaseSync(filename);
+      try {
+        postDb.exec("PRAGMA foreign_keys = ON");
+        expect(postDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(
+          (postDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+        ).toBe(KNOWN_VERSION);
+        expect(
+          postDb
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'fork_orch_plan_decisions_td6'",
+            )
+            .all(),
+        ).toEqual([]);
+        expect(() =>
+          postDb.exec(
+            `UPDATE fork_orch_plan_nodes SET spec = 'mutated' WHERE plan_id = 'plan_v16_act' AND node_id = 'n-done'`,
+          ),
+        ).toThrow("T-N8");
+        postDb.exec(
+          `UPDATE fork_orch_plan_nodes SET notes = 'post-done runtime note' WHERE plan_id = 'plan_v16_act' AND node_id = 'n-done'`,
+        );
+        expect(() =>
+          postDb.exec(
+            `UPDATE fork_orch_plan_nodes SET notes = 'blocked' WHERE plan_id = 'plan_v16_arch' AND node_id = 'a-pend'`,
+          ),
+        ).toThrow("T-C1");
+        expect(() =>
+          postDb.exec(
+            `UPDATE fork_orch_plan_decisions SET context = 'changed' WHERE plan_id = 'plan_v16_act' AND decision_id = 'D2'`,
+          ),
+        ).toThrow("T-D1");
+        expect(() =>
+          postDb.exec(
+            `UPDATE fork_orch_plan_decisions SET supersedes_decision_id = NULL WHERE plan_id = 'plan_v16_act' AND decision_id = 'D2'`,
+          ),
+        ).toThrow("T-D1");
+        postDb.exec(
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at)
+            VALUES ('plan_v16_act', 'decision-bad', 'Bad', 'decision', 'pending', 20, 1, 'x', 'x')`,
+        );
+        expect(() =>
+          postDb.exec(
+            `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at, supersedes_decision_id)
+              VALUES ('plan_v16_act', 'D3', 'decision-bad', 'Self?', 'pending', 'root-v16-act', 1, 'x', 'x', 'D3')`,
+          ),
+        ).toThrow("CHECK constraint failed");
+        expect(() =>
+          postDb.exec(
+            `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at, supersedes_decision_id)
+              VALUES ('plan_v16_act', 'D3', 'decision-bad', 'Missing?', 'pending', 'root-v16-act', 1, 'x', 'x', 'D99')`,
+          ),
+        ).toThrow("FOREIGN KEY constraint failed");
+        expect(() =>
+          postDb.exec(
+            `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at, context)
+              VALUES ('plan_v16_act', 'D3', 'decision-bad', 'Long ctx?', 'pending', 'root-v16-act', 1, 'x', 'x', '${"c".repeat(1201)}')`,
+          ),
+        ).toThrow("CHECK constraint failed");
+      } finally {
+        postDb.close();
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

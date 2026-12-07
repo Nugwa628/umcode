@@ -514,6 +514,19 @@ const canonicalizeNodePatterns = (
   return Effect.succeed(canonical.patterns);
 };
 
+const normalizeNodeSpec = (
+  raw: string | null | undefined,
+): Effect.Effect<string | null | undefined, PlanInvalid> => {
+  if (raw === undefined) return Effect.undefined;
+  if (raw === null) return Effect.succeed(null);
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return Effect.succeed(null);
+  if (trimmed.length > PLAN_LIMITS.maxNodeSpecStored) {
+    return failInvalid(`Node spec must be at most ${PLAN_LIMITS.maxNodeSpecStored} characters.`);
+  }
+  return Effect.succeed(trimmed);
+};
+
 const validatePolicyInput = (policy: Policy): Effect.Effect<Policy, PlanInvalid> => {
   if (policy.rules.length > PLAN_LIMITS.maxPolicyRules) {
     return failInvalid(`Policy allows at most ${PLAN_LIMITS.maxPolicyRules} rules.`);
@@ -1609,6 +1622,7 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
     readonly consumes: ReadonlyArray<string>;
     readonly artifactPath: string | null;
     readonly notes: string | null;
+    readonly spec: string | null;
     readonly sortKey: number;
     readonly dependsOn: ReadonlyArray<string>;
     readonly reviewSlot: string | null;
@@ -1644,6 +1658,7 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
     }
     const produces = yield* canonicalizeInterfaces(item.produces, "produces");
     const consumes = yield* canonicalizeInterfaces(item.consumes, "consumes");
+    const spec = (yield* normalizeNodeSpec(item.spec)) ?? null;
     const deps = [...new Set(item.dependsOn ?? [])].toSorted(compareUtf8);
     if (deps.length > PLAN_LIMITS.maxDependsOnPerNode) {
       return yield* failInvalid(
@@ -1666,6 +1681,7 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
       consumes,
       artifactPath: item.artifactPath ?? null,
       notes: item.notes ?? null,
+      spec,
       sortKey: item.sortKey ?? i,
       dependsOn: deps,
       reviewSlot: item.reviewSlot ?? null,
@@ -1820,6 +1836,7 @@ export const addPlanNode = Effect.fn("OrchPlan.addPlanNode")(function* (args: Pl
   const ownedFiles = yield* canonicalizeNodePatterns(args.node.kind, args.node.ownedFiles);
   const produces = yield* canonicalizeInterfaces(args.node.produces, "produces");
   const consumes = yield* canonicalizeInterfaces(args.node.consumes, "consumes");
+  const spec = (yield* normalizeNodeSpec(args.node.spec)) ?? null;
   const deps = [...new Set(args.node.dependsOn ?? [])].toSorted(compareUtf8);
   if (deps.length > PLAN_LIMITS.maxDependsOnPerNode) {
     return yield* failInvalid(`dependsOn exceeds ${PLAN_LIMITS.maxDependsOnPerNode} items.`);
@@ -1895,6 +1912,7 @@ export const addPlanNode = Effect.fn("OrchPlan.addPlanNode")(function* (args: Pl
           consumes,
           artifactPath: args.node.artifactPath,
           notes: args.node.notes,
+          spec,
           sortKey: args.node.sortKey,
           reviewSlot: args.node.reviewSlot ?? null,
         });
@@ -1927,6 +1945,7 @@ export interface PlanUpdateNodeArgs {
   readonly allowEmpty?: boolean | undefined;
   readonly artifactPath?: string | null | undefined;
   readonly notes?: string | null | undefined;
+  readonly spec?: string | null | undefined;
   readonly sortKey?: number | undefined;
   readonly threadId?: string | undefined;
   readonly baseRef?: string | undefined;
@@ -1992,6 +2011,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
     args.consumes === undefined
       ? undefined
       : yield* canonicalizeInterfaces(args.consumes, "consumes");
+  const normalizedSpec = yield* normalizeNodeSpec(args.spec);
   const normalizedDeps =
     args.dependsOn === undefined ? undefined : [...new Set(args.dependsOn)].toSorted(compareUtf8);
   if (normalizedDeps !== undefined) {
@@ -2329,7 +2349,8 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             normalizedOwned !== undefined ||
             normalizedProduces !== undefined ||
             normalizedConsumes !== undefined ||
-            args.allowEmpty !== undefined
+            args.allowEmpty !== undefined ||
+            args.spec !== undefined
           ) {
             return yield* failInvalid("Decision node topology fields cannot be modified.");
           }
@@ -2342,6 +2363,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           normalizedProduces !== undefined ||
           normalizedConsumes !== undefined ||
           args.allowEmpty !== undefined ||
+          args.spec !== undefined ||
           args.sortKey !== undefined;
 
         if (topologyChanged && (node.status === "running" || node.status === "done")) {
@@ -2419,6 +2441,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           args.allowEmpty !== undefined ||
           args.artifactPath !== undefined ||
           (args.notes !== undefined && args.status === undefined) ||
+          normalizedSpec !== undefined ||
           args.sortKey !== undefined ||
           args.reviewSlot !== undefined;
 
@@ -2437,6 +2460,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             ...(normalizedConsumes === undefined ? {} : { consumes: normalizedConsumes }),
             ...(args.artifactPath === undefined ? {} : { artifactPath: args.artifactPath }),
             ...(args.notes !== undefined && args.status === undefined ? { notes: args.notes } : {}),
+            ...(normalizedSpec === undefined ? {} : { spec: normalizedSpec }),
             ...(args.sortKey === undefined ? {} : { sortKey: args.sortKey }),
             ...(args.reviewSlot === undefined ? {} : { reviewSlot: args.reviewSlot }),
             ...guard,
@@ -3116,6 +3140,8 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
   readonly planId?: string | undefined;
   readonly expectedRevision?: number | undefined;
   readonly question: string;
+  readonly context?: string | undefined;
+  readonly supersedesDecisionId?: string | undefined;
   readonly options?: ReadonlyArray<DecisionOption> | undefined;
   readonly linkedFindingIds?: ReadonlyArray<string> | undefined;
   readonly nodeId?: string | undefined;
@@ -3129,6 +3155,14 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
   if (question.length === 0 || question.length > PLAN_LIMITS.maxDecisionQuestion) {
     return yield* failInvalid(
       `Decision question must be 1..${PLAN_LIMITS.maxDecisionQuestion} characters.`,
+    );
+  }
+  const trimmedContext = args.context?.trim();
+  const context =
+    trimmedContext === undefined || trimmedContext.length === 0 ? null : trimmedContext;
+  if (context !== null && context.length > PLAN_LIMITS.maxDecisionContext) {
+    return yield* failInvalid(
+      `Decision context must be at most ${PLAN_LIMITS.maxDecisionContext} characters.`,
     );
   }
   const gates = [...new Set(args.gates ?? [])].toSorted(compareUtf8);
@@ -3167,6 +3201,14 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
         if (pendingCount >= PLAN_LIMITS.maxPendingDecisionsAgent) {
           return yield* failInvalid(
             `${PLAN_LIMITS.maxPendingDecisionsAgent} owner decisions are already pending.`,
+          );
+        }
+        if (
+          args.supersedesDecisionId !== undefined &&
+          !snap.decisions.some((d) => d.decisionId === args.supersedesDecisionId)
+        ) {
+          return yield* failInvalid(
+            `Superseded decision "${args.supersedesDecisionId}" does not exist in this plan.`,
           );
         }
 
@@ -3293,6 +3335,8 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
           nodeId,
           title,
           question,
+          context,
+          supersedesDecisionId: args.supersedesDecisionId ?? null,
           options,
           linkedFindingIds,
           dependsOn: deps,
@@ -3558,6 +3602,8 @@ const renderBriefFromSnapshot = (
       attestedSha: n.attestedSha,
       artifactPath: n.artifactPath,
       notes: n.notes,
+      spec: n.spec,
+      launchCount: n.launchCount,
       sortKey: n.sortKey,
     })),
     edges: snap.edges.map((e) => ({ nodeId: e.nodeId, dependsOn: e.dependsOn })),

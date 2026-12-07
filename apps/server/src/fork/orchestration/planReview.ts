@@ -267,6 +267,7 @@ const fullNodesOf = (snap: PlanSnapshot) => {
     allowEmpty: node.allowEmpty,
     artifactPath: node.artifactPath,
     notes: node.notes,
+    spec: node.spec,
     doneVia: node.doneVia,
     attestedSha: node.attestedSha,
     reviewSlot: node.reviewSlot,
@@ -300,6 +301,8 @@ const fullMetaOf = (snap: PlanSnapshot) => ({
         decision.answer === null
           ? null
           : truncateCodeUnits(decision.answer, PLAN_LIMITS.maxDecisionAnswerView),
+      context: decision.context,
+      supersedesDecisionId: decision.supersedesDecisionId,
     })),
   openFindings: snap.findings
     .filter((finding) => finding.status === "open" || finding.status === "assigned")

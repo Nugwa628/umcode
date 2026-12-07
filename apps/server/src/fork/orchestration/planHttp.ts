@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- deterministic SHA-256 compaction for long creator thread IDs in batch outbox keys.
+import * as NodeCrypto from "node:crypto";
+
 import { AuthOrchestrationOperateScope, ThreadId } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import type * as Context from "effect/Context";
@@ -35,11 +38,14 @@ import {
   PLAN_LIMITS,
   ReopenDecisionRequest,
   ResolveDecisionRequest,
+  ResolveDecisionsBatchRequest,
   SetPlanReviewRequest,
   type ArchivePlanResponse,
   type DecisionAnswerInput,
   type ReopenDecisionResponse,
   type ResolveDecisionResponse,
+  type ResolveDecisionsBatchItem,
+  type ResolveDecisionsBatchResponse,
   type SetPlanReviewResponse,
 } from "./planWire.ts";
 import { ownerSetPlanReview } from "./planReview.ts";
@@ -47,7 +53,9 @@ import { OrchStore, type OutboxRow } from "./store.ts";
 import { ORCH_ROUTE, type OrchErrorResponse } from "./wire.ts";
 
 const BODY_LIMIT_BYTES = 16 * 1024;
+const BATCH_BODY_LIMIT_BYTES = 128 * 1024;
 const OUTBOX_TEXT_MAX_CHARS = 6_000;
+const OUTBOX_CREATOR_KEY_MAX_CHARS = 200;
 const NO_STORE = { "cache-control": "no-store" };
 
 const OWNER_PROOF_BRAND: unique symbol = Symbol("OwnerProof");
@@ -86,6 +94,7 @@ const fail = (
 
 type PlanOk =
   | ResolveDecisionResponse
+  | ResolveDecisionsBatchResponse
   | ReopenDecisionResponse
   | ArchivePlanResponse
   | SetPlanReviewResponse;
@@ -133,7 +142,9 @@ const pathParam = Effect.fn("orchestration.planHttp.pathParam")(function* (name:
   });
 });
 
-const readBody = Effect.fn("orchestration.planHttp.readBody")(function* () {
+const readBody = Effect.fn("orchestration.planHttp.readBody")(function* (
+  limitBytes: number = BODY_LIMIT_BYTES,
+) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (!/^application\/json\s*(;|$)/i.test(request.headers["content-type"] ?? "")) {
     return yield* Effect.fail(
@@ -141,11 +152,11 @@ const readBody = Effect.fn("orchestration.planHttp.readBody")(function* () {
     );
   }
   const tooLarge = fail(413, "too_large", "The request body is too large.");
-  if (Number(request.headers["content-length"] ?? "0") > BODY_LIMIT_BYTES) {
+  if (Number(request.headers["content-length"] ?? "0") > limitBytes) {
     return yield* Effect.fail(tooLarge);
   }
   return yield* request.json.pipe(
-    Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(BODY_LIMIT_BYTES)),
+    Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(limitBytes)),
     Effect.mapError((error) =>
       error.reason._tag === "RequestParseError" && error.reason.reason === "BodyTooLarge"
         ? tooLarge
@@ -154,9 +165,12 @@ const readBody = Effect.fn("orchestration.planHttp.readBody")(function* () {
   );
 });
 
-const decodedBody = <S extends Schema.Top & { readonly DecodingServices: never }>(schema: S) => {
+const decodedBody = <S extends Schema.Top & { readonly DecodingServices: never }>(
+  schema: S,
+  limitBytes: number = BODY_LIMIT_BYTES,
+) => {
   const decode = Schema.decodeUnknownEffect(schema);
-  return readBody().pipe(
+  return readBody(limitBytes).pipe(
     Effect.flatMap((raw) =>
       decode(raw).pipe(
         Effect.mapError(() => fail(400, "bad_request", "The body does not match the request.")),
@@ -215,6 +229,56 @@ const guarded =
       Effect.catch((response) => Effect.succeed(response)),
     );
 
+interface ResolvedBatchEntry {
+  readonly decision: PlanDecisionRow;
+  readonly answer: string;
+  readonly deferredFindingIds: ReadonlyArray<string>;
+}
+
+const formatValidatedDecisionAnswer = (
+  decision: PlanDecisionRow,
+  answer: DecisionAnswerInput,
+):
+  | { readonly ok: true; readonly answerText: string; readonly optionId: string | null }
+  | { readonly ok: false; readonly message: string } => {
+  if (answer.kind === "option") {
+    const selectedOptionId = answer.optionId;
+    const matched = decision.options.find((o) => o.id === selectedOptionId);
+    if (matched === undefined) {
+      return { ok: false, message: `Unknown option "${selectedOptionId}".` };
+    }
+    const noteTrimmed = answer.note?.trim() ?? "";
+    return {
+      ok: true,
+      optionId: matched.id,
+      answerText: truncateCodeUnits(
+        noteTrimmed.length > 0
+          ? `${matched.label} (${matched.id}): ${noteTrimmed}`
+          : `${matched.label} (${matched.id})`,
+        PLAN_LIMITS.maxDecisionAnswerStored,
+      ),
+    };
+  }
+  if (answer.note !== undefined) {
+    return { ok: false, message: "Custom answers cannot include a separate note." };
+  }
+  const trimmed = answer.text.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, message: "Custom answer text must not be blank." };
+  }
+  return {
+    ok: true,
+    optionId: null,
+    answerText: truncateCodeUnits(trimmed, PLAN_LIMITS.maxDecisionAnswerStored),
+  };
+};
+
+const encodeOutboxCreatorKey = (creatorId: string): string => {
+  const encoded = encodeURIComponent(creatorId);
+  if (encoded.length <= OUTBOX_CREATOR_KEY_MAX_CHARS) return encoded;
+  return `sha256:${NodeCrypto.createHash("sha256").update(creatorId).digest("hex").slice(0, 32)}`;
+};
+
 const formatDecisionOutboxText = (input: {
   readonly planId: string;
   readonly decision: PlanDecisionRow;
@@ -235,6 +299,61 @@ const formatDecisionOutboxText = (input: {
   }
   return truncateCodeUnits(lines.join("\n"), OUTBOX_TEXT_MAX_CHARS);
 };
+
+const formatBatchDecisionTitle = (entries: ReadonlyArray<ResolvedBatchEntry>): string =>
+  entries.map((entry) => `${entry.decision.decisionId}:${entry.decision.revision}`).join(",");
+
+const formatBatchDecisionOutboxText = (input: {
+  readonly planId: string;
+  readonly entries: ReadonlyArray<ResolvedBatchEntry>;
+  readonly newlyReady: ReadonlyArray<string>;
+}): string => {
+  if (input.entries.length === 1) {
+    const only = input.entries[0]!;
+    return formatDecisionOutboxText({
+      planId: input.planId,
+      decision: only.decision,
+      answer: only.answer,
+      deferredFindingIds: only.deferredFindingIds,
+      newlyReady: input.newlyReady,
+    });
+  }
+  const ids = input.entries.map((entry) => entry.decision.decisionId).join(", ");
+  const lines: Array<string> = [
+    `[Umcode Plan Decisions resolved in ${input.planId} (${input.entries.length}): ${ids}]`,
+  ];
+  for (const entry of input.entries) {
+    lines.push(
+      `${entry.decision.decisionId}: ${entry.decision.question}`,
+      `Owner answer: ${entry.answer}`,
+    );
+    if (entry.deferredFindingIds.length > 0) {
+      lines.push(`Owner-deferred findings: ${entry.deferredFindingIds.join(", ")}`);
+    }
+  }
+  if (input.newlyReady.length > 0) {
+    lines.push(`Newly ready nodes: ${input.newlyReady.join(", ")}`);
+  }
+  return truncateCodeUnits(lines.join("\n"), OUTBOX_TEXT_MAX_CHARS);
+};
+
+const deliverDecisionOutbox = Effect.fn("OrchPlan.deliverDecisionOutbox")(function* (
+  store: OrchStore["Service"],
+  outboxRows: ReadonlyArray<OutboxRow>,
+  deliverMode?: "fork" | "skip",
+) {
+  if (deliverMode === "skip") return;
+  const threadsOpt = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+  if (Option.isNone(threadsOpt)) return;
+  for (const row of outboxRows) {
+    yield* deliver(row).pipe(
+      Effect.provideService(OrchStore, store),
+      Effect.provideService(ThreadManagementService.ThreadManagementService, threadsOpt.value),
+      Effect.ignore,
+      Effect.forkDetach,
+    );
+  }
+});
 
 const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function* (
   proof: OwnerProof,
@@ -271,33 +390,11 @@ const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function
           }
 
           const beforeSnap = (yield* store.plans.getSnapshot(plan.planId))!;
-
-          let answerText: string;
-          let optionId: string | null = null;
-          if (input.answer.kind === "option") {
-            const selectedOptionId = input.answer.optionId;
-            const matched = decision.options.find((o) => o.id === selectedOptionId);
-            if (matched === undefined) {
-              return yield* failInvalid(`Unknown option "${selectedOptionId}".`);
-            }
-            optionId = matched.id;
-            const noteTrimmed = input.answer.note?.trim() ?? "";
-            answerText = truncateCodeUnits(
-              noteTrimmed.length > 0
-                ? `${matched.label} (${matched.id}): ${noteTrimmed}`
-                : `${matched.label} (${matched.id})`,
-              PLAN_LIMITS.maxDecisionAnswerStored,
-            );
-          } else {
-            if (input.answer.note !== undefined) {
-              return yield* failInvalid("Custom answers cannot include a separate note.");
-            }
-            const trimmed = input.answer.text.trim();
-            if (trimmed.length === 0) {
-              return yield* failInvalid("Custom answer text must not be blank.");
-            }
-            answerText = truncateCodeUnits(trimmed, PLAN_LIMITS.maxDecisionAnswerStored);
+          const parsedAnswer = formatValidatedDecisionAnswer(decision, input.answer);
+          if (!parsedAnswer.ok) {
+            return yield* failInvalid(parsedAnswer.message);
           }
+          const { answerText, optionId } = parsedAnswer;
 
           const beforeGate = validatePlanGate1(
             toGateNodes(beforeSnap.nodes),
@@ -407,20 +504,232 @@ const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function
   );
 
   publishPlanAndDecisions(input.rootThreadId);
+  yield* deliverDecisionOutbox(store, committed.outboxRows, input.deliverMode);
 
-  if (input.deliverMode !== "skip") {
-    const threadsOpt = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
-    if (Option.isSome(threadsOpt)) {
-      for (const row of committed.outboxRows) {
-        yield* deliver(row).pipe(
-          Effect.provideService(OrchStore, store),
-          Effect.provideService(ThreadManagementService.ThreadManagementService, threadsOpt.value),
-          Effect.ignore,
-          Effect.forkDetach,
-        );
-      }
-    }
-  }
+  return committed.response;
+});
+
+const ownerResolveDecisionsBatch = Effect.fn("OrchPlan.ownerResolveDecisionsBatch")(function* (
+  proof: OwnerProof,
+  input: {
+    readonly rootThreadId: string;
+    readonly planId: string;
+    readonly items: ReadonlyArray<ResolveDecisionsBatchItem>;
+    readonly deliverMode?: "fork" | "skip" | undefined;
+  },
+): Effect.fn.Return<ResolveDecisionsBatchResponse, PlanError, OrchStore> {
+  const store = yield* OrchStore;
+
+  const committed = yield* store.withThreadLock(
+    input.rootThreadId,
+    store.withPlanLock(
+      input.rootThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          const { plan } = yield* requireLiveRootAndPlan(store, input.rootThreadId, input.planId);
+          if (input.items.length < 1 || input.items.length > PLAN_LIMITS.maxDecisions) {
+            return yield* failInvalid(
+              `Batch resolve requires between 1 and ${PLAN_LIMITS.maxDecisions} decisions.`,
+            );
+          }
+          const seenDecisionIds = new Set<string>();
+          for (const item of input.items) {
+            if (seenDecisionIds.has(item.decisionId)) {
+              return yield* failInvalid(`Duplicate decision "${item.decisionId}" in batch.`);
+            }
+            seenDecisionIds.add(item.decisionId);
+          }
+
+          const beforeSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+          const decisionsById = new Map(beforeSnap.decisions.map((d) => [d.decisionId, d]));
+          const findingsById = new Map(beforeSnap.findings.map((f) => [f.findingId, f]));
+
+          // Validate every item before mutating any row so failures stay strictly atomic.
+          const validated: Array<{
+            readonly item: ResolveDecisionsBatchItem;
+            readonly decision: PlanDecisionRow;
+            readonly answerText: string;
+            readonly optionId: string | null;
+          }> = [];
+          for (const item of input.items) {
+            const decision = decisionsById.get(item.decisionId);
+            if (decision === undefined) {
+              return yield* failNotFound(`Decision "${item.decisionId}" not found.`);
+            }
+            if (decision.revision !== item.expectedRevision) {
+              return yield* failStale(
+                `Decision "${item.decisionId}" changed since you opened it.`,
+                {
+                  currentRevision: decision.revision,
+                },
+              );
+            }
+            if (decision.status !== "pending") {
+              return yield* failConflict(
+                "already_resolved",
+                `Decision "${item.decisionId}" is already resolved.`,
+              );
+            }
+            const parsedAnswer = formatValidatedDecisionAnswer(decision, item.answer);
+            if (!parsedAnswer.ok) {
+              return yield* failInvalid(parsedAnswer.message);
+            }
+            validated.push({
+              item,
+              decision,
+              answerText: parsedAnswer.answerText,
+              optionId: parsedAnswer.optionId,
+            });
+          }
+
+          const beforeGate = validatePlanGate1(
+            toGateNodes(beforeSnap.nodes),
+            toGateEdges(beforeSnap.edges),
+            toGateFindings(beforeSnap.findings),
+            { ambientFiles: beforeSnap.plan.ambientFiles },
+          );
+          const beforeReady = new Set(
+            readySet(toGateNodes(beforeSnap.nodes), toGateEdges(beforeSnap.edges), beforeGate)
+              .ready,
+          );
+
+          const deferredFindingSet = new Set<string>();
+          const deferredFindingIds: Array<string> = [];
+          const resolvedDecisionIds: Array<string> = [];
+          const resolvedEntries: Array<ResolvedBatchEntry> = [];
+
+          for (const { item, decision, answerText, optionId } of validated) {
+            const openLinked =
+              item.deferLinkedFindings === true
+                ? decision.linkedFindingIds.filter((fid) => {
+                    if (deferredFindingSet.has(fid)) return false;
+                    const finding = findingsById.get(fid);
+                    return (
+                      finding !== undefined &&
+                      (finding.status === "open" || finding.status === "assigned")
+                    );
+                  })
+                : [];
+            const resolved = (yield* store.plans.resolveDecision(plan.planId, decision.decisionId, {
+              answer: answerText,
+              optionId,
+              deferredFindingIds: openLinked,
+              resolvedBy: proof.sessionId,
+            }))!;
+            for (const fid of resolved.deferredFindingIds) {
+              if (!deferredFindingSet.has(fid)) {
+                deferredFindingSet.add(fid);
+                deferredFindingIds.push(fid);
+              }
+            }
+            resolvedDecisionIds.push(resolved.decision.decisionId);
+            resolvedEntries.push({
+              decision: resolved.decision,
+              answer: answerText,
+              deferredFindingIds: resolved.deferredFindingIds,
+            });
+          }
+
+          const afterSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+          const afterGate = validatePlanGate1(
+            toGateNodes(afterSnap.nodes),
+            toGateEdges(afterSnap.edges),
+            toGateFindings(afterSnap.findings),
+            { ambientFiles: afterSnap.plan.ambientFiles },
+          );
+          const afterReady = readySet(
+            toGateNodes(afterSnap.nodes),
+            toGateEdges(afterSnap.edges),
+            afterGate,
+          ).ready;
+          const newlyReady = afterReady.filter((id) => !beforeReady.has(id));
+
+          const planRev = afterSnap.plan.revision;
+          const encPlan = encodeURIComponent(plan.planId);
+          const subjectId = `${plan.planId}/batch:${planRev}`;
+          const outboxRows: Array<OutboxRow> = [];
+          const notified: Array<string> = [];
+
+          const rootRow = yield* store.enqueueOutbox({
+            commandId: `command:umcode-orch:plan-decision-batch:${encPlan}:${planRev}:root`,
+            messageId: `message:umcode-orch:plan-decision-batch:${encPlan}:${planRev}:root`,
+            threadId: input.rootThreadId,
+            kind: "plan_decision",
+            dedupeKey: `plan_decision_batch:${plan.planId}:${planRev}:root`,
+            subjectId,
+            fromRevision: planRev,
+            title: formatBatchDecisionTitle(resolvedEntries),
+            text: formatBatchDecisionOutboxText({
+              planId: plan.planId,
+              entries: resolvedEntries,
+              newlyReady,
+            }),
+            createdBy: "user",
+          });
+          outboxRows.push(rootRow);
+          notified.push(input.rootThreadId);
+
+          const entriesByCreator = new Map<string, Array<ResolvedBatchEntry>>();
+          for (const entry of resolvedEntries) {
+            const creatorId = entry.decision.createdBy;
+            if (creatorId === input.rootThreadId) continue;
+            const list = entriesByCreator.get(creatorId);
+            if (list === undefined) {
+              entriesByCreator.set(creatorId, [entry]);
+            } else {
+              list.push(entry);
+            }
+          }
+
+          for (const [creatorId, creatorEntries] of entriesByCreator) {
+            const creatorMember = yield* store.getMember(creatorId);
+            if (
+              creatorMember !== null &&
+              creatorMember.deletedAt === null &&
+              creatorMember.rootThreadId === input.rootThreadId
+            ) {
+              const creatorKey = encodeOutboxCreatorKey(creatorId);
+              const creatorRow = yield* store.enqueueOutbox({
+                commandId: `command:umcode-orch:plan-decision-batch:${encPlan}:${planRev}:creator:${creatorKey}`,
+                messageId: `message:umcode-orch:plan-decision-batch:${encPlan}:${planRev}:creator:${creatorKey}`,
+                threadId: creatorId,
+                kind: "plan_decision",
+                dedupeKey: `plan_decision_batch:${plan.planId}:${planRev}:creator:${creatorKey}`,
+                subjectId,
+                fromRevision: planRev,
+                title: formatBatchDecisionTitle(creatorEntries),
+                text: formatBatchDecisionOutboxText({
+                  planId: plan.planId,
+                  entries: creatorEntries,
+                  newlyReady,
+                }),
+                createdBy: "user",
+              });
+              outboxRows.push(creatorRow);
+              notified.push(creatorId);
+            }
+          }
+
+          const view = buildPlanView(afterSnap);
+          return {
+            response: {
+              version: PLAN_API_VERSION,
+              planRevision: afterSnap.plan.revision,
+              resolvedDecisionIds,
+              deferredFindingIds,
+              newlyReady,
+              notified,
+              view,
+            } satisfies ResolveDecisionsBatchResponse,
+            outboxRows,
+          };
+        }),
+      ),
+    ),
+  );
+
+  publishPlanAndDecisions(input.rootThreadId);
+  yield* deliverDecisionOutbox(store, committed.outboxRows, input.deliverMode);
 
   return committed.response;
 });
@@ -558,6 +867,28 @@ const ownerArchivePlan = Effect.fn("OrchPlan.ownerArchivePlan")(function* (
   return committed;
 });
 
+const resolveDecisionsBatchRoute = (services: PlanServices, deliverMode?: "fork" | "skip") =>
+  HttpRouter.add(
+    "POST",
+    `${ORCH_ROUTE}/threads/:threadId/plans/:planId/decisions/resolve-batch`,
+    guarded(services)(
+      Effect.gen(function* () {
+        const proof = yield* authorizeOwner();
+        const threadId = yield* pathThreadId();
+        const planId = yield* pathParam("planId");
+        const body = yield* decodedBody(ResolveDecisionsBatchRequest, BATCH_BODY_LIMIT_BYTES);
+        const membership = yield* rootOf(threadId);
+        const result = yield* ownerResolveDecisionsBatch(proof, {
+          rootThreadId: membership.rootThreadId,
+          planId,
+          items: body.items,
+          deliverMode,
+        }).pipe(Effect.mapError(planFailure("resolve the decisions")));
+        return ok(result);
+      }),
+    ),
+  );
+
 const resolveDecisionRoute = (services: PlanServices, deliverMode?: "fork" | "skip") =>
   HttpRouter.add(
     "POST",
@@ -656,6 +987,7 @@ export const planRoutes = (options?: { readonly deliverMode?: "fork" | "skip" | 
     Effect.map(Effect.context<PlanRouteServices>(), (services) =>
       Layer.mergeAll(
         resolveDecisionRoute(services, options?.deliverMode),
+        resolveDecisionsBatchRoute(services, options?.deliverMode),
         reopenDecisionRoute(services),
         archivePlanRoute(services),
         setPlanReviewRoute(services),

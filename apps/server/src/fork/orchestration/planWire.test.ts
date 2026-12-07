@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import { delegateRequestKey } from "./admission.ts";
 import { planDelegateNamespace } from "./plan.ts";
 import {
+  NodeInput,
   PLAN_LIMITS,
   PLAN_VIEW_MAX_BYTES,
   PlanBaseRef,
@@ -16,17 +17,27 @@ import {
   PlanDecisionId,
   PlanDiffHash,
   PlanFindingId,
+  PlanFullDecision,
+  PlanFullNode,
+  PlanFullView,
+  PlanHeader,
   PlanId,
   PlanInterfaceName,
   PlanNodeId,
+  PlanNodeView,
+  PlanReviewView,
   PlanThreadId,
   PlanToolInput,
+  PlanToolResult,
   PlanView,
   PlanViewId,
   ResolveDecisionRequest,
   ResolveDecisionResponse,
+  ResolveDecisionsBatchRequest,
+  ResolveDecisionsBatchResponse,
   SetPlanReviewRequest,
   SetPlanReviewResponse,
+  computePlanFullPageMaxBytes,
   computePlanViewMaxBytes,
   emptyPlanView,
   DecisionPrerequisite,
@@ -35,13 +46,7 @@ import {
   GateView,
   PlanCounts,
   PlanEdgeView,
-  PlanHeader,
-  PlanNodeView,
   PLAN_FULL_PAGE_MAX_BYTES,
-  PlanFullView,
-  PlanReviewView,
-  PlanToolResult,
-  computePlanFullPageMaxBytes,
   type ValidationIssue,
 } from "./planWire.ts";
 import { HoldItem, HoldKind, OpsPartialResponse, OpsSection, OrchErrorResponse } from "./wire.ts";
@@ -70,6 +75,12 @@ const decodeSetPlanReviewRequestExit = Schema.decodeUnknownExit(SetPlanReviewReq
 const decodeSetPlanReviewResponse = Schema.decodeUnknownSync(SetPlanReviewResponse);
 const decodeResolveDecisionRequest = Schema.decodeUnknownExit(ResolveDecisionRequest);
 const decodeResolveDecisionResponse = Schema.decodeUnknownExit(ResolveDecisionResponse);
+const decodeResolveDecisionsBatchRequest = Schema.decodeUnknownExit(ResolveDecisionsBatchRequest);
+const decodeResolveDecisionsBatchResponse = Schema.decodeUnknownExit(ResolveDecisionsBatchResponse);
+const decodeDecisionViewExit = Schema.decodeUnknownExit(DecisionView);
+const decodePlanFullDecisionExit = Schema.decodeUnknownExit(PlanFullDecision);
+const decodeNodeInputExit = Schema.decodeUnknownExit(NodeInput);
+const decodePlanFullNodeExit = Schema.decodeUnknownExit(PlanFullNode);
 const decodeOpsSection = Schema.decodeUnknownSync(OpsSection);
 const decodeHoldKind = Schema.decodeUnknownSync(HoldKind);
 const decodeHoldItem = Schema.decodeUnknownSync(HoldItem);
@@ -193,6 +204,8 @@ const buildWorstCasePlanView = (
     revision: 99999,
     createdAt: ts,
     updatedAt: ts,
+    context: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionContext),
+    supersedesDecisionId: "D99999",
   }));
 
   const decisions: DecisionView[] = Array.from({ length: PLAN_LIMITS.maxDecisions }, (_, idx) => ({
@@ -225,6 +238,8 @@ const buildWorstCasePlanView = (
     revision: 99999,
     createdAt: ts,
     updatedAt: ts,
+    context: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionContext),
+    supersedesDecisionId: "D99999",
   }));
 
   const makeIssue = (idx: number): ValidationIssue => ({
@@ -315,10 +330,10 @@ describe("planWire parity and §2.6 bounds", () => {
 
   it("satisfies the §2.6 formula bound under ×6 JSON expansion", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
-    expect(bound.freeTextUnits).toBe(251_840);
-    expect(bound.freeTextBytes).toBe(1_511_040);
-    expect(bound.asciiStructureBytes).toBe(962_894);
-    expect(bound.totalBytes).toBe(2_473_934);
+    expect(bound.freeTextUnits).toBe(298_880);
+    expect(bound.freeTextBytes).toBe(1_793_280);
+    expect(bound.asciiStructureBytes).toBe(964_046);
+    expect(bound.totalBytes).toBe(2_757_326);
     expect(PLAN_VIEW_MAX_BYTES).toBe(4_194_304);
     expect(bound.totalBytes).toBeLessThanOrEqual(PLAN_VIEW_MAX_BYTES);
 
@@ -358,12 +373,12 @@ describe("planWire parity and §2.6 bounds", () => {
       );
       expect(totalThreadBytes).toBe(PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal);
       const controlBytes = Buffer.byteLength(JSON.stringify(worstControl), "utf8");
-      expect(controlBytes).toBeLessThanOrEqual(bound.totalBytes);
+      expect(controlBytes).toBeLessThan(bound.totalBytes);
       expect(controlBytes).toBeLessThan(PLAN_VIEW_MAX_BYTES);
 
       const worstMixed = decodePlanView(buildWorstCasePlanView('\u001f"\\\u0800😀', distribution));
       const mixedBytes = Buffer.byteLength(JSON.stringify(worstMixed), "utf8");
-      expect(mixedBytes).toBeLessThanOrEqual(bound.totalBytes);
+      expect(mixedBytes).toBeLessThan(bound.totalBytes);
       expect(mixedBytes).toBeLessThan(PLAN_VIEW_MAX_BYTES);
     }
 
@@ -396,6 +411,7 @@ describe("plan review wire bounds", () => {
       allowEmpty: true,
       artifactPath: fillToUnits(freeTextUnit, PLAN_LIMITS.maxArtifactPath),
       notes: fillToUnits(freeTextUnit, PLAN_LIMITS.maxNodeNotesStored),
+      spec: fillToUnits(freeTextUnit, PLAN_LIMITS.maxNodeSpecStored),
       doneVia: "decision" as const,
       attestedSha: "f".repeat(64),
       reviewSlot: "s".repeat(48),
@@ -447,6 +463,8 @@ describe("plan review wire bounds", () => {
           })),
           status: "resolved" as const,
           answer: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionAnswerView),
+          context: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionContext),
+          supersedesDecisionId: "D99999",
         })),
         openFindings: Array.from({ length: PLAN_LIMITS.maxFindings }, (_, idx) => ({
           findingId: `F${10000 + idx}`,
@@ -466,16 +484,17 @@ describe("plan review wire bounds", () => {
 
   it("keeps the worst valid plan_full page 1 with one node inside its bound and the page cap", () => {
     const bound = computePlanFullPageMaxBytes(PLAN_LIMITS);
+    expect(PLAN_FULL_PAGE_MAX_BYTES).toBe(1536 * 1024);
     expect(bound.total).toBe(bound.metaBytes + bound.nodeBytes);
-    expect(bound.total).toBeLessThanOrEqual(PLAN_FULL_PAGE_MAX_BYTES);
+    expect(bound.total).toBeLessThan(PLAN_FULL_PAGE_MAX_BYTES);
     for (const unit of ["\u0001", '\u0001"\\\u0800😀']) {
       const { id64: _ignored, ...page } = worstFullPage(unit);
       const decoded = decodePlanToolResult(page);
       expect(decoded.full).not.toBeNull();
       expect(isPlanFullView(decoded.full)).toBe(true);
       const bytes = Buffer.byteLength(JSON.stringify(page), "utf8");
-      expect(bytes).toBeLessThanOrEqual(bound.total);
-      expect(bytes).toBeLessThanOrEqual(PLAN_FULL_PAGE_MAX_BYTES);
+      expect(bytes).toBeLessThan(bound.total);
+      expect(bytes).toBeLessThan(PLAN_FULL_PAGE_MAX_BYTES);
     }
   });
 
@@ -1006,5 +1025,360 @@ describe("planWire mixed-version decode", () => {
         consumes: ifaces(65),
       })._tag,
     ).toBe("Failure");
+  });
+
+  it("enforces raised decision limits at exact boundaries and rejects +1", () => {
+    expect({
+      maxDecisionQuestion: PLAN_LIMITS.maxDecisionQuestion,
+      maxDecisionOptionLabel: PLAN_LIMITS.maxDecisionOptionLabel,
+      maxDecisionContext: PLAN_LIMITS.maxDecisionContext,
+      maxPlanFullPageBytes: PLAN_LIMITS.maxPlanFullPageBytes,
+    }).toEqual({
+      maxDecisionQuestion: 800,
+      maxDecisionOptionLabel: 120,
+      maxDecisionContext: 1200,
+      maxPlanFullPageBytes: 1536 * 1024,
+    });
+
+    const baseDecision = buildWorstCasePlanView("x", "spread").decisions[0]!;
+    const qMax = "q".repeat(800);
+    const lMax = "l".repeat(120);
+    const cMax = "c".repeat(1200);
+
+    expect(
+      decodeDecisionViewExit({
+        ...baseDecision,
+        question: qMax,
+        options: [{ id: "opt-1", label: lMax }],
+        context: cMax,
+      })._tag,
+    ).toBe("Success");
+    expect(decodeDecisionViewExit({ ...baseDecision, question: `${qMax}x` })._tag).toBe("Failure");
+    expect(
+      decodeDecisionViewExit({ ...baseDecision, options: [{ id: "opt-1", label: `${lMax}x` }] })
+        ._tag,
+    ).toBe("Failure");
+    expect(decodeDecisionViewExit({ ...baseDecision, context: `${cMax}x` })._tag).toBe("Failure");
+
+    const baseFullDecision = {
+      decisionId: "D1",
+      nodeId: "n1",
+      question: qMax,
+      options: [{ id: "opt-1", label: lMax }],
+      status: "pending" as const,
+      answer: null,
+      context: cMax,
+      supersedesDecisionId: "D2",
+    };
+    expect(decodePlanFullDecisionExit(baseFullDecision)._tag).toBe("Success");
+    expect(decodePlanFullDecisionExit({ ...baseFullDecision, question: `${qMax}x` })._tag).toBe(
+      "Failure",
+    );
+    expect(
+      decodePlanFullDecisionExit({
+        ...baseFullDecision,
+        options: [{ id: "opt-1", label: `${lMax}x` }],
+      })._tag,
+    ).toBe("Failure");
+    expect(decodePlanFullDecisionExit({ ...baseFullDecision, context: `${cMax}x` })._tag).toBe(
+      "Failure",
+    );
+
+    const baseTool = {
+      action: "decision_add",
+      question: qMax,
+      options: [{ id: "opt-1", label: lMax }],
+      context: cMax,
+      supersedesDecisionId: "D1",
+    };
+    expect(decodePlanToolInput(baseTool)._tag).toBe("Success");
+    expect(decodePlanToolInput({ ...baseTool, question: `${qMax}x` })._tag).toBe("Failure");
+    expect(
+      decodePlanToolInput({ ...baseTool, options: [{ id: "opt-1", label: `${lMax}x` }] })._tag,
+    ).toBe("Failure");
+    expect(decodePlanToolInput({ ...baseTool, context: `${cMax}x` })._tag).toBe("Failure");
+  });
+
+  it("decodes DecisionView and PlanFullDecision with omitted, null, and populated context and supersedesDecisionId", () => {
+    const baseDecision = buildWorstCasePlanView("x", "spread").decisions[0]!;
+    const { context: _c, supersedesDecisionId: _s, ...legacyDecision } = baseDecision;
+
+    const omittedView = decodeDecisionViewExit(legacyDecision);
+    expect(omittedView._tag).toBe("Success");
+    if (omittedView._tag === "Success") {
+      expect(omittedView.value.context).toBeUndefined();
+      expect(omittedView.value.supersedesDecisionId).toBeUndefined();
+    }
+
+    const nullView = decodeDecisionViewExit({
+      ...legacyDecision,
+      context: null,
+      supersedesDecisionId: null,
+    });
+    expect(nullView._tag).toBe("Success");
+    if (nullView._tag === "Success") {
+      expect(nullView.value.context).toBeNull();
+      expect(nullView.value.supersedesDecisionId).toBeNull();
+    }
+
+    const populatedView = decodeDecisionViewExit({
+      ...legacyDecision,
+      context: "Background context",
+      supersedesDecisionId: "D42",
+    });
+    expect(populatedView._tag).toBe("Success");
+    if (populatedView._tag === "Success") {
+      expect(populatedView.value.context).toBe("Background context");
+      expect(populatedView.value.supersedesDecisionId).toBe("D42");
+    }
+
+    expect(decodeDecisionViewExit({ ...legacyDecision, supersedesDecisionId: "D0" })._tag).toBe(
+      "Failure",
+    );
+
+    const legacyFull = {
+      decisionId: "D2",
+      nodeId: "n1",
+      question: "Proceed?",
+      options: [{ id: "yes", label: "Yes" }],
+      status: "pending" as const,
+      answer: null,
+    };
+    const omittedFull = decodePlanFullDecisionExit(legacyFull);
+    expect(omittedFull._tag).toBe("Success");
+    if (omittedFull._tag === "Success") {
+      expect(omittedFull.value.context).toBeUndefined();
+      expect(omittedFull.value.supersedesDecisionId).toBeUndefined();
+    }
+
+    const nullFull = decodePlanFullDecisionExit({
+      ...legacyFull,
+      context: null,
+      supersedesDecisionId: null,
+    });
+    expect(nullFull._tag).toBe("Success");
+    if (nullFull._tag === "Success") {
+      expect(nullFull.value.context).toBeNull();
+      expect(nullFull.value.supersedesDecisionId).toBeNull();
+    }
+
+    const populatedFull = decodePlanFullDecisionExit({
+      ...legacyFull,
+      context: "Tradeoffs for D2",
+      supersedesDecisionId: "D1",
+    });
+    expect(populatedFull._tag).toBe("Success");
+    if (populatedFull._tag === "Success") {
+      expect(populatedFull.value.context).toBe("Tradeoffs for D2");
+      expect(populatedFull.value.supersedesDecisionId).toBe("D1");
+    }
+
+    expect(decodePlanFullDecisionExit({ ...legacyFull, supersedesDecisionId: "bad" })._tag).toBe(
+      "Failure",
+    );
+  });
+
+  it("validates PlanToolInput context and supersedesDecisionId fields", () => {
+    expect(
+      decodePlanToolInput({
+        action: "decision_add",
+        question: "Follow-up?",
+        context: "",
+        supersedesDecisionId: "D99999",
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({
+        action: "decision_add",
+        question: "Follow-up?",
+        context: "c".repeat(PLAN_LIMITS.maxDecisionContext),
+        supersedesDecisionId: "D1",
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({
+        action: "decision_add",
+        question: "Follow-up?",
+        context: "c".repeat(PLAN_LIMITS.maxDecisionContext + 1),
+      })._tag,
+    ).toBe("Failure");
+    expect(
+      decodePlanToolInput({
+        action: "decision_add",
+        question: "Follow-up?",
+        context: null,
+      })._tag,
+    ).toBe("Failure");
+    for (const badId of ["D0", "D100000", "F1", "", "d1", null]) {
+      expect(
+        decodePlanToolInput({
+          action: "decision_add",
+          question: "Follow-up?",
+          supersedesDecisionId: badId,
+        })._tag,
+      ).toBe("Failure");
+    }
+  });
+
+  it("validates ResolveDecisionsBatchRequest and ResolveDecisionsBatchResponse", () => {
+    const item = (idx: number, extra: Record<string, unknown> = {}) => ({
+      decisionId: `D${idx}`,
+      expectedRevision: idx,
+      answer: { kind: "option", optionId: "opt-1" },
+      ...extra,
+    });
+
+    const singleOmitted = decodeResolveDecisionsBatchRequest({ items: [item(1)] });
+    expect(singleOmitted._tag).toBe("Success");
+    if (singleOmitted._tag === "Success") {
+      expect(singleOmitted.value.items[0]?.deferLinkedFindings).toBeUndefined();
+    }
+
+    expect(
+      decodeResolveDecisionsBatchRequest({
+        items: [
+          item(1, { deferLinkedFindings: true }),
+          item(2, {
+            deferLinkedFindings: false,
+            answer: { kind: "custom", text: "custom answer" },
+          }),
+        ],
+      })._tag,
+    ).toBe("Success");
+
+    expect(
+      decodeResolveDecisionsBatchRequest({
+        items: Array.from({ length: PLAN_LIMITS.maxDecisions }, (_, i) => item(i + 1)),
+      })._tag,
+    ).toBe("Success");
+
+    expect(decodeResolveDecisionsBatchRequest({ items: [] })._tag).toBe("Failure");
+    expect(
+      decodeResolveDecisionsBatchRequest({
+        items: Array.from({ length: PLAN_LIMITS.maxDecisions + 1 }, (_, i) => item(i + 1)),
+      })._tag,
+    ).toBe("Failure");
+    expect(
+      decodeResolveDecisionsBatchRequest({
+        items: [item(1), item(2), item(1)],
+      })._tag,
+    ).toBe("Failure");
+    expect(
+      decodeResolveDecisionsBatchRequest({
+        items: [item(1, { deferLinkedFindings: "yes" })],
+      })._tag,
+    ).toBe("Failure");
+
+    const responsePayload = {
+      version: 1,
+      planRevision: 7,
+      resolvedDecisionIds: ["D1", "D2"],
+      deferredFindingIds: ["F1"],
+      newlyReady: ["seam-1"],
+      notified: ["thread:root"],
+      view: emptyPlanView(),
+    };
+    const decodedResponse = decodeResolveDecisionsBatchResponse(responsePayload);
+    expect(decodedResponse._tag).toBe("Success");
+    if (decodedResponse._tag === "Success") {
+      expect(decodedResponse.value).toEqual(responsePayload);
+    }
+
+    expect(decodeResolveDecisionsBatchResponse({ ...responsePayload, version: 2 })._tag).toBe(
+      "Failure",
+    );
+    expect(
+      decodeResolveDecisionsBatchResponse({ ...responsePayload, resolvedDecisionIds: ["D0"] })._tag,
+    ).toBe("Failure");
+    expect(
+      decodeResolveDecisionsBatchResponse({ ...responsePayload, deferredFindingIds: ["X1"] })._tag,
+    ).toBe("Failure");
+    expect(
+      decodeResolveDecisionsBatchResponse({ ...responsePayload, newlyReady: ["Bad_Id"] })._tag,
+    ).toBe("Failure");
+  });
+
+  it("validates optional nullable spec on NodeInput, PlanToolInput, and PlanFullNode without adding it to PlanNodeView", () => {
+    expect(PLAN_LIMITS.maxNodeSpecStored).toBe(1000);
+    expect("spec" in PlanNodeView.fields).toBe(false);
+
+    const sMax = "s".repeat(PLAN_LIMITS.maxNodeSpecStored);
+    const sOver = `${sMax}x`;
+
+    const baseNodeInput = { nodeId: "n1", title: "Spec node", kind: "lane" as const };
+    const nodeOmitted = decodeNodeInputExit(baseNodeInput);
+    expect(nodeOmitted._tag).toBe("Success");
+    if (nodeOmitted._tag === "Success") expect(nodeOmitted.value.spec).toBeUndefined();
+
+    const nodeNull = decodeNodeInputExit({ ...baseNodeInput, spec: null });
+    expect(nodeNull._tag).toBe("Success");
+    if (nodeNull._tag === "Success") expect(nodeNull.value.spec).toBeNull();
+
+    const nodeMax = decodeNodeInputExit({ ...baseNodeInput, spec: sMax });
+    expect(nodeMax._tag).toBe("Success");
+    if (nodeMax._tag === "Success") expect(nodeMax.value.spec).toBe(sMax);
+
+    expect(decodeNodeInputExit({ ...baseNodeInput, spec: "" })._tag).toBe("Success");
+    expect(decodeNodeInputExit({ ...baseNodeInput, spec: sOver })._tag).toBe("Failure");
+
+    const baseToolUpdate = { action: "plan_update_node", nodeId: "n1" };
+    const toolOmitted = decodePlanToolInput(baseToolUpdate);
+    expect(toolOmitted._tag).toBe("Success");
+    if (toolOmitted._tag === "Success") expect(toolOmitted.value.spec).toBeUndefined();
+
+    const toolNull = decodePlanToolInput({ ...baseToolUpdate, spec: null });
+    expect(toolNull._tag).toBe("Success");
+    if (toolNull._tag === "Success") expect(toolNull.value.spec).toBeNull();
+
+    const toolMax = decodePlanToolInput({ ...baseToolUpdate, spec: sMax });
+    expect(toolMax._tag).toBe("Success");
+    if (toolMax._tag === "Success") expect(toolMax.value.spec).toBe(sMax);
+
+    expect(decodePlanToolInput({ ...baseToolUpdate, spec: sOver })._tag).toBe("Failure");
+    expect(
+      decodePlanToolInput({
+        action: "plan_init",
+        title: "p",
+        nodes: [{ ...baseNodeInput, spec: sMax }],
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({
+        action: "plan_init",
+        title: "p",
+        nodes: [{ ...baseNodeInput, spec: sOver }],
+      })._tag,
+    ).toBe("Failure");
+
+    const baseFullNode = {
+      nodeId: "n1",
+      title: "Spec node",
+      kind: "lane" as const,
+      status: "pending" as const,
+      dependsOn: [],
+      ownedFiles: [],
+      produces: [],
+      consumes: [],
+      allowEmpty: false,
+      artifactPath: null,
+      notes: null,
+      doneVia: null,
+      attestedSha: null,
+      reviewSlot: null,
+      sortKey: 0,
+    };
+    const fullOmitted = decodePlanFullNodeExit(baseFullNode);
+    expect(fullOmitted._tag).toBe("Success");
+    if (fullOmitted._tag === "Success") expect(fullOmitted.value.spec).toBeUndefined();
+
+    const fullNull = decodePlanFullNodeExit({ ...baseFullNode, spec: null });
+    expect(fullNull._tag).toBe("Success");
+    if (fullNull._tag === "Success") expect(fullNull.value.spec).toBeNull();
+
+    const fullMax = decodePlanFullNodeExit({ ...baseFullNode, spec: sMax });
+    expect(fullMax._tag).toBe("Success");
+    if (fullMax._tag === "Success") expect(fullMax.value.spec).toBe(sMax);
+
+    expect(decodePlanFullNodeExit({ ...baseFullNode, spec: sOver })._tag).toBe("Failure");
   });
 });

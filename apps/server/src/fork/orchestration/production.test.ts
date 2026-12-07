@@ -543,6 +543,7 @@ const FORK_ROUTES: ReadonlyArray<
   ["POST", `${ORCH}/threads/thread-lead/todos/a/actions`, 400],
   ["POST", `${ORCH}/threads/thread-lead/flags/quiet/1/dismiss`, 200],
   ["POST", `${ORCH}/threads/thread-lead/plans/plan_1/decisions/D1/resolve`, 400],
+  ["POST", `${ORCH}/threads/thread-lead/plans/plan_1/decisions/resolve-batch`, 400],
   ["POST", `${ORCH}/threads/thread-lead/plans/plan_1/decisions/D1/reopen`, 400],
   ["POST", `${ORCH}/threads/thread-lead/plans/plan_1/archive`, 400],
   ["GET", "/api/fork/fronts?threadId=thread-lead", 200],
@@ -1732,4 +1733,140 @@ it.live("scopes MCP tools to the caller's role through list, call, proxy and sea
       expect(stillWorker).not.toContain("delegate_task");
     }).pipe(Effect.provide(environment)),
   ),
+);
+
+it.live(
+  "enforces real auth and scopes on /decisions/resolve-batch and resolves owner batches end-to-end",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        resetForTests();
+        resetPlanRuntimeForTests();
+        const seeded = yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* store.putMode("thread-lead", { enabled: true, source: "owner" }, null);
+          yield* refreshCache();
+          const view = yield* initPlan({
+            rootThreadId: "thread-lead",
+            callerId: "thread-lead",
+            title: "Production Batch Resolve",
+            nodes: [{ nodeId: "after", title: "After Decisions", kind: "review" }],
+          });
+          const planId = view.plan!.planId;
+          const d1 = yield* addPlanDecision({
+            rootThreadId: "thread-lead",
+            callerId: "thread-lead",
+            canGate: true,
+            planId,
+            question: "Deploy strategy?",
+            options: [{ id: "canary", label: "Canary" }],
+            gates: ["after"],
+          });
+          const d2 = yield* addPlanDecision({
+            rootThreadId: "thread-lead",
+            callerId: "thread-lead",
+            canGate: true,
+            planId,
+            question: "Alert channel?",
+            gates: ["after"],
+          });
+          return { planId, d1: d1.decision, d2: d2.decision };
+        }).pipe(Effect.provide(orchStoreLayer));
+
+        const delivered = yield* Deferred.make<{
+          readonly threadId: string;
+          readonly text: string;
+          readonly commandId: string;
+        }>();
+        const batchThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (id) =>
+            Effect.succeed({
+              ...McpToolAccessTestkit.liveThreadShell(id as never),
+              activeRunId: null,
+              pendingBackgroundTasks: [],
+            } as never),
+          getThreadRecords: () =>
+            Effect.succeed({ subagents: [], plans: [], runs: [], turnItems: [] } as never),
+          sendToThread: (input) =>
+            Deferred.succeed(delivered, {
+              threadId: input.threadId,
+              text: input.text,
+              commandId: input.commandId,
+            }).pipe(Effect.as({ delivery: "queued" } as never)),
+        });
+
+        yield* HttpRouter.serve(routeLayer, {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
+          Layer.provide(Layer.mergeAll(handlerServices, MilestoneHub.layer, batchThreads)),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.build,
+        );
+
+        const httpClient = yield* HttpClient.HttpClient;
+        const envAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const readOnly = yield* envAuth.issueSession({
+          label: "read-only",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        const owner = yield* envAuth.issueSession({ label: "owner" });
+        const url = `${ORCH}/threads/thread-lead/plans/${seeded.planId}/decisions/resolve-batch`;
+        const payload = {
+          items: [
+            {
+              decisionId: seeded.d1.decisionId,
+              expectedRevision: seeded.d1.revision,
+              answer: { kind: "option", optionId: "canary", note: "10% first" },
+            },
+            {
+              decisionId: seeded.d2.decisionId,
+              expectedRevision: seeded.d2.revision,
+              answer: { kind: "custom", text: "#ops-alerts" },
+            },
+          ],
+        };
+
+        const postBatch = (authorization?: string) =>
+          HttpClient.withScope(httpClient)
+            .execute(
+              HttpClientRequest.post(url).pipe(
+                HttpClientRequest.setHeaders(authorization === undefined ? {} : { authorization }),
+                HttpClientRequest.bodyJsonUnsafe(payload),
+              ),
+            )
+            .pipe(
+              Effect.flatMap((response) =>
+                Effect.map(response.json, (body: any) => ({ status: response.status, body })),
+              ),
+              Effect.scoped,
+            );
+
+        const unauth = yield* postBatch();
+        expect(unauth).toMatchObject({ status: 401, body: { error: "unauthorized" } });
+
+        const wrongScope = yield* postBatch(`Bearer ${readOnly.token}`);
+        expect(wrongScope).toMatchObject({ status: 403, body: { error: "insufficient_scope" } });
+
+        const ok = yield* postBatch(`Bearer ${owner.token}`);
+        expect(ok.status).toBe(200);
+        expect(ok.body).toMatchObject({
+          version: 1,
+          resolvedDecisionIds: [seeded.d1.decisionId, seeded.d2.decisionId],
+          deferredFindingIds: [],
+          newlyReady: ["after"],
+          notified: ["thread-lead"],
+        });
+        expect(ok.body.view.counts.pendingDecisions).toBe(0);
+
+        const sent = yield* Deferred.await(delivered);
+        expect(sent.threadId).toBe("thread-lead");
+        expect(sent.commandId).toBe(
+          `command:umcode-orch:plan-decision-batch:${encodeURIComponent(seeded.planId)}:${ok.body.planRevision}:root`,
+        );
+        expect(sent.text).toContain("Canary (canary): 10% first");
+        expect(sent.text).toContain("#ops-alerts");
+        expect(sent.text).toContain("Newly ready nodes: after");
+      }).pipe(Effect.provide(realAuth.pipe(Layer.provideMerge(environment)))),
+    ),
 );

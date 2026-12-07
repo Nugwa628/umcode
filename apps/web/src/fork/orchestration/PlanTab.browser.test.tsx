@@ -132,6 +132,7 @@ interface Posted {
 interface Stub {
   planResponse: { status: number; body: unknown };
   mutationResponse: { status: number; body: unknown };
+  postHandler?: (posted: Posted) => Promise<{ status: number; body: unknown }>;
   planFetches: number;
   opsEventConnections: number;
   posts: Array<Posted>;
@@ -233,11 +234,16 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
 
     if (request.method === "POST" && /^\/threads\/[^/]+\/plans\//.test(path)) {
       const text = await request.text();
-      active.posts.push({
+      const posted: Posted = {
         path,
         body: text === "" ? null : (JSON.parse(text) as Record<string, unknown>),
-      });
-      return json(active.mutationResponse.status, active.mutationResponse.body);
+      };
+      active.posts.push(posted);
+      const reply =
+        active.postHandler === undefined
+          ? active.mutationResponse
+          : await active.postHandler(posted);
+      return json(reply.status, reply.body);
     }
 
     return new Response("not found", { status: 404 });
@@ -591,6 +597,337 @@ describe("PlanTab pending and resolved decisions", () => {
     };
     await press(/Archive plan/);
     await expect.element(page.getByText(/Nodes are still running.*lane-run/)).toBeVisible();
+  });
+
+  it("renders Follow-up badge and preserved decision context on pending and resolved cards", async () => {
+    const pendingContext = "Tradeoff A: lower latency\nTradeoff B: simpler recovery";
+    const resolvedContext = "Original constraint:\nMust stay backwards compatible";
+    const plan = activePlan({
+      decisions: [
+        decision("D2", {
+          question: "Refine caching policy?",
+          context: pendingContext,
+          supersedesDecisionId: "D1",
+        }),
+        decision("D3", {
+          question: "Shipped storage format?",
+          status: "resolved",
+          answer: "JSONL",
+          optionId: "jsonl",
+          context: resolvedContext,
+          supersedesDecisionId: "D1",
+          resolvedBy: "owner",
+          resolvedAt: "2026-12-04T10:20:00.000Z",
+          revision: 2,
+        }),
+      ],
+    });
+    using _stub = installStub(plan);
+    await using _screen = await mountPlan(nextThread("followup-context"));
+
+    const pendingCard = document.querySelector('[data-umcode-plan-decision="D2"]')!;
+    expect(pendingCard.querySelector('[data-umcode-decision-followup="D1"]')?.textContent).toBe(
+      "Follow-up to D1",
+    );
+    const pendingContextEl = pendingCard.querySelector<HTMLElement>(
+      '[data-umcode-decision-context="D2"]',
+    )!;
+    expect(pendingContextEl.textContent).toBe(pendingContext);
+    expect(getComputedStyle(pendingContextEl).whiteSpace).toBe("pre-wrap");
+
+    const resolvedCard = document.querySelector('[data-umcode-plan-decision="D3"]')!;
+    expect(resolvedCard.querySelector('[data-umcode-decision-followup="D1"]')?.textContent).toBe(
+      "Follow-up to D1",
+    );
+    const resolvedDetails = resolvedCard.querySelector<HTMLDetailsElement>(
+      'details[data-umcode-decision-context="D3"]',
+    )!;
+    expect(resolvedDetails.open).toBe(false);
+    const summary = resolvedDetails.querySelector("summary")!;
+    expect(summary.textContent?.trim()).toBe("Context");
+    await act(() => summary.click());
+    expect(resolvedDetails.open).toBe(true);
+    expect(resolvedDetails.textContent).toContain(resolvedContext);
+  });
+
+  it("wraps 120-char option labels cleanly without overflow and lets the user select them", async () => {
+    const longSpaced =
+      "Use incremental schema migration with shadow reads and dual-write validation before cutting over production traffic now.";
+    const longUnbroken = "a".repeat(120);
+    expect(longSpaced.length).toBe(120);
+    expect(longUnbroken.length).toBe(120);
+
+    const plan = activePlan({
+      decisions: [
+        decision("D1", {
+          question: "Choose migration plan?",
+          options: [
+            { id: "spaced", label: longSpaced },
+            { id: "unbroken", label: longUnbroken },
+          ],
+        }),
+      ],
+    });
+    using _stub = installStub(plan);
+    const rootRef = ref(nextThread("long-options"));
+    await page.viewport(800, 700);
+    const host = document.createElement("div");
+    host.style.width = "360px";
+    document.body.append(host);
+    try {
+      await using _screen = await render(
+        <PlanTab shown={rootRef} panelRef={rootRef} root={rootRef} />,
+        { container: host },
+      );
+
+      await expect.element(page.getByText("Choose migration plan?")).toBeVisible();
+      const card = host.querySelector<HTMLElement>('[data-umcode-plan-decision="D1"]')!;
+      const cardRect = card.getBoundingClientRect();
+      const optionButtons = [...card.querySelectorAll<HTMLButtonElement>('[role="group"] button')];
+      expect(optionButtons).toHaveLength(2);
+      for (const button of optionButtons) {
+        const rect = button.getBoundingClientRect();
+        expect(rect.right).toBeLessThanOrEqual(cardRect.right + 1);
+      }
+
+      await act(() => optionButtons[0]!.click());
+      expect(optionButtons[0]!.getAttribute("aria-pressed")).toBe("true");
+      await expect.element(page.getByText(`Option: ${longSpaced}`)).toBeVisible();
+    } finally {
+      host.remove();
+    }
+  });
+
+  it("batches 2+ ready answers into one resolve-batch call, locks single Resolve while in flight, and clears drafts on success", async () => {
+    const plan = activePlan({
+      findings: [finding("F1", { severity: "P1", summary: "Tighten rate limit" })],
+      decisions: [
+        decision("D1", {
+          question: "First decision?",
+          linkedFindingIds: ["F1"],
+          revision: 2,
+          options: [
+            { id: "opt-a", label: "Use option A" },
+            { id: "opt-b", label: "Use option B" },
+          ],
+        }),
+        decision("D2", {
+          question: "Second decision?",
+          revision: 5,
+          options: [],
+        }),
+        decision("D3", {
+          question: "Third unanswered decision?",
+          revision: 1,
+          options: [{ id: "opt-c", label: "Use option C" }],
+        }),
+      ],
+    });
+    using stub = installStub(plan);
+    const threadId = nextThread("batch-resolve");
+    await using _screen = await mountPlan(threadId);
+
+    await expect.element(page.getByText("First decision?")).toBeVisible();
+    expect(document.querySelector("[data-umcode-plan-decisions-submit-batch]")).toBeNull();
+
+    // Fill only 1 decision: batch button must stay hidden.
+    await press("Use option A");
+    const noteInput = page.getByLabelText("Option note for D1").element() as HTMLInputElement;
+    await typeInto(noteInput, "With gradual rollout");
+    const deferBox = page.getByRole("checkbox");
+    await act(() => (deferBox.element() as HTMLElement).click());
+    expect(document.querySelector("[data-umcode-plan-decisions-submit-batch]")).toBeNull();
+
+    // Fill 2nd decision: batch button appears with exact count.
+    const d2Input = page.getByLabelText("Custom answer for D2").element() as HTMLTextAreaElement;
+    await typeInto(d2Input, "Keep existing API");
+    const batchButton = page.getByRole("button", { name: "Submit 2 answers" });
+    await expect.element(batchButton).toBeVisible();
+
+    // Hold batch response open to verify single-card Resolve buttons lock while submitting.
+    let finishBatch!: (reply: { status: number; body: unknown }) => void;
+    stub.postHandler = () =>
+      new Promise((resolve) => {
+        finishBatch = resolve;
+      });
+    const fetchesBefore = stub.planFetches;
+    await act(() => (batchButton.element() as HTMLElement).click());
+
+    await expect.element(page.getByRole("button", { name: "Submitting..." })).toBeVisible();
+    const d1Card = document.querySelector('[data-umcode-plan-decision="D1"]')!;
+    const d1Resolve = [...d1Card.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Resolve",
+    )!;
+    expect(d1Resolve.disabled).toBe(true);
+
+    const updatedPlan = activePlan(
+      {
+        findings: plan.findings,
+        decisions: [
+          {
+            ...plan.decisions[0]!,
+            status: "resolved",
+            optionId: "opt-a",
+            answer: "Use option A",
+            deferredFindingIds: ["F1"],
+            resolvedBy: "owner",
+            resolvedAt: "2026-12-04T10:30:00.000Z",
+            revision: 3,
+          },
+          {
+            ...plan.decisions[1]!,
+            status: "resolved",
+            answer: "Keep existing API",
+            resolvedBy: "owner",
+            resolvedAt: "2026-12-04T10:30:00.000Z",
+            revision: 6,
+          },
+          plan.decisions[2]!,
+        ],
+      },
+      "plan_1",
+      2,
+    );
+    stub.planResponse = { status: 200, body: { version: 1, plan: updatedPlan } };
+    await act(async () => {
+      finishBatch({
+        status: 200,
+        body: {
+          version: 1,
+          planRevision: 2,
+          resolvedDecisionIds: ["D1", "D2"],
+          deferredFindingIds: ["F1"],
+          newlyReady: [],
+          notified: [],
+          view: updatedPlan,
+        },
+      });
+    });
+
+    await expect.poll(() => stub.posts).toHaveLength(1);
+    expect(stub.posts[0]).toEqual({
+      path: `/threads/${threadId}/plans/plan_1/decisions/resolve-batch`,
+      body: {
+        items: [
+          {
+            decisionId: "D1",
+            expectedRevision: 2,
+            answer: { kind: "option", optionId: "opt-a", note: "With gradual rollout" },
+            deferLinkedFindings: true,
+          },
+          {
+            decisionId: "D2",
+            expectedRevision: 5,
+            answer: { kind: "custom", text: "Keep existing API" },
+            deferLinkedFindings: false,
+          },
+        ],
+      },
+    });
+    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBefore);
+    expect(document.querySelector("[data-umcode-plan-decisions-submit-batch]")).toBeNull();
+  });
+
+  it("keeps single-card Resolve working and clears only that decision draft", async () => {
+    const plan = activePlan({
+      decisions: [
+        decision("D1", { question: "Single first?", options: [] }),
+        decision("D2", { question: "Keep second?", options: [] }),
+      ],
+    });
+    using stub = installStub(plan);
+    const threadId = nextThread("single-resolve-preserves-other");
+    await using _screen = await mountPlan(threadId);
+
+    const d1Input = page.getByLabelText("Custom answer for D1").element() as HTMLTextAreaElement;
+    const d2Input = page.getByLabelText("Custom answer for D2").element() as HTMLTextAreaElement;
+    await typeInto(d1Input, "Answer one");
+    await typeInto(d2Input, "Answer two");
+    await expect.element(page.getByRole("button", { name: "Submit 2 answers" })).toBeVisible();
+
+    stub.mutationResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        planRevision: 2,
+        decision: {
+          ...plan.decisions[0]!,
+          status: "resolved",
+          answer: "Answer one",
+          resolvedBy: "owner",
+          resolvedAt: "2026-12-04T10:30:00.000Z",
+          revision: 2,
+        },
+        newlyReady: [],
+        notified: [],
+      },
+    };
+    const d1Card = document.querySelector('[data-umcode-plan-decision="D1"]')!;
+    const d1Resolve = [...d1Card.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Resolve",
+    )!;
+    await act(() => d1Resolve.click());
+
+    await expect.poll(() => stub.posts).toHaveLength(1);
+    expect(stub.posts[0]?.path).toBe(`/threads/${threadId}/plans/plan_1/decisions/D1/resolve`);
+    await expect.poll(() => d1Input.value).toBe("");
+    expect(d2Input.value).toBe("Answer two");
+    expect(document.querySelector("[data-umcode-plan-decisions-submit-batch]")).toBeNull();
+  });
+
+  it("displays batch submit stale, conflict, and validation feedback and reloads when needed", async () => {
+    const plan = activePlan({
+      decisions: [
+        decision("D1", { question: "Batch err 1?", options: [] }),
+        decision("D2", { question: "Batch err 2?", options: [] }),
+      ],
+    });
+    using stub = installStub(plan);
+    const threadId = nextThread("batch-errors");
+    await using _screen = await mountPlan(threadId);
+
+    const d1Input = page.getByLabelText("Custom answer for D1").element() as HTMLTextAreaElement;
+    const d2Input = page.getByLabelText("Custom answer for D2").element() as HTMLTextAreaElement;
+    await typeInto(d1Input, "Answer D1");
+    await typeInto(d2Input, "Answer D2");
+
+    // 409 Stale shows feedback and triggers reload.
+    const fetchesBeforeStale = stub.planFetches;
+    stub.mutationResponse = {
+      status: 409,
+      body: { error: "stale", message: "Stale revision.", currentRevision: 2 },
+    };
+    await press("Submit 2 answers");
+    await expect.element(page.getByText("Decisions changed elsewhere; reloaded.")).toBeVisible();
+    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeStale);
+
+    // 409 Conflict shows conflict message with affected nodes and triggers reload.
+    const fetchesBeforeConflict = stub.planFetches;
+    stub.mutationResponse = {
+      status: 409,
+      body: {
+        error: "conflict",
+        message: "D1 is already resolved.",
+        reason: "already_resolved",
+        affected: ["lane-x"],
+      },
+    };
+    await press("Submit 2 answers");
+    await expect.element(page.getByText(/D1 is already resolved/)).toBeVisible();
+    expect(
+      document.querySelector("[data-umcode-plan-decisions-batch-error]")?.textContent,
+    ).toContain("lane-x");
+    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeConflict);
+
+    // 422 Invalid shows validation message and preserves drafts.
+    stub.mutationResponse = {
+      status: 422,
+      body: { error: "bad_request", message: "Answer exceeds maximum length." },
+    };
+    await press("Submit 2 answers");
+    await expect.element(page.getByText("Answer exceeds maximum length.")).toBeVisible();
+    expect(d1Input.value).toBe("Answer D1");
+    expect(d2Input.value).toBe("Answer D2");
   });
 });
 

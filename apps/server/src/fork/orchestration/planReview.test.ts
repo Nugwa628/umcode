@@ -415,6 +415,7 @@ it.effect("splits plan_full pages by bytes and never drops or repeats a node", (
     title: `Node ${index}`,
     kind: "build" as const,
     notes: "\u0001".repeat(1000),
+    spec: "\u0001".repeat(1000),
     ...(index > 0 ? { dependsOn: [`n${index - 1}`] } : {}),
   }));
   return Effect.gen(function* () {
@@ -587,10 +588,63 @@ it.effect("classifies writes: only structural ones drop an approval", () => {
         updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", status: "pending" }),
       ),
     ).toEqual(keeps);
-    // Pending work-node spec notes, reopening done work, policy edits, and node removal still drop approval.
+    // Runtime notes never invalidate approval; spec edits, reopening done work, policy edits, and node removal drop approval.
     expect(
       yield* stateAfter(updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", notes: "n" })),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "Build B cleanly" }),
+      ),
     ).toEqual(drops);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "running",
+          threadId: WORKER,
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", status: "failed", notes: "oom" }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "Build B with less RAM" }),
+      ),
+    ).toEqual(drops);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "blocked",
+          notes: "waiting on fix",
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "Updated blocked spec" }),
+      ),
+    ).toEqual(drops);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "pending",
+          notes: "retry",
+        }),
+      ),
+    ).toEqual(keeps);
     expect(
       yield* stateAfter(
         updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", status: "pending" }),
@@ -785,6 +839,67 @@ it.effect(
       const view = yield* store.plans.getPlanView(ROOT);
       expect(view.findings[0]?.note?.length).toBe(80);
       expect(view.findings[0]?.noteTruncated).toBe(true);
+    }).pipe(Effect.provide(env(world())));
+  },
+);
+
+it.effect(
+  "returns node spec and decision context/supersedesDecisionId in plan_full while omitting spec from PlanNodeView",
+  () => {
+    resetPlanRuntimeForTests();
+    const longSpec = "detailed node instructions ".repeat(35).trim();
+    const longContext = "decision background context ".repeat(40).trim();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* setup([
+        { nodeId: "work", title: "Work", kind: "build", spec: longSpec },
+        { nodeId: "plain", title: "Plain", kind: "build" },
+      ]);
+      const d1 = yield* addPlanDecision({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        canGate: true,
+        planId,
+        question: "Initial approach?",
+        context: longContext,
+      });
+      const d2 = yield* addPlanDecision({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        canGate: true,
+        planId,
+        question: "Follow-up approach?",
+        supersedesDecisionId: d1.decision.decisionId,
+      });
+
+      const full = yield* getPlanFull({ rootThreadId: ROOT, planId });
+      const workFull = full.full?.nodes.find((node) => node.nodeId === "work");
+      const plainFull = full.full?.nodes.find((node) => node.nodeId === "plain");
+      expect(workFull?.spec).toBe(longSpec);
+      expect(plainFull?.spec).toBeNull();
+      expect(full.full?.decisions).toEqual([
+        expect.objectContaining({
+          decisionId: d1.decision.decisionId,
+          context: longContext,
+          supersedesDecisionId: null,
+        }),
+        expect.objectContaining({
+          decisionId: d2.decision.decisionId,
+          context: null,
+          supersedesDecisionId: d1.decision.decisionId,
+        }),
+      ]);
+
+      const view = yield* store.plans.getPlanView(ROOT);
+      const workView = view.nodes.find((node) => node.nodeId === "work")!;
+      expect("spec" in workView).toBe(false);
+      expect(view.decisions.find((d) => d.decisionId === d1.decision.decisionId)).toMatchObject({
+        context: longContext,
+        supersedesDecisionId: null,
+      });
+      expect(view.decisions.find((d) => d.decisionId === d2.decision.decisionId)).toMatchObject({
+        context: null,
+        supersedesDecisionId: d1.decision.decisionId,
+      });
     }).pipe(Effect.provide(env(world())));
   },
 );

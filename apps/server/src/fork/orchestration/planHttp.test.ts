@@ -14,6 +14,7 @@ import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
+import { deliver } from "./outbox.ts";
 import {
   addPlanDecision,
   addPlanFinding,
@@ -22,7 +23,7 @@ import {
   resetPlanRuntimeForTests,
   updatePlanNode,
 } from "./plan.ts";
-import { planRoutesLayer } from "./planHttp.ts";
+import { planRoutes, planRoutesLayer } from "./planHttp.ts";
 import { decidePlanReview, requestPlanReview } from "./planReview.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
@@ -114,6 +115,7 @@ const runWith = <A, E>(
   options: {
     readonly fake?: FakeWorld;
     readonly auth?: AuthMode;
+    readonly deliverMode?: "fork" | "skip";
     readonly wrapStore?: (store: OrchStore["Service"]) => OrchStore["Service"];
   },
   body: (
@@ -141,7 +143,11 @@ const runWith = <A, E>(
         options.wrapStore === undefined
           ? Layer.succeedContext(storeContext)
           : Layer.succeed(OrchStore, options.wrapStore(rawStore));
-      yield* HttpRouter.serve(planRoutesLayer, {
+      const routes =
+        options.deliverMode === undefined
+          ? planRoutesLayer
+          : planRoutes({ deliverMode: options.deliverMode });
+      yield* HttpRouter.serve(routes, {
         disableListenLog: true,
         disableLogger: true,
       }).pipe(Layer.provide(Layer.mergeAll(threads, auth, serverStoreLayer)), Layer.build);
@@ -200,6 +206,9 @@ const seedPlanWithDecision = Effect.gen(function* () {
 const resolveUrl = (threadId: string, planId: string, decisionId: string) =>
   `/api/fork/orchestration/threads/${threadId}/plans/${planId}/decisions/${decisionId}/resolve`;
 
+const resolveBatchUrl = (threadId: string, planId: string) =>
+  `/api/fork/orchestration/threads/${threadId}/plans/${planId}/decisions/resolve-batch`;
+
 const reopenUrl = (threadId: string, planId: string, decisionId: string) =>
   `/api/fork/orchestration/threads/${threadId}/plans/${planId}/decisions/${decisionId}/reopen`;
 
@@ -210,7 +219,7 @@ const reviewUrl = (threadId: string, planId: string) =>
   `/api/fork/orchestration/threads/${threadId}/plans/${planId}/review`;
 
 describe("planHttp owner routes", () => {
-  it.live("enforces auth matrix (401 x4 credential kinds and 403 read-only) on all 4 routes", () =>
+  it.live("enforces auth matrix (401 x4 credential kinds and 403 read-only) on all 5 routes", () =>
     Effect.gen(function* () {
       const urls: ReadonlyArray<readonly [string, unknown]> = [
         [
@@ -219,6 +228,18 @@ describe("planHttp owner routes", () => {
             expectedRevision: 1,
             answer: { kind: "custom", text: "yes" },
             deferLinkedFindings: false,
+          },
+        ],
+        [
+          resolveBatchUrl(ROOT, "plan_1"),
+          {
+            items: [
+              {
+                decisionId: "D1",
+                expectedRevision: 1,
+                answer: { kind: "custom", text: "yes" },
+              },
+            ],
           },
         ],
         [reopenUrl(ROOT, "plan_1", "D1"), { expectedRevision: 1 }],
@@ -1029,4 +1050,561 @@ describe("planHttp owner routes", () => {
       );
     },
   );
+
+  describe("resolve-batch route", () => {
+    it.live(
+      "resolves multiple pending decisions atomically with one Root outbox message and one combined wakeup per distinct non-root creator",
+      () => {
+        const fake = baseWorld();
+        const LEAD_A = "thread-lead-a";
+        const LEAD_B = "thread-lead-b";
+        fake.child(ROOT, LEAD_A, "task-lead-a");
+        fake.child(ROOT, LEAD_B, "task-lead-b");
+        return runWith({ fake, deliverMode: "skip" }, (client) =>
+          Effect.gen(function* () {
+            const store = yield* OrchStore;
+            for (const [id, taskId] of [
+              [LEAD_A, "task-lead-a"],
+              [LEAD_B, "task-lead-b"],
+            ] as const) {
+              yield* store.upsertMember({
+                threadId: id,
+                rootThreadId: ROOT,
+                parentThreadId: ROOT,
+                depth: 1,
+                kind: "subagent",
+                taskId,
+                source: "delegate",
+              });
+              putMember(id, {
+                rootThreadId: ROOT,
+                depth: 1,
+                kind: "subagent",
+                roleSlug: null,
+                parentThreadId: ROOT,
+              });
+            }
+
+            const view = yield* initPlan({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              title: "Batch Resolve Plan",
+              nodes: [
+                { nodeId: "work", title: "Work", kind: "review" },
+                { nodeId: "after-ab", title: "After A and B", kind: "review" },
+                { nodeId: "after-root", title: "After Root", kind: "review" },
+              ],
+            });
+            const planId = view.plan!.planId;
+            const f1 = yield* addPlanFinding({
+              rootThreadId: ROOT,
+              callerId: LEAD_A,
+              planId,
+              source: "review",
+              severity: "P1",
+              summary: "Finding to defer",
+              nodeId: "work",
+            });
+            const d1 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: LEAD_A,
+              canGate: true,
+              planId,
+              nodeId: "dec-1",
+              title: "Lead A decision 1",
+              question: "Lead A Q1?",
+              options: [
+                { id: "opt-1", label: "Choice One" },
+                { id: "opt-2", label: "Choice Two" },
+              ],
+              linkedFindingIds: [f1.finding.findingId],
+              gates: ["after-ab"],
+            });
+            const d2 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: LEAD_A,
+              canGate: true,
+              planId,
+              nodeId: "dec-2",
+              title: "Lead A decision 2",
+              question: "Lead A Q2?",
+              options: [{ id: "ship", label: "Ship" }],
+              gates: ["after-ab"],
+            });
+            const d3 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: LEAD_B,
+              canGate: true,
+              planId,
+              nodeId: "dec-3",
+              title: "Lead B decision",
+              question: "Lead B Q3?",
+              gates: ["after-ab"],
+            });
+            const d4 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: true,
+              planId,
+              nodeId: "dec-4",
+              title: "Root decision",
+              question: "Root Q4?",
+              gates: ["after-root"],
+            });
+
+            const events = yield* Bus.subscribe;
+            const gotOps = yield* Deferred.make<void>();
+            const collector = yield* Stream.runForEach(events, (event) =>
+              event.type === "ops" && event.rootThreadId === ROOT && event.sections.includes("plan")
+                ? Deferred.succeed(gotOps, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+            ).pipe(Effect.forkChild({ startImmediately: true }));
+
+            const res = yield* postJson(client, resolveBatchUrl(LEAD_A, planId), {
+              items: [
+                {
+                  decisionId: d1.decision.decisionId,
+                  expectedRevision: d1.decision.revision,
+                  answer: { kind: "option", optionId: "opt-1", note: "Keep it simple" },
+                  deferLinkedFindings: true,
+                },
+                {
+                  decisionId: d2.decision.decisionId,
+                  expectedRevision: d2.decision.revision,
+                  answer: { kind: "option", optionId: "ship" },
+                },
+                {
+                  decisionId: d3.decision.decisionId,
+                  expectedRevision: d3.decision.revision,
+                  answer: { kind: "custom", text: "Use Postgres" },
+                },
+                {
+                  decisionId: d4.decision.decisionId,
+                  expectedRevision: d4.decision.revision,
+                  answer: { kind: "custom", text: "Enable flag" },
+                },
+              ],
+            });
+            expect(res.status).toBe(200);
+            expect(res.headers["cache-control"]).toBe("no-store");
+            expect(res.body).toMatchObject({
+              version: 1,
+              resolvedDecisionIds: [
+                d1.decision.decisionId,
+                d2.decision.decisionId,
+                d3.decision.decisionId,
+                d4.decision.decisionId,
+              ],
+              deferredFindingIds: [f1.finding.findingId],
+              newlyReady: ["after-ab", "after-root"],
+              notified: [ROOT, LEAD_A, LEAD_B],
+            });
+            expect(res.body.planRevision).toBe(res.body.view.plan.revision);
+            expect(res.body.view.counts.pendingDecisions).toBe(0);
+            expect(res.body.view.decisions.every((d: any) => d.status === "resolved")).toBe(true);
+            expect(
+              res.body.view.findings.find((f: any) => f.findingId === f1.finding.findingId),
+            ).toMatchObject({
+              status: "owner_deferred",
+              deferredBy: d1.decision.decisionId,
+            });
+            yield* Deferred.await(gotOps);
+            yield* Fiber.interrupt(collector);
+
+            const pending = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
+            expect(pending).toHaveLength(3);
+
+            const rootRow = pending.find((row) => row.threadId === ROOT)!;
+            const leadARow = pending.find((row) => row.threadId === LEAD_A)!;
+            const leadBRow = pending.find((row) => row.threadId === LEAD_B)!;
+
+            expect(rootRow.subjectId).toBe(`${planId}/batch:${res.body.planRevision}`);
+            expect(rootRow.title).toBe("D1:2,D2:2,D3:2,D4:2");
+            expect(rootRow.text).toContain("D1: Lead A Q1?");
+            expect(rootRow.text).toContain("Choice One (opt-1): Keep it simple");
+            expect(rootRow.text).toContain(`Owner-deferred findings: ${f1.finding.findingId}`);
+            expect(rootRow.text).toContain("D2: Lead A Q2?");
+            expect(rootRow.text).toContain("D3: Lead B Q3?");
+            expect(rootRow.text).toContain("D4: Root Q4?");
+            expect(rootRow.text).toContain("Newly ready nodes: after-ab, after-root");
+
+            expect(leadARow.title).toBe("D1:2,D2:2");
+            expect(leadARow.text).toContain("D1: Lead A Q1?");
+            expect(leadARow.text).toContain("D2: Lead A Q2?");
+            expect(leadARow.text).not.toContain("D3: Lead B Q3?");
+            expect(leadARow.text).not.toContain("D4: Root Q4?");
+            expect(leadARow.text).toContain("Newly ready nodes: after-ab, after-root");
+
+            expect(leadBRow.title).toBe("D3:2");
+            expect(leadBRow.text).toContain("D3");
+            expect(leadBRow.text).toContain("Use Postgres");
+            expect(leadBRow.text).not.toContain("Lead A Q1?");
+            expect(leadBRow.text).toContain("Newly ready nodes: after-ab, after-root");
+
+            for (const row of pending) {
+              expect((yield* deliver(row))?.state).toBe("sent");
+            }
+            expect(fake.sent.map((m) => m.threadId)).toEqual([ROOT, LEAD_A, LEAD_B]);
+
+            // Root-only batch enqueues only the 1 Root outbox row.
+            const d5 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: false,
+              planId,
+              question: "Root follow-up?",
+            });
+            const rootOnly = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
+              items: [
+                {
+                  decisionId: d5.decision.decisionId,
+                  expectedRevision: d5.decision.revision,
+                  answer: { kind: "custom", text: "Yes" },
+                },
+              ],
+            });
+            expect(rootOnly.status).toBe(200);
+            expect(rootOnly.body.notified).toEqual([ROOT]);
+            const pendingAfterRootOnly = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
+            expect(pendingAfterRootOnly).toHaveLength(1);
+            expect(pendingAfterRootOnly[0]!.threadId).toBe(ROOT);
+          }),
+        );
+      },
+    );
+
+    it.live(
+      "keeps batches strictly atomic: any stale, resolved, missing, or invalid item mutates zero decisions and enqueues zero outbox rows",
+      () =>
+        runWith({ deliverMode: "skip" }, (client) =>
+          Effect.gen(function* () {
+            const store = yield* OrchStore;
+            const view = yield* initPlan({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              title: "Atomic Batch Plan",
+              nodes: [{ nodeId: "work", title: "Work", kind: "review" }],
+            });
+            const planId = view.plan!.planId;
+            const finding = yield* addPlanFinding({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              planId,
+              source: "review",
+              severity: "P1",
+              summary: "Must not defer on failed batch",
+              nodeId: "work",
+            });
+            const d1 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: false,
+              planId,
+              question: "First?",
+              options: [{ id: "opt-a", label: "Option A" }],
+              linkedFindingIds: [finding.finding.findingId],
+            });
+            const d2 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: false,
+              planId,
+              question: "Second?",
+              options: [{ id: "opt-b", label: "Option B" }],
+            });
+            const d3 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: false,
+              planId,
+              question: "Third?",
+            });
+            const dResolved = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: false,
+              planId,
+              question: "Already done?",
+            });
+            const resolvedAlready = (yield* store.plans.resolveDecision(
+              planId,
+              dResolved.decision.decisionId,
+              {
+                answer: "done",
+                optionId: null,
+                deferredFindingIds: [],
+                resolvedBy: "session:owner-1",
+              },
+            ))!;
+
+            const baseRevision = (yield* store.plans.getActive(ROOT))!.revision;
+            const validFirst = {
+              decisionId: d1.decision.decisionId,
+              expectedRevision: d1.decision.revision,
+              answer: { kind: "option", optionId: "opt-a" } as const,
+              deferLinkedFindings: true,
+            };
+            const validThird = {
+              decisionId: d3.decision.decisionId,
+              expectedRevision: d3.decision.revision,
+              answer: { kind: "custom", text: "ok" } as const,
+            };
+
+            const cases = [
+              {
+                label: "stale expectedRevision",
+                item: {
+                  decisionId: d2.decision.decisionId,
+                  expectedRevision: d2.decision.revision + 5,
+                  answer: { kind: "option", optionId: "opt-b" },
+                },
+                status: 409,
+                match: { error: "stale", currentRevision: d2.decision.revision },
+              },
+              {
+                label: "already resolved",
+                item: {
+                  decisionId: dResolved.decision.decisionId,
+                  expectedRevision: resolvedAlready.decision.revision,
+                  answer: { kind: "custom", text: "again" },
+                },
+                status: 409,
+                match: { error: "conflict", reason: "already_resolved" },
+              },
+              {
+                label: "missing decision",
+                item: {
+                  decisionId: "D99",
+                  expectedRevision: 1,
+                  answer: { kind: "custom", text: "missing" },
+                },
+                status: 404,
+                match: { error: "not_found" },
+              },
+              {
+                label: "unknown optionId",
+                item: {
+                  decisionId: d2.decision.decisionId,
+                  expectedRevision: d2.decision.revision,
+                  answer: { kind: "option", optionId: "opt-nope" },
+                },
+                status: 422,
+                match: { error: "bad_request" },
+              },
+              {
+                label: "blank custom answer",
+                item: {
+                  decisionId: d2.decision.decisionId,
+                  expectedRevision: d2.decision.revision,
+                  answer: { kind: "custom", text: "   \t\n" },
+                },
+                status: 422,
+                match: { error: "bad_request" },
+              },
+              {
+                label: "custom answer with note",
+                item: {
+                  decisionId: d2.decision.decisionId,
+                  expectedRevision: d2.decision.revision,
+                  answer: { kind: "custom", text: "ok", note: "nope" },
+                },
+                status: 422,
+                match: { error: "bad_request" },
+              },
+            ] as const;
+
+            for (const testCase of cases) {
+              const res = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
+                items: [validFirst, testCase.item, validThird],
+              });
+              expect(res.status, testCase.label).toBe(testCase.status);
+              expect(res.body, testCase.label).toMatchObject(testCase.match);
+
+              for (const pendingDec of [d1.decision, d2.decision, d3.decision]) {
+                const current = yield* store.plans.getDecision(planId, pendingDec.decisionId);
+                expect(current?.status, `${testCase.label} ${pendingDec.decisionId}`).toBe(
+                  "pending",
+                );
+                expect(current?.revision, `${testCase.label} ${pendingDec.decisionId}`).toBe(
+                  pendingDec.revision,
+                );
+              }
+              const findingAfter = yield* store.plans.getFinding(planId, finding.finding.findingId);
+              expect(findingAfter?.status, testCase.label).toBe("assigned");
+              expect((yield* store.plans.getActive(ROOT))?.revision, testCase.label).toBe(
+                baseRevision,
+              );
+              expect(
+                yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50),
+                testCase.label,
+              ).toHaveLength(0);
+            }
+          }),
+        ),
+    );
+
+    it.live(
+      "enforces batch request validation (400 empty/duplicate/>24, 413 >128KB) and accepts valid >16KB batches",
+      () =>
+        runWith({ deliverMode: "skip" }, (client) =>
+          Effect.gen(function* () {
+            const store = yield* OrchStore;
+            const view = yield* initPlan({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              title: "Batch Limits Plan",
+              nodes: [{ nodeId: "work", title: "Work", kind: "review" }],
+            });
+            const planId = view.plan!.planId;
+
+            const emptyRes = yield* postJson(client, resolveBatchUrl(ROOT, planId), { items: [] });
+            expect(emptyRes.status).toBe(400);
+            expect(emptyRes.body.error).toBe("bad_request");
+
+            const dupRes = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
+              items: [
+                { decisionId: "D1", expectedRevision: 1, answer: { kind: "custom", text: "a" } },
+                { decisionId: "D1", expectedRevision: 1, answer: { kind: "custom", text: "b" } },
+              ],
+            });
+            expect(dupRes.status).toBe(400);
+            expect(dupRes.body.error).toBe("bad_request");
+
+            const tooManyRes = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
+              items: Array.from({ length: 25 }, (_, i) => ({
+                decisionId: `D${i + 1}`,
+                expectedRevision: 1,
+                answer: { kind: "custom", text: "ok" },
+              })),
+            });
+            expect(tooManyRes.status).toBe(400);
+            expect(tooManyRes.body.error).toBe("bad_request");
+
+            const tooLargeRes = yield* client.post(resolveBatchUrl(ROOT, planId), {
+              body: HttpBody.text(
+                JSON.stringify({
+                  items: [
+                    {
+                      decisionId: "D1",
+                      expectedRevision: 1,
+                      answer: { kind: "custom", text: "x".repeat(132_000) },
+                    },
+                  ],
+                }),
+                "application/json",
+              ),
+            });
+            expect(tooLargeRes.status).toBe(413);
+            expect(((yield* tooLargeRes.json) as any).error).toBe("too_large");
+
+            // 12 decisions x 2,000-char answers (~25KB JSON) exceeds the 16KB single-item limit and succeeds under 128KB.
+            const created = [];
+            for (let i = 0; i < 12; i += 1) {
+              const dec = yield* addPlanDecision({
+                rootThreadId: ROOT,
+                callerId: ROOT,
+                canGate: false,
+                planId,
+                question: `Large batch question ${i + 1}?`,
+              });
+              created.push(dec.decision);
+            }
+            const bigItems = created.map((dec, i) => ({
+              decisionId: dec.decisionId,
+              expectedRevision: dec.revision,
+              answer: {
+                kind: "custom" as const,
+                text: `${String(i + 1).padStart(2, "0")}:${"a".repeat(1997)}`,
+              },
+            }));
+            expect(Buffer.byteLength(JSON.stringify({ items: bigItems }))).toBeGreaterThan(
+              16 * 1024,
+            );
+
+            const bigRes = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
+              items: bigItems,
+            });
+            expect(bigRes.status).toBe(200);
+            expect(bigRes.body.resolvedDecisionIds).toHaveLength(12);
+            const pending = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
+            expect(pending).toHaveLength(1);
+            expect(pending[0]!.text.length).toBeLessThanOrEqual(6_000);
+          }),
+        ),
+    );
+
+    it.live(
+      "deduplicates a shared linked finding deferred across two decisions in the same batch",
+      () =>
+        runWith({ deliverMode: "skip" }, (client) =>
+          Effect.gen(function* () {
+            const store = yield* OrchStore;
+            const view = yield* initPlan({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              title: "Shared Finding Batch Plan",
+              nodes: [{ nodeId: "work", title: "Work", kind: "review" }],
+            });
+            const planId = view.plan!.planId;
+            const shared = yield* addPlanFinding({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              planId,
+              source: "review",
+              severity: "P1",
+              summary: "Shared finding",
+              nodeId: "work",
+            });
+            const d1 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: false,
+              planId,
+              question: "First using shared finding?",
+              linkedFindingIds: [shared.finding.findingId],
+            });
+            const d2 = yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: false,
+              planId,
+              question: "Second using shared finding?",
+              linkedFindingIds: [shared.finding.findingId],
+            });
+
+            const res = yield* postJson(client, resolveBatchUrl(ROOT, planId), {
+              items: [
+                {
+                  decisionId: d1.decision.decisionId,
+                  expectedRevision: d1.decision.revision,
+                  answer: { kind: "custom", text: "defer 1" },
+                  deferLinkedFindings: true,
+                },
+                {
+                  decisionId: d2.decision.decisionId,
+                  expectedRevision: d2.decision.revision,
+                  answer: { kind: "custom", text: "defer 2" },
+                  deferLinkedFindings: true,
+                },
+              ],
+            });
+            expect(res.status).toBe(200);
+            expect(res.body.deferredFindingIds).toEqual([shared.finding.findingId]);
+            const d1View = res.body.view.decisions.find(
+              (d: any) => d.decisionId === d1.decision.decisionId,
+            );
+            const d2View = res.body.view.decisions.find(
+              (d: any) => d.decisionId === d2.decision.decisionId,
+            );
+            expect(d1View.deferredFindingIds).toEqual([shared.finding.findingId]);
+            expect(d2View.deferredFindingIds).toEqual([]);
+            const findingRow = yield* store.plans.getFinding(planId, shared.finding.findingId);
+            expect(findingRow).toMatchObject({
+              status: "owner_deferred",
+              deferredBy: d1.decision.decisionId,
+            });
+          }),
+        ),
+    );
+  });
 });

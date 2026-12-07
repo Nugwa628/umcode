@@ -45,6 +45,7 @@ import {
   putRootRoleGuidelinesAt,
   reopenPlanDecisionAt,
   resolvePlanDecisionAt,
+  resolvePlanDecisionsBatchAt,
   saveRebased,
   UNSUPPORTED_STATE,
   type ModesState,
@@ -56,6 +57,7 @@ import type {
   ArchivePlanRequest,
   ReopenDecisionRequest,
   ResolveDecisionRequest,
+  ResolveDecisionsBatchRequest,
   SetPlanReviewRequest,
 } from "./planWire";
 import type {
@@ -614,6 +616,20 @@ export const resolvePlanDecisionAtom = orchestrationRuntime.fn<ResolvePlanDecisi
       (url) => resolvePlanDecisionAt(url, request),
     ),
 );
+
+export interface ResolvePlanDecisionsBatchInput {
+  readonly threadId: string;
+  readonly planId: string;
+  readonly request: ResolveDecisionsBatchRequest;
+}
+
+export const resolvePlanDecisionsBatchAtom =
+  orchestrationRuntime.fn<ResolvePlanDecisionsBatchInput>()(({ threadId, planId, request }) =>
+    planUrlOrOff(
+      () => threadUrl(threadId, `plans/${encodeURIComponent(planId)}/decisions/resolve-batch`),
+      (url) => resolvePlanDecisionsBatchAt(url, request),
+    ),
+  );
 
 export interface ReopenPlanDecisionInput {
   readonly threadId: string;

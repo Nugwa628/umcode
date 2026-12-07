@@ -1388,4 +1388,113 @@ describe("t3_orch_plan edited spec-reviewer", () => {
       }).pipe(Effect.provide(baseLayer(world)));
     },
   );
+
+  it.effect(
+    "wires decision context/supersedesDecisionId and node spec across plan_init, plan_add_node, plan_update_node, plan_full, and plan_brief",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().thread(ROOT);
+      return Effect.gen(function* () {
+        yield* setupTree;
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Spec And Follow-up Plan",
+          nodes: [
+            {
+              nodeId: "a",
+              title: "Node A",
+              kind: "build",
+              spec: "  Initial spec for A  ",
+              notes: "draft pre-launch note",
+            },
+          ],
+        });
+        expect(init.isFailure).toBe(false);
+        const planId = (init.result as PlanToolResult).planId!;
+        expect("spec" in (init.result as PlanToolResult).view!.nodes[0]!).toBe(false);
+
+        const added = yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "b",
+          title: "Node B",
+          kind: "build",
+          spec: "Spec for B",
+        });
+        expect(added.isFailure).toBe(false);
+        expect("spec" in (added.result as PlanToolResult).node!).toBe(false);
+
+        const updated = yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "b",
+          spec: "Updated spec for B",
+        });
+        expect(updated.isFailure).toBe(false);
+
+        const briefA = yield* invokePlan(ROOT, {
+          action: "plan_brief",
+          planId,
+          nodeId: "a",
+        });
+        expect(briefA.isFailure).toBe(false);
+        const briefText = (briefA.result as PlanToolResult).brief!;
+        expect(briefText).toContain("### spec\nInitial spec for A");
+        expect(briefText).not.toContain("### notes (last outcome)");
+
+        const d1 = yield* invokePlan(ROOT, {
+          action: "decision_add",
+          planId,
+          question: "Use strategy A or B?",
+          context: "  Strategy A is simpler  ",
+          options: [
+            { id: "a", label: "Strategy A" },
+            { id: "b", label: "Strategy B" },
+          ],
+        });
+        expect(d1.isFailure).toBe(false);
+        const d1Decision = (d1.result as PlanToolResult).decision!;
+        expect(d1Decision.context).toBe("Strategy A is simpler");
+        expect(d1Decision.supersedesDecisionId).toBeNull();
+
+        const missingSup = yield* invokePlan(ROOT, {
+          action: "decision_add",
+          planId,
+          question: "Bad follow-up?",
+          supersedesDecisionId: "D99",
+        });
+        expect(missingSup.isFailure).toBe(true);
+
+        const d2 = yield* invokePlan(ROOT, {
+          action: "decision_add",
+          planId,
+          question: "Follow-up on strategy?",
+          context: "   ",
+          supersedesDecisionId: d1Decision.decisionId,
+        });
+        expect(d2.isFailure).toBe(false);
+        const d2Decision = (d2.result as PlanToolResult).decision!;
+        expect(d2Decision.context).toBeNull();
+        expect(d2Decision.supersedesDecisionId).toBe(d1Decision.decisionId);
+
+        const full = yield* invokePlan(ROOT, { action: "plan_full", planId });
+        expect(full.isFailure).toBe(false);
+        const fullView = (full.result as PlanToolResult).full!;
+        expect(fullView.nodes.find((n) => n.nodeId === "a")?.spec).toBe("Initial spec for A");
+        expect(fullView.nodes.find((n) => n.nodeId === "b")?.spec).toBe("Updated spec for B");
+        expect(
+          fullView.decisions?.find((d) => d.decisionId === d1Decision.decisionId),
+        ).toMatchObject({
+          context: "Strategy A is simpler",
+          supersedesDecisionId: null,
+        });
+        expect(
+          fullView.decisions?.find((d) => d.decisionId === d2Decision.decisionId),
+        ).toMatchObject({
+          context: null,
+          supersedesDecisionId: d1Decision.decisionId,
+        });
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
 });
