@@ -19,6 +19,15 @@ function hasConnectCliAuthConfig(): boolean {
   );
 }
 
+/** In-app Clerk is unavailable here, but the environment can sign in with its CLI OAuth client. */
+export function deviceSignInAvailable(): boolean {
+  return (
+    !hasCloudPublicConfig() &&
+    Boolean(resolveCloudPublicConfig().relayUrl) &&
+    hasConnectCliAuthConfig()
+  );
+}
+
 export function connectCliAuthRoutesEnabled(): boolean {
   return isHostedStaticApp() && hasCloudPublicConfig() && hasConnectCliAuthConfig();
 }

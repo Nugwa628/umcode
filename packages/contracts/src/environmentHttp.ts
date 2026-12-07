@@ -565,6 +565,31 @@ export const EnvironmentCloudLinkStateResult = Schema.Struct({
 });
 export type EnvironmentCloudLinkStateResult = typeof EnvironmentCloudLinkStateResult.Type;
 
+/** A device-code sign-in the server started with its CLI OAuth client, for clients without in-app Clerk. */
+export const EnvironmentCloudDeviceSignInStartResult = Schema.Struct({
+  deviceCode: Schema.String,
+  userCode: Schema.String,
+  verificationUrl: Schema.String,
+  intervalSeconds: Schema.Number,
+  expiresInSeconds: Schema.Number,
+});
+export type EnvironmentCloudDeviceSignInStartResult =
+  typeof EnvironmentCloudDeviceSignInStartResult.Type;
+
+export const EnvironmentCloudDeviceSignInPollRequest = Schema.Struct({
+  deviceCode: Schema.String,
+  mode: Schema.Literals(["managed", "publish_only"]),
+});
+export type EnvironmentCloudDeviceSignInPollRequest =
+  typeof EnvironmentCloudDeviceSignInPollRequest.Type;
+
+export const EnvironmentCloudDeviceSignInPollResult = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("pending"), slowDown: Schema.Boolean }),
+  Schema.Struct({ status: Schema.Literal("linked"), identity: Schema.NullOr(Schema.String) }),
+]);
+export type EnvironmentCloudDeviceSignInPollResult =
+  typeof EnvironmentCloudDeviceSignInPollResult.Type;
+
 export const EnvironmentCloudPreferencesRequest = Schema.Struct({
   publishAgentActivity: Schema.Boolean,
   holdWebhooksWhileOffline: Schema.optional(Schema.Boolean),
@@ -1049,6 +1074,28 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
       headers: OptionalBearerHeaders,
       payload: Schema.Struct({ liveActivitiesEnabled: Schema.Boolean }),
       success: Schema.Struct({ ok: Schema.Boolean }),
+      error: EnvironmentHttpCloudErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("deviceSignInStart", "/api/connect/device-sign-in", {
+      headers: OptionalBearerHeaders,
+      success: EnvironmentCloudDeviceSignInStartResult,
+      error: EnvironmentHttpCloudErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("deviceSignInPoll", "/api/connect/device-sign-in/poll", {
+      headers: OptionalBearerHeaders,
+      payload: EnvironmentCloudDeviceSignInPollRequest,
+      success: EnvironmentCloudDeviceSignInPollResult,
+      error: [...EnvironmentHttpCloudErrors, EnvironmentCloudEndpointUnavailableError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("deviceSignOut", "/api/connect/device-sign-out", {
+      headers: OptionalBearerHeaders,
+      success: EnvironmentCloudRelayConfigResult,
       error: EnvironmentHttpCloudErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )

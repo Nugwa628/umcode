@@ -391,3 +391,57 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
     );
   },
 );
+
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
+  "CliTokenManager.pollDeviceAuthorizationOnce",
+  (it) => {
+    const metadata = {
+      tokenEndpoint: "https://clerk.example.test/oauth/token",
+      clientId: "oauth_client_test",
+    };
+    const pollOnce = (server: DeviceFlowServer) =>
+      CliTokenManager.pollDeviceAuthorizationOnce(metadata, "device-code-1").pipe(
+        Effect.provide(layerDeviceFlow(server)),
+        provideTestEnv,
+      );
+
+    it.effect("reports pending, then slow_down, then the granted token, one request each", () =>
+      Effect.gen(function* () {
+        const server: DeviceFlowServer = {
+          requests: [],
+          tokenReplies: [
+            oauthError("authorization_pending"),
+            oauthError("slow_down"),
+            tokenGranted,
+          ],
+        };
+
+        assert.deepEqual(yield* pollOnce(server), { _tag: "Pending", slowDown: false });
+        assert.deepEqual(yield* pollOnce(server), { _tag: "Pending", slowDown: true });
+        const granted = yield* pollOnce(server);
+        assert.equal(granted._tag, "Authorized");
+        if (granted._tag === "Authorized") {
+          assert.equal(granted.token.accessToken, "access-token-1");
+          assert.equal(granted.identity, "theo@example.test");
+        }
+        assert.lengthOf(tokenRequests(server.requests), 3);
+      }),
+    );
+
+    it.effect("fails when the code expired or the user denied it", () =>
+      Effect.gen(function* () {
+        const expired = yield* pollOnce({
+          requests: [],
+          tokenReplies: [oauthError("expired_token")],
+        }).pipe(Effect.flip);
+        assert.instanceOf(expired, CliTokenManager.CloudCliAuthorizationTimeoutError);
+
+        const denied = yield* pollOnce({
+          requests: [],
+          tokenReplies: [oauthError("access_denied")],
+        }).pipe(Effect.flip);
+        assert.instanceOf(denied, CliTokenManager.CloudCliAuthorizationDeniedError);
+      }),
+    );
+  },
+);

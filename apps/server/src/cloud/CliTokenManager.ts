@@ -388,42 +388,47 @@ export interface DeviceAuthorizationPrompt {
 const isTransportError = (error: unknown) =>
   HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError";
 
-const pollDeviceToken = Effect.fn("cloud.cli_token.poll_device_token")(function* (
-  metadata: Pick<CloudCliOAuthConfig, "tokenEndpoint" | "clientId">,
-  deviceCode: string,
-  initialInterval: Duration.Duration,
-) {
-  const httpClient = yield* HttpClient.HttpClient;
-  const params = {
-    grant_type: DEVICE_CODE_GRANT_TYPE,
-    device_code: deviceCode,
-    client_id: metadata.clientId,
-  };
-  let interval = initialInterval;
-  while (true) {
-    yield* Effect.sleep(interval);
+export type DeviceAuthorizationPollResult =
+  | { readonly _tag: "Pending"; readonly slowDown: boolean }
+  | {
+      readonly _tag: "Authorized";
+      readonly token: PersistedToken;
+      readonly identity: string | null;
+    };
+
+/** One token request for a device code; callers own the wait between attempts. */
+export const pollDeviceAuthorizationOnce = Effect.fn("cloud.cli_token.poll_device_token_once")(
+  function* (
+    metadata: Pick<CloudCliOAuthConfig, "tokenEndpoint" | "clientId">,
+    deviceCode: string,
+  ) {
+    const httpClient = yield* HttpClient.HttpClient;
+    const params = {
+      grant_type: DEVICE_CODE_GRANT_TYPE,
+      device_code: deviceCode,
+      client_id: metadata.clientId,
+    };
     const response = yield* HttpClientRequest.post(metadata.tokenEndpoint).pipe(
       HttpClientRequest.bodyUrlParams(params),
       httpClient.execute,
       Effect.timeoutOption(OAUTH_REQUEST_TIMEOUT),
       Effect.catchIf(isTransportError, () => Effect.succeedNone),
     );
-    // Retry transport errors, timeouts and 5xx while the device code is valid, backing off per RFC 8628 §3.5. Drain bodies to reuse connections.
+    // Transport errors, timeouts and 5xx are retried while the code is valid, backing off per RFC 8628 §3.5. Drain bodies to reuse connections.
     if (Option.isNone(response) || response.value.status >= 500) {
       if (Option.isSome(response)) yield* Effect.ignore(response.value.text);
-      interval = Duration.sum(interval, DEVICE_AUTHORIZATION_SLOW_DOWN_INCREMENT);
-      continue;
+      return { _tag: "Pending", slowDown: true } as DeviceAuthorizationPollResult;
     }
     if (response.value.status >= 200 && response.value.status < 300) {
-      return yield* readTokenResponse(response.value, params);
+      const { token, identity } = yield* readTokenResponse(response.value, params);
+      return { _tag: "Authorized", token, identity } as DeviceAuthorizationPollResult;
     }
     const failure = yield* HttpClientResponse.schemaBodyJson(OAuthErrorResponse)(response.value);
     switch (failure.error) {
       case "authorization_pending":
-        continue;
+        return { _tag: "Pending", slowDown: false } as DeviceAuthorizationPollResult;
       case "slow_down":
-        interval = Duration.sum(interval, DEVICE_AUTHORIZATION_SLOW_DOWN_INCREMENT);
-        continue;
+        return { _tag: "Pending", slowDown: true } as DeviceAuthorizationPollResult;
       case "expired_token":
         return yield* new CloudCliAuthorizationTimeoutError({ cause: failure });
       case "access_denied":
@@ -433,11 +438,32 @@ const pollDeviceToken = Effect.fn("cloud.cli_token.poll_device_token")(function*
           cause: failure.error_description ?? failure.error,
         });
     }
+  },
+);
+
+const pollDeviceToken = Effect.fn("cloud.cli_token.poll_device_token")(function* (
+  metadata: Pick<CloudCliOAuthConfig, "tokenEndpoint" | "clientId">,
+  deviceCode: string,
+  initialInterval: Duration.Duration,
+) {
+  let interval = initialInterval;
+  while (true) {
+    yield* Effect.sleep(interval);
+    const result = yield* pollDeviceAuthorizationOnce(metadata, deviceCode);
+    if (result._tag === "Authorized") return result;
+    if (result.slowDown) {
+      interval = Duration.sum(interval, DEVICE_AUTHORIZATION_SLOW_DOWN_INCREMENT);
+    }
   }
 });
 
-export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_authorization_login")(
-  function* <E, R>(showPrompt: (prompt: DeviceAuthorizationPrompt) => Effect.Effect<void, E, R>) {
+export interface DeviceAuthorization extends DeviceAuthorizationPrompt {
+  readonly deviceCode: string;
+  readonly interval: Duration.Duration;
+}
+
+export const startDeviceAuthorization = Effect.fn("cloud.cli_token.start_device_authorization")(
+  function* () {
     const metadata = yield* cloudCliOAuthConfig;
     const httpClient = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk);
     const authorization = yield* HttpClientRequest.post(metadata.deviceAuthorizationEndpoint).pipe(
@@ -449,19 +475,32 @@ export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_author
       Effect.flatMap(HttpClientResponse.schemaBodyJson(DeviceAuthorizationResponse)),
       Effect.timeout(OAUTH_REQUEST_TIMEOUT),
     );
-    const expiresIn = Duration.seconds(authorization.expires_in);
-    const interval =
-      authorization.interval === undefined
-        ? DEVICE_AUTHORIZATION_DEFAULT_INTERVAL
-        : Duration.seconds(authorization.interval);
-    yield* showPrompt({
+    return {
+      deviceCode: authorization.device_code,
       verificationUri: authorization.verification_uri,
       verificationUriComplete: authorization.verification_uri_complete,
       userCode: authorization.user_code,
-      expiresIn,
+      expiresIn: Duration.seconds(authorization.expires_in),
+      interval:
+        authorization.interval === undefined
+          ? DEVICE_AUTHORIZATION_DEFAULT_INTERVAL
+          : Duration.seconds(authorization.interval),
+    } satisfies DeviceAuthorization;
+  },
+);
+
+export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_authorization_login")(
+  function* <E, R>(showPrompt: (prompt: DeviceAuthorizationPrompt) => Effect.Effect<void, E, R>) {
+    const metadata = yield* cloudCliOAuthConfig;
+    const authorization = yield* startDeviceAuthorization();
+    yield* showPrompt({
+      verificationUri: authorization.verificationUri,
+      verificationUriComplete: authorization.verificationUriComplete,
+      userCode: authorization.userCode,
+      expiresIn: authorization.expiresIn,
     });
-    return yield* pollDeviceToken(metadata, authorization.device_code, interval).pipe(
-      Effect.timeout(expiresIn),
+    return yield* pollDeviceToken(metadata, authorization.deviceCode, authorization.interval).pipe(
+      Effect.timeout(authorization.expiresIn),
       Effect.catchTags({
         TimeoutError: (cause) => Effect.fail(new CloudCliAuthorizationTimeoutError({ cause })),
       }),
