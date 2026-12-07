@@ -20,6 +20,12 @@ This repository (`UMCEKO/umcode`) is an unofficial fork of `pingdotgg/t3code`, b
 
 Branding (product name, app id, icons, wordmark, CLI binary name, unofficial notice) is applied at build time from `fork/brand/`.
 
+## T3 Connect
+
+Nightly builds bake in T3's public Connect config (Clerk publishable key, JWT template, CLI OAuth client, relay URL) from `.env.example`, as upstream preview releases do. Repository variables (`CLERK_PUBLISHABLE_KEY`, `CLERK_JWT_TEMPLATE`, `CLERK_CLI_OAUTH_CLIENT_ID`, `RELAY_URL`) override them.
+
+T3's Clerk instance accepts only the `t3code://` and `t3code-dev://` desktop origins, so in-app sign-in cannot load under `umcode://` and the desktop hides it. Link with the CLI instead. Its OAuth flow runs through `app.t3.codes` or a device code, not the app's origin. Run `umcode connect link` (`--headless` for a code), then restart Umcode. In-app sign-in needs T3 to allowlist `umcode://app` on its Clerk instance, or the fork to run its own Clerk instance and relay.
+
 ## Running fork unit tests locally
 
 ```sh
