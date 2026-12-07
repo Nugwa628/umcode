@@ -1147,6 +1147,10 @@ const make = Effect.gen(function* () {
     return yield* endpointRuntime.withLinkStateLock(
       Effect.gen(function* () {
         const previousToken = yield* cliTokenManager.getExisting.pipe(
+          Effect.catchTags({
+            CloudCliCredentialRefreshError: () =>
+              Effect.succeed(Option.none<CliTokenManager.PersistedToken>()),
+          }),
           Effect.catch(internalError("device-sign-in")),
         );
         const previousDesired = yield* secrets.get(CLOUD_CLI_DESIRED_LINK_SECRET);
@@ -1242,7 +1246,9 @@ const make = Effect.gen(function* () {
       } as const;
     }
     // The device code is single-use; consume the attempt before linking.
-    deviceSignInAttempts.delete(input.attemptId);
+    if (!deviceSignInAttempts.delete(input.attemptId)) {
+      return yield* new CloudLinkDeviceSignInRejectedError({ reason: "expired" });
+    }
     const address = httpServer.address;
     if (typeof address === "string" || !("port" in address)) {
       return yield* new CloudLinkInternalError({ operation: "resolve-server-origin" });
