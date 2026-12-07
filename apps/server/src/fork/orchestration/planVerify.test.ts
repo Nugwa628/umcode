@@ -701,7 +701,7 @@ describe("planVerify git integration", () => {
   );
 
   it.live(
-    "enforces 512 KiB per-file refactor ratchet and 4 MiB total scan budgets via scan_incomplete",
+    "enforces 512 KiB per-file refactor ratchet while allowing >4 MiB lanes via chunked scanning",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -795,25 +795,123 @@ describe("planVerify git integration", () => {
 
           const repo2 = yield* makeTempRepo;
           yield* fs.makeDirectory(path.join(repo2.dir, "src"), { recursive: true });
-          for (let i = 0; i < 9; i++) {
-            const size = i < 8 ? 500 * 1024 : 196 * 1024;
-            yield* fs.writeFile(
-              path.join(repo2.dir, `src/f${i}.ts`),
-              new Uint8Array(size).fill(0x61 + i),
-            );
+          const cleanBody = `${"a".repeat(450 * 1024 - 1)}\n`;
+          for (let i = 0; i < 10; i++) {
+            const label = String(i).padStart(2, "0");
+            yield* fs.writeFileString(path.join(repo2.dir, `src/f${label}.ts`), cleanBody);
           }
           yield* gitExec(repo2.dir, ["add", "."]);
-          yield* gitExec(repo2.dir, ["commit", "-m", "exceed 4 MiB total"]);
+          yield* gitExec(repo2.dir, ["commit", "-m", "add 10 x 450 KiB clean files"]);
 
-          const overTotal = yield* verifyCheckoutDiff(
+          let cleanWorkers = 0;
+          let duringHookCalls = 0;
+          const cleanOverTotal = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo2.dir, repo2.baseSha, {
+              policy,
+              hooks: {
+                duringPolicyScan: () =>
+                  Effect.sync(() => {
+                    duringHookCalls += 1;
+                  }),
+              },
+              policyWorkerOptions: {
+                onWorkerStart: () => {
+                  cleanWorkers += 1;
+                },
+              },
+            }),
+          );
+          expect(cleanOverTotal.ok).toBe(true);
+          expect(cleanOverTotal.policyErrors).toEqual([]);
+          expect(cleanOverTotal.violations).toEqual([]);
+          expect(cleanOverTotal.stats.scannedFiles).toBe(10);
+          expect(cleanOverTotal.stats.totalBytes).toBeGreaterThan(4_194_304);
+          expect(cleanWorkers).toBeGreaterThanOrEqual(2);
+          expect(duringHookCalls).toBe(1);
+
+          const padding = `${"b".repeat(450 * 1024 - 64)}\n`;
+          yield* fs.writeFileString(
+            path.join(repo2.dir, "src/f00.ts"),
+            `const early1 = "NOPE";\nconst early2 = "NOPE";\n${padding}`,
+          );
+          yield* fs.writeFileString(
+            path.join(repo2.dir, "src/f09.ts"),
+            `const late1 = "NOPE";\nconst late2 = "NOPE";\n${padding}`,
+          );
+          yield* gitExec(repo2.dir, ["add", "."]);
+          yield* gitExec(repo2.dir, ["commit", "-m", "add violations in first and last chunks"]);
+
+          const multiChunkViolations = yield* verifyCheckoutDiff(
             makeVerifyInput(repo2.dir, repo2.baseSha, { policy }),
           );
-          expect(overTotal.ok).toBe(false);
-          expect(
-            overTotal.policyErrors.some(
-              (e) => e.code === "scan_incomplete" && (e.totalBytes ?? 0) > 4 * 1024 * 1024,
-            ),
-          ).toBe(true);
+          expect(multiChunkViolations.ok).toBe(false);
+          expect(multiChunkViolations.policyErrors).toEqual([]);
+          expect(multiChunkViolations.stats.scannedFiles).toBe(10);
+          expect(multiChunkViolations.stats.totalBytes).toBeGreaterThan(4_194_304);
+          expect(multiChunkViolations.violationsCount).toBe(4);
+          expect(multiChunkViolations.stats.violationsTruncated).toBeUndefined();
+          expect(multiChunkViolations.violations.map((v) => `${v.path}:${v.line}`)).toEqual([
+            "src/f00.ts:1",
+            "src/f00.ts:2",
+            "src/f09.ts:1",
+            "src/f09.ts:2",
+          ]);
+
+          const truncAt2 = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo2.dir, repo2.baseSha, {
+              policy,
+              policyWorkerOptions: { maxViolations: 2 },
+            }),
+          );
+          expect(truncAt2.ok).toBe(false);
+          expect(truncAt2.policyErrors).toEqual([]);
+          expect(truncAt2.violationsCount).toBe(2);
+          expect(truncAt2.stats.violationsTruncated).toBe(true);
+          expect(truncAt2.violations.map((v) => `${v.path}:${v.line}`)).toEqual([
+            "src/f00.ts:1",
+            "src/f00.ts:2",
+          ]);
+
+          const truncAt3 = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo2.dir, repo2.baseSha, {
+              policy,
+              policyWorkerOptions: { maxViolations: 3 },
+            }),
+          );
+          expect(truncAt3.ok).toBe(false);
+          expect(truncAt3.policyErrors).toEqual([]);
+          expect(truncAt3.violationsCount).toBe(3);
+          expect(truncAt3.stats.violationsTruncated).toBe(true);
+          expect(truncAt3.violations.map((v) => `${v.path}:${v.line}`)).toEqual([
+            "src/f00.ts:1",
+            "src/f00.ts:2",
+            "src/f09.ts:1",
+          ]);
+
+          const exactAt4 = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo2.dir, repo2.baseSha, {
+              policy,
+              policyWorkerOptions: { maxViolations: 4 },
+            }),
+          );
+          expect(exactAt4.ok).toBe(false);
+          expect(exactAt4.policyErrors).toEqual([]);
+          expect(exactAt4.violationsCount).toBe(4);
+          expect(exactAt4.stats.violationsTruncated).toBeUndefined();
+
+          const inputTooLarge = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo2.dir, repo2.baseSha, {
+              policy,
+              policyWorkerOptions: { maxInputBytes: 1024 },
+            }),
+          );
+          expect(inputTooLarge.ok).toBe(false);
+          expect(inputTooLarge.policyErrors).toEqual([
+            expect.objectContaining({
+              code: "scan_incomplete",
+              detail: expect.stringContaining("exceeds byte limit"),
+            }),
+          ]);
         }),
       ).pipe(Effect.provide(testLayer)),
   );

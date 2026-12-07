@@ -66,7 +66,6 @@ export const PLAN_LIMITS = {
   maxVerifyListItems: 200,
   maxVerifyChangedFiles: 400,
   maxVerifyFileBytes: 524_288,
-  maxVerifyTotalBytes: 4_194_304,
   maxPolicyViolations: 500,
   maxPolicyViolationText: 200,
   maxGateDpCells: 8_000_000,
