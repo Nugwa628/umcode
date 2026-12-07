@@ -398,7 +398,8 @@ const handlerEnv = (world: Phase3World) => {
           delivery: "queued",
         } as never;
       }),
-    taskStatus: (_scope, taskId) => Effect.succeed(detail(taskId, REV)),
+    taskStatus: (_scope, taskId) =>
+      Effect.succeed(detail(taskId, String(sent.at(-1)?.threadId ?? REV))),
   });
   const threads = Layer.mock(ThreadManagementService.ThreadManagementService)({
     hasReceipt: () => Effect.succeed(false),
@@ -1078,4 +1079,224 @@ describe("t3_orch_delegate reviewerThreadId", () => {
       expect(delegated).toHaveLength(0);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect(
+    "adopts a completed role:null descendant thread into a reviewSlot and keeps reusing it across the slot",
+    () => {
+      resetPlanRuntimeForTests();
+      resetRolesSnapshotForTests();
+      resetLiveRolesForTests();
+      const preUmcode = "thread:rp-pre-umcode";
+      const waitingRev = "thread:rp-waiting";
+      const depth2Rev = "thread:rp-depth2";
+      const leadThread = "thread:rp-lead";
+      const world = new Phase3World()
+        .working(ROOT, { projectId: PROJECT_ID } as never)
+        .idle(preUmcode, { projectId: PROJECT_ID } as never)
+        .thread(waitingRev, { projectId: PROJECT_ID, status: "waiting" } as never)
+        .idle(leadThread, { projectId: PROJECT_ID } as never)
+        .idle(depth2Rev, { projectId: PROJECT_ID } as never)
+        .task(ROOT, { id: "task-pre", childThreadId: preUmcode, status: "completed" })
+        .task(ROOT, { id: "task-wait", childThreadId: waitingRev, status: "waiting" })
+        .task(leadThread, { id: "task-d2", childThreadId: depth2Rev, status: "completed" });
+      const { delegated, sent, layer } = handlerEnv(world);
+      return Effect.gen(function* () {
+        yield* enableMode;
+        const store = yield* OrchStore;
+        yield* member(preUmcode, ROOT, ROOT, {
+          roleSlug: null,
+          roleSource: null,
+          taskId: "task-pre",
+        });
+        yield* store.markEnded(preUmcode, "2026-01-01T00:00:00.000Z");
+        yield* member(waitingRev, ROOT, ROOT, {
+          roleSlug: "spec-reviewer",
+          roleSource: "orch_delegate",
+          taskId: "task-wait",
+        });
+        yield* member(leadThread, ROOT, ROOT, {
+          roleSlug: "lead",
+          roleSource: "orch_delegate",
+          taskId: "task-lead",
+        });
+        yield* member(depth2Rev, leadThread, ROOT, {
+          depth: 2,
+          roleSlug: null,
+          roleSource: null,
+          taskId: "task-d2",
+        });
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Adopt Plan",
+          nodes: [
+            { nodeId: "rv-1", title: "Review 1", kind: "review", reviewSlot: "slot-a" },
+            { nodeId: "rv-2", title: "Review 2", kind: "review", reviewSlot: "slot-a" },
+            { nodeId: "rv-wait", title: "Review Wait", kind: "review" },
+            { nodeId: "rv-d2", title: "Review Depth 2", kind: "review" },
+          ],
+        });
+        const planId = view.plan!.planId;
+
+        const adopted = yield* callDelegate({
+          role: "reviewer",
+          planNodeId: "rv-1",
+          task: "Adopt and review 1.",
+          reviewerThreadId: preUmcode,
+        });
+        expect(adopted.isFailure).toBe(false);
+        expect(delegated).toEqual([]);
+        expect(sent).toHaveLength(1);
+        expect(sent[0]?.threadId).toBe(preUmcode);
+        expect(adopted.result).toMatchObject({
+          childThreadId: preUmcode,
+          reused: { previousThreadId: preUmcode, round: 1 },
+        });
+        expect(yield* store.plans.getNode(planId, "rv-1")).toMatchObject({
+          status: "running",
+          threadId: preUmcode,
+          reuseThreadId: preUmcode,
+        });
+
+        // Slot continuity automatically reuses the adopted role:null thread on rv-2.
+        yield* store.plans.transitionNodeStatus(planId, "rv-1", {
+          status: "done",
+          doneVia: "report",
+        });
+        const continued = yield* callDelegate({
+          role: "reviewer",
+          planNodeId: "rv-2",
+          task: "Continue on slot-a.",
+        });
+        expect(continued.isFailure).toBe(false);
+        expect(delegated).toEqual([]);
+        expect(sent).toHaveLength(2);
+        expect(continued.result).toMatchObject({
+          childThreadId: preUmcode,
+          reused: { previousThreadId: preUmcode, round: 1 },
+        });
+
+        // Waiting reviewer thread, depth-2 descendant, and different-checkout reviewer are rejected before sending.
+        const adoptedWait = yield* callDelegate({
+          role: "reviewer",
+          planNodeId: "rv-wait",
+          task: "Review waiting.",
+          reviewerThreadId: waitingRev,
+        });
+        expect(failureOf(adoptedWait)).toContain("still active (waiting)");
+
+        const adoptedDepth2 = yield* callDelegate({
+          role: "reviewer",
+          planNodeId: "rv-d2",
+          task: "Review depth-2.",
+          reviewerThreadId: depth2Rev,
+        });
+        expect(failureOf(adoptedDepth2)).toContain("is not a live reviewer in this tree");
+
+        const wrongCheckoutRev = "thread:rp-wrong-checkout";
+        world
+          .idle(wrongCheckoutRev, { projectId: PROJECT_ID, worktreePath: "/wt/other" } as never)
+          .task(ROOT, {
+            id: "task-wrong-co",
+            childThreadId: wrongCheckoutRev,
+            status: "completed",
+          });
+        yield* member(wrongCheckoutRev, ROOT, ROOT, {
+          roleSlug: null,
+          roleSource: null,
+          taskId: "task-wrong-co",
+        });
+        const adoptedWrongCheckout = yield* callDelegate({
+          role: "reviewer",
+          planNodeId: "rv-d2",
+          task: "Review wrong checkout.",
+          reviewerThreadId: wrongCheckoutRev,
+        });
+        expect(failureOf(adoptedWrongCheckout)).toContain("different checkout");
+        // No extra messages were sent for the three rejected adoptions.
+        expect(sent).toHaveLength(2);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "still rejects root, non-reviewer roles, deleted threads, and cancelled threads for reviewerThreadId",
+    () => {
+      resetPlanRuntimeForTests();
+      resetRolesSnapshotForTests();
+      resetLiveRolesForTests();
+      const implThread = "thread:rp-impl";
+      const leadThread = "thread:rp-lead-reject";
+      const deletedThread = "thread:rp-deleted";
+      const cancelledThread = "thread:rp-cancelled";
+      const otherRootThread = "thread:rp-other-root-child";
+      const world = new Phase3World()
+        .working(ROOT, { projectId: PROJECT_ID } as never)
+        .idle(implThread, { projectId: PROJECT_ID } as never)
+        .idle(leadThread, { projectId: PROJECT_ID } as never)
+        .thread(deletedThread, {
+          projectId: PROJECT_ID,
+          deletedAt: "2026-01-01T00:00:00.000Z",
+        } as never)
+        .idle(cancelledThread, { projectId: PROJECT_ID } as never)
+        .idle(otherRootThread, { projectId: PROJECT_ID } as never)
+        .task(ROOT, { id: "task-cancelled", childThreadId: cancelledThread, status: "cancelled" });
+      const { delegated, sent, layer } = handlerEnv(world);
+      return Effect.gen(function* () {
+        yield* enableMode;
+        const store = yield* OrchStore;
+        yield* store.putMode("thread:other-root", { enabled: true, source: "owner" }, null);
+        yield* member(implThread, ROOT, ROOT, {
+          roleSlug: "implementer",
+          roleSource: "orch_delegate",
+          taskId: "task-impl",
+        });
+        yield* member(leadThread, ROOT, ROOT, {
+          roleSlug: "lead",
+          roleSource: "orch_delegate",
+          taskId: "task-lead",
+        });
+        yield* member(deletedThread, ROOT, ROOT, {
+          roleSlug: null,
+          roleSource: null,
+          taskId: "task-del",
+        });
+        yield* member(cancelledThread, ROOT, ROOT, {
+          roleSlug: null,
+          roleSource: null,
+          taskId: "task-cancelled",
+        });
+        yield* member(otherRootThread, "thread:other-root", "thread:other-root", {
+          roleSlug: "reviewer",
+          roleSource: "orch_delegate",
+          taskId: "task-other",
+        });
+        yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Reject Plan",
+          nodes: [{ nodeId: "rv", title: "Review", kind: "review" }],
+        });
+
+        for (const badId of [ROOT, implThread, leadThread, deletedThread, otherRootThread]) {
+          const res = yield* callDelegate({
+            role: "reviewer",
+            planNodeId: "rv",
+            task: "x",
+            reviewerThreadId: badId,
+          });
+          expect(failureOf(res), badId).toContain("is not a live reviewer in this tree");
+        }
+        const cancelled = yield* callDelegate({
+          role: "reviewer",
+          planNodeId: "rv",
+          task: "x",
+          reviewerThreadId: cancelledThread,
+        });
+        expect(failureOf(cancelled)).toContain("was cancelled");
+        expect(delegated).toHaveLength(0);
+        expect(sent).toHaveLength(0);
+      }).pipe(Effect.provide(layer));
+    },
+  );
 });

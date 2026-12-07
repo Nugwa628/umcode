@@ -27,7 +27,7 @@ import { TodosToolInput, TodosToolResult } from "./wire.ts";
 
 const TodosTool = Tool.make("t3_todos", {
   description:
-    "This thread's todo list. `upsert` by `id` (default: slug of `title`) with `doneCondition` and a `checklist`; `status` pending | in_progress | done | dropped; `front` parks an open todo (parked | needs_owner, `why`, `unparkCondition`) or clears it with null; `assign` gives it to a direct child (`owner.taskId`); `log` adds a journal line. `list` reads yours, or a descendant's with `threadId`. Never add running delegates, watched PRs or linked issues; they are tracked already.",
+    "This thread's todo list. `upsert` by `id` (default: slug of `title`) with `doneCondition`, `checklist`, and optional `status`; `status` pending | in_progress | done | dropped; `front` parks an open todo (parked | needs_owner, `why`, `unparkCondition`) or clears it with null; `assign` gives it to a direct child (`owner.taskId`); `log` adds a journal line. `list` reads yours, or a descendant's with `threadId`. Never add running delegates, watched PRs or linked issues; they are tracked already.",
   parameters: TodosToolInput,
   success: TodosToolResult,
   failure: OrchestratorMcpFailure,
@@ -104,6 +104,7 @@ const write = Effect.fn("orchestration.todos.write")(function* (
         {
           id: yield* needs(id, "upsert needs id or title."),
           title: input.title,
+          status: input.status,
           doneCondition: input.doneCondition,
           ref: input.ref,
           checklist: input.checklist,
@@ -174,10 +175,16 @@ const handle = Effect.fn("orchestration.todos")(
     const rows = yield* store.todos.list(target);
     const recheck = recheckSet(yield* store.todos.openFlags([target]));
     const live = yield* readLive(ThreadId.make(target));
+    const open = openCountOf(rows, live);
+    if (changed !== undefined) {
+      return {
+        changed: todoView(changed, recheck),
+        open,
+      } satisfies TodosToolResult;
+    }
     return {
       items: rows.map((row) => todoView(row, recheck)),
-      open: openCountOf(rows, live),
-      ...(changed === undefined ? {} : { changed: todoView(changed, recheck) }),
+      open,
     } satisfies TodosToolResult;
   },
   Effect.catchTags({

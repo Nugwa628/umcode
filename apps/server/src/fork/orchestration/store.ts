@@ -17,7 +17,10 @@ import { deleteBoundRoot, setBoundRoot } from "./membershipCache.ts";
 import { publishRevision } from "./revisionFeed.ts";
 import {
   makePlanQueries,
+  PLAN_DECISION_PREREQ_MIGRATION,
+  PLAN_DECISIONS_V16_MIGRATION,
   PLAN_MIGRATION,
+  PLAN_NODES_V15_MIGRATION,
   PLAN_REVIEW_MIGRATION,
   PLAN_V2_MIGRATION,
   planOutboxPrefixRange,
@@ -875,6 +878,9 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
     ),
   ],
   [13, PLAN_REVIEW_MIGRATION],
+  [14, PLAN_DECISION_PREREQ_MIGRATION],
+  [15, PLAN_NODES_V15_MIGRATION],
+  [16, PLAN_DECISIONS_V16_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -1203,31 +1209,60 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     ),
   );
 
-  yield* sql
-    .withTransaction(
-      Effect.gen(function* () {
-        const [row] = yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version");
-        const current = row?.user_version ?? 0;
-        if (current > KNOWN_VERSION) {
-          return yield* new OrchStoreError({
-            message: `orchestration.sqlite is from a newer build (user_version ${current}, this build knows ${KNOWN_VERSION}).`,
-          });
-        }
-        for (const [version, statements] of MIGRATIONS) {
-          if (version <= current) continue;
-          for (const statement of statements) yield* sql.unsafe(statement);
-          if (version === 3) yield* importFronts(sql, options.legacyFronts, yield* now);
-          yield* sql.unsafe(`PRAGMA user_version = ${version}`);
-        }
-      }),
-    )
-    .pipe(
+  const [initialVersionRow] = yield* sql
+    .unsafe<{ readonly user_version: number }>("PRAGMA user_version")
+    .pipe(Effect.mapError(storeError("Could not read orchestration.sqlite schema version.")));
+  const initialVersion = initialVersionRow?.user_version ?? 0;
+  if (initialVersion > KNOWN_VERSION) {
+    return yield* new OrchStoreError({
+      message: `orchestration.sqlite is from a newer build (user_version ${initialVersion}, this build knows ${KNOWN_VERSION}).`,
+    });
+  }
+  if (initialVersion < KNOWN_VERSION) {
+    yield* Effect.gen(function* () {
+      yield* sql.unsafe("PRAGMA foreign_keys = OFF");
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [row] = yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version");
+          const current = row?.user_version ?? 0;
+          if (current > KNOWN_VERSION) {
+            return yield* new OrchStoreError({
+              message: `orchestration.sqlite is from a newer build (user_version ${current}, this build knows ${KNOWN_VERSION}).`,
+            });
+          }
+          for (const [version, statements] of MIGRATIONS) {
+            if (version <= current) continue;
+            for (const statement of statements) yield* sql.unsafe(statement);
+            if (version === 3) yield* importFronts(sql, options.legacyFronts, yield* now);
+            yield* sql.unsafe(`PRAGMA user_version = ${version}`);
+          }
+          const fkViolations = yield* sql.unsafe<Record<string, unknown>>(
+            "PRAGMA foreign_key_check",
+          );
+          if (fkViolations.length > 0) {
+            return yield* new OrchStoreError({
+              message: `orchestration.sqlite failed foreign_key_check after migration (${fkViolations.length} violation(s)).`,
+            });
+          }
+        }),
+      );
+    }).pipe(
+      Effect.ensuring(sql.unsafe("PRAGMA foreign_keys = ON").pipe(Effect.ignore)),
       Effect.mapError((error) =>
         error._tag === "OrchStoreError"
           ? error
           : storeError("Could not migrate orchestration.sqlite.")(error),
       ),
     );
+    const [fkAfter] = yield* sql
+      .unsafe<{ readonly foreign_keys: number }>("PRAGMA foreign_keys")
+      .pipe(Effect.mapError(storeError("Could not verify foreign_keys after migration.")));
+    if (fkAfter?.foreign_keys !== 1) {
+      return yield* new OrchStoreError({
+        message: "orchestration.sqlite failed to restore foreign_keys after migration",
+      });
+    }
+  }
   yield* retireImportedFronts(sql, options.legacyFronts);
 
   const guard = <A, E>(

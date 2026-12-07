@@ -12,8 +12,13 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { delegateRequestKey } from "./admission.ts";
-import { V13_DROP_STATEMENTS } from "./planV9.testkit.ts";
+import {
+  V13_DROP_STATEMENTS,
+  V14_TO_V13_STATEMENTS,
+  V15_TO_V14_STATEMENTS,
+} from "./planV9.testkit.ts";
 import { planDelegateNamespace } from "./plan.ts";
+import { parsePlanBatchDecisions } from "./planStore.ts";
 import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
 import {
   KNOWN_VERSION,
@@ -813,11 +818,6 @@ it.effect("enforces node triggers T-N1 through T-N11 including all 5 T-N7 bindin
         `DELETE FROM fork_orch_plan_nodes WHERE plan_id = 'plan_n' AND node_id = 'file-node'`,
         "T-N6",
       );
-      expectSqlFailure(
-        db,
-        `UPDATE fork_orch_plan_nodes SET status = 'blocked' WHERE plan_id = 'plan_n' AND node_id = 'file-node'`,
-        "T-N9",
-      );
 
       expectSqlFailure(
         db,
@@ -913,7 +913,7 @@ it.effect("enforces node triggers T-N1 through T-N11 including all 5 T-N7 bindin
 );
 
 it.effect(
-  "enforces edge, finding, decision, and stamp triggers (T-E1..4, T-F1..8, T-D1..6, T-S1..2)",
+  "enforces edge, finding, decision, and stamp triggers (T-E1..4, T-F1..8, T-D1..5, T-S1..2)",
   () =>
     withRawFile((_filename, store, db) =>
       Effect.gen(function* () {
@@ -1068,12 +1068,6 @@ it.effect(
           db,
           `DELETE FROM fork_orch_plan_decisions WHERE plan_id = 'plan_e' AND decision_id = '${decision.decisionId}'`,
           "T-D5",
-        );
-        expectSqlFailure(
-          db,
-          `UPDATE fork_orch_plan_decisions SET status = 'resolved', answer = 'Yes', resolved_by = 'owner', resolved_at = 'x'
-          WHERE plan_id = 'plan_e' AND decision_id = '${decision.decisionId}'`,
-          "T-D6",
         );
 
         yield* store.plans.transitionNodeStatus("plan_e", "pre", {
@@ -2924,4 +2918,697 @@ it.effect(
         expect((yield* store.getMode("root-live"))?.requireReviewedPlan).toBe(false);
       }).pipe(Effect.provide(layerFile(filename)));
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "allows early decision resolution while T-N15 blocks non-decision completion across resolved decisions",
+  () =>
+    withRawFile((_filename, store, db) =>
+      Effect.gen(function* () {
+        yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_early",
+          rootThreadId: "root",
+          title: "Early Decision",
+          createdBy: "root",
+          nodes: [
+            { nodeId: "sl-perf", title: "Perf", kind: "review" },
+            { nodeId: "direct-wait", title: "Direct", kind: "review" },
+            { nodeId: "release", title: "Release", kind: "review" },
+          ],
+          edges: [{ nodeId: "direct-wait", dependsOn: "sl-perf" }],
+        });
+        yield* store.plans.claimNode("plan_early", "sl-perf", claimInput("la_perf"));
+        const d1 = yield* store.plans.addDecision("plan_early", {
+          nodeId: "decision-d1",
+          title: "D1",
+          question: "Tag v0.1.3?",
+          dependsOn: ["sl-perf"],
+          createdBy: "root",
+        });
+        const d2 = yield* store.plans.addDecision("plan_early", {
+          nodeId: "decision-d2",
+          title: "D2",
+          question: "Notify channel?",
+          dependsOn: ["decision-d1"],
+          gates: ["release"],
+          createdBy: "root",
+        });
+
+        const resolved1 = yield* store.plans.resolveDecision("plan_early", d1.decision.decisionId, {
+          answer: "Tag v0.1.3",
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "owner",
+        });
+        expect(resolved1?.decision.status).toBe("resolved");
+        expect(resolved1?.node).toMatchObject({ status: "done", doneVia: "decision" });
+
+        // Chained pending decision D2 (sl-perf -> D1 [done] -> D2 [pending]) must still surface sl-perf
+        // in PlanView prerequisites and pending decision holds while sl-perf is running.
+        const viewBeforeD2 = yield* store.plans.getPlanView("root");
+        const d2View = viewBeforeD2.decisions.find((d) => d.decisionId === d2.decision.decisionId);
+        expect(d2View?.prerequisites).toContainEqual({ nodeId: "sl-perf", status: "running" });
+        expect(viewBeforeD2.counts.decisionsAwaitingPrerequisites).toBe(1);
+        const holdsBeforeD2 = yield* store.plans.listPendingDecisionHolds("root");
+        expect(
+          holdsBeforeD2.find((h) => h.decisionId === d2.decision.decisionId)?.prerequisitesPending,
+        ).toBe(1);
+
+        const resolved2 = yield* store.plans.resolveDecision("plan_early", d2.decision.decisionId, {
+          answer: "Notify",
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "owner",
+        });
+        expect(resolved2?.decision.status).toBe("resolved");
+        expect(resolved2?.node).toMatchObject({ status: "done", doneVia: "decision" });
+
+        // Direct store claimNode must also refuse claiming downstream nodes with incomplete
+        // transitive prerequisites behind resolved decisions.
+        expect(
+          yield* store.plans.claimNode(
+            "plan_early",
+            "direct-wait",
+            claimInput("la_direct_blocked"),
+          ),
+        ).toBeNull();
+        expect(
+          yield* store.plans.claimNode("plan_early", "release", claimInput("la_release_blocked")),
+        ).toBeNull();
+
+        expectSqlFailure(db, doneSql("plan_early", "direct-wait", "direct"), "T-N15");
+        expectSqlFailure(db, doneSql("plan_early", "release", "direct"), "T-N15");
+
+        const reopened2 = yield* store.plans.reopenDecision("plan_early", d2.decision.decisionId);
+        expect(reopened2?.decision.status).toBe("pending");
+        yield* store.plans.resolveDecision("plan_early", d2.decision.decisionId, {
+          answer: "Notify again",
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "owner",
+        });
+
+        yield* store.plans.transitionNodeStatus("plan_early", "sl-perf", {
+          status: "failed",
+          notes: "flake",
+        });
+        yield* store.plans.transitionNodeToPending("plan_early", "sl-perf");
+        yield* store.plans.claimNode("plan_early", "sl-perf", claimInput("la_perf2"));
+        expectSqlFailure(db, doneSql("plan_early", "release", "direct"), "T-N15");
+
+        yield* store.plans.transitionNodeStatus("plan_early", "sl-perf", {
+          status: "done",
+          doneVia: "report",
+        });
+        const doneRelease = yield* store.plans.transitionNodeStatus("plan_early", "release", {
+          status: "done",
+          doneVia: "direct",
+        });
+        expect(doneRelease?.status).toBe("done");
+        const doneDirect = yield* store.plans.transitionNodeStatus("plan_early", "direct-wait", {
+          status: "done",
+          doneVia: "direct",
+        });
+        expect(doneDirect?.status).toBe("done");
+      }),
+    ),
+);
+
+it.effect("migrates v13 to v14 on an existing plan with pending decision", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-mig", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_mig14",
+        rootThreadId: "root-mig",
+        title: "Mig14",
+        createdBy: "root-mig",
+        nodes: [
+          { nodeId: "prep", title: "Prep", kind: "review" },
+          { nodeId: "after", title: "After", kind: "review" },
+        ],
+      });
+      yield* store.plans.addDecision("plan_mig14", {
+        nodeId: "decision-d1",
+        title: "D1",
+        question: "Proceed?",
+        dependsOn: ["prep"],
+        gates: ["after"],
+        createdBy: "root-mig",
+      });
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    const db = new NodeSqlite.DatabaseSync(filename);
+    try {
+      for (const statement of V14_TO_V13_STATEMENTS) db.exec(statement);
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_decisions SET status = 'resolved', answer = 'y', resolved_by = 'owner', resolved_at = 'x' WHERE plan_id = 'plan_mig14' AND decision_id = 'D1'`,
+        "T-D6",
+      );
+    } finally {
+      db.close();
+    }
+
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const resolved = yield* store.plans.resolveDecision("plan_mig14", "D1", {
+        answer: "Proceed",
+        optionId: null,
+        deferredFindingIds: [],
+        resolvedBy: "owner",
+      });
+      expect(resolved?.decision.status).toBe("resolved");
+      const blocked = yield* Effect.flip(
+        store.plans.transitionNodeStatus("plan_mig14", "after", {
+          status: "done",
+          doneVia: "direct",
+        }),
+      );
+      expect(blocked._tag).toBe("OrchStoreError");
+    }).pipe(Effect.provide(layerFile(filename)));
+    const verifyDb = new NodeSqlite.DatabaseSync(filename);
+    try {
+      expectSqlFailure(verifyDb, doneSql("plan_mig14", "after", "direct"), "T-N15");
+    } finally {
+      verifyDb.close();
+    }
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "bounds chained decision prerequisites to maxDependsOnPerNode so PlanView decodes at 64+ upstream deps",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-cap64", { enabled: true, source: "owner" }, null);
+      const prereqIds = Array.from(
+        { length: PLAN_LIMITS.maxDependsOnPerNode },
+        (_, i) => `p-${String(i).padStart(2, "0")}`,
+      );
+      yield* store.plans.init({
+        planId: "plan_cap64",
+        rootThreadId: "root-cap64",
+        title: "Chained 64 Prereqs",
+        createdBy: "root-cap64",
+        nodes: prereqIds.map((nodeId) => ({
+          nodeId,
+          title: nodeId,
+          kind: "review" as const,
+        })),
+      });
+      const d1 = yield* store.plans.addDecision("plan_cap64", {
+        nodeId: "decision-d1",
+        title: "D1",
+        question: "First decision?",
+        dependsOn: prereqIds,
+        createdBy: "root-cap64",
+      });
+      const d2 = yield* store.plans.addDecision("plan_cap64", {
+        nodeId: "decision-d2",
+        title: "D2",
+        question: "Second decision?",
+        dependsOn: [d1.node.nodeId],
+        createdBy: "root-cap64",
+      });
+      yield* store.plans.resolveDecision("plan_cap64", d1.decision.decisionId, {
+        answer: "Approved",
+        optionId: null,
+        deferredFindingIds: [],
+        resolvedBy: "owner",
+      });
+
+      const view = yield* store.plans.getPlanView("root-cap64");
+      const decoded = yield* decodePlanView(view);
+      const d2View = decoded.decisions.find((d) => d.decisionId === d2.decision.decisionId);
+      expect(d2View?.prerequisites.length).toBe(PLAN_LIMITS.maxDependsOnPerNode);
+      expect(d2View?.prerequisites.every((p) => p.status !== "done")).toBe(true);
+      expect(decoded.counts.decisionsAwaitingPrerequisites).toBe(1);
+
+      const holds = yield* store.plans.listPendingDecisionHolds("root-cap64");
+      expect(holds.find((h) => h.decisionId === d2.decision.decisionId)?.prerequisitesPending).toBe(
+        PLAN_LIMITS.maxDependsOnPerNode,
+      );
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "persists 64 80-char interfaces per list and allows running -> blocked closing attempts on v15",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-v15", { enabled: true, source: "owner" }, null);
+      const produces = Array.from({ length: 64 }, (_, i) => `P${String(i).padStart(79, "a")}`);
+      const consumes = Array.from({ length: 64 }, (_, i) => `C${String(i).padStart(79, "b")}`);
+      expect(JSON.stringify(produces).length).toBeGreaterThan(5000);
+      expect(JSON.stringify(consumes).length).toBeGreaterThan(5000);
+
+      yield* store.plans.init({
+        planId: "plan_v15_iface",
+        rootThreadId: "root-v15",
+        title: "V15 Interfaces",
+        createdBy: "root-v15",
+        nodes: [
+          { nodeId: "producer", title: "Producer", kind: "seam", produces },
+          { nodeId: "consumer", title: "Consumer", kind: "lane", produces: [], consumes },
+        ],
+        edges: [{ nodeId: "consumer", dependsOn: "producer" }],
+      });
+      const storedProd = (yield* store.plans.getNode("plan_v15_iface", "producer"))!;
+      const storedCons = (yield* store.plans.getNode("plan_v15_iface", "consumer"))!;
+      expect(storedProd.produces).toEqual(produces);
+      expect(storedCons.consumes).toEqual(consumes);
+
+      yield* store.plans.claimNode("plan_v15_iface", "producer", claimInput("la_v15"));
+      const beforeBlock = yield* store.plans.listAttempts("plan_v15_iface", "producer");
+      expect(beforeBlock).toHaveLength(1);
+      expect(beforeBlock[0]?.endedAt).toBeNull();
+
+      const blocked = yield* store.plans.transitionNodeStatus("plan_v15_iface", "producer", {
+        status: "blocked",
+        notes: "needs review follow-up",
+      });
+      expect(blocked?.status).toBe("blocked");
+      expect(blocked?.finishedAt).not.toBeNull();
+      const afterBlock = yield* store.plans.listAttempts("plan_v15_iface", "producer");
+      expect(afterBlock[0]?.endedAt).not.toBeNull();
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("migrates a populated v14 file to v15 preserving FKs, triggers, and data", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-mig15", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_mig15",
+        rootThreadId: "root-mig15",
+        title: "Mig15",
+        createdBy: "root-mig15",
+        nodes: [
+          { nodeId: "seam-1", title: "Seam", kind: "seam", ownedFiles: ["src/a.ts"] },
+          { nodeId: "rev-1", title: "Review", kind: "review" },
+        ],
+        edges: [{ nodeId: "rev-1", dependsOn: "seam-1" }],
+      });
+      yield* store.plans.claimNode("plan_mig15", "seam-1", {
+        launchAttemptId: "la_1",
+        dispatchCommandId: "cmd-1",
+        clientRequestAlias: null,
+        claimRootHead: SHA_A,
+        threadId: "t-seam",
+        worktreePath: "/wt/seam",
+        baseCommitSha: SHA_A,
+        baseSource: "prepared",
+      });
+      const { stamp } = yield* store.plans.appendStamp("plan_mig15", "seam-1", {
+        launchAttemptId: "la_1",
+        worktreePath: "/wt/seam",
+        baseCommitSha: SHA_A,
+        verifiedHeadSha: SHA_B,
+        diffHash: HASH_A,
+        policyRevision: 1,
+        changedCount: 1,
+        statsJson: "{}",
+        verifiedBy: "root-mig15",
+      });
+      yield* store.plans.attachStampToNode("plan_mig15", "seam-1", stamp.stampId, SHA_B, false);
+      yield* store.plans.addFinding("plan_mig15", {
+        source: "review",
+        severity: "P1",
+        summary: "open issue",
+        nodeId: "rev-1",
+        status: "assigned",
+        createdBy: "root-mig15",
+      });
+      yield* store.plans.addDecision("plan_mig15", {
+        nodeId: "decision-d1",
+        title: "D1",
+        question: "Proceed?",
+        dependsOn: ["seam-1"],
+        createdBy: "root-mig15",
+      });
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    const produces64 = Array.from({ length: 64 }, (_, i) => `I${String(i).padStart(79, "x")}`);
+    const db = new NodeSqlite.DatabaseSync(filename);
+    try {
+      for (const statement of V15_TO_V14_STATEMENTS) db.exec(statement);
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_nodes SET produces_json = '${JSON.stringify(produces64)}' WHERE plan_id = 'plan_mig15' AND node_id = 'seam-1'`,
+        "CHECK constraint failed",
+      );
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_nodes SET status = 'blocked' WHERE plan_id = 'plan_mig15' AND node_id = 'seam-1'`,
+        "T-N9",
+      );
+    } finally {
+      db.close();
+    }
+
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const updated = yield* store.plans.updateNode("plan_mig15", "rev-1", {
+        produces: produces64,
+        consumes: produces64,
+      });
+      expect(updated?.produces).toEqual(produces64);
+      expect(updated?.consumes).toEqual(produces64);
+      const blocked = yield* store.plans.transitionNodeStatus("plan_mig15", "seam-1", {
+        status: "blocked",
+        notes: "blocked after v15",
+      });
+      expect(blocked?.status).toBe("blocked");
+      const snap = (yield* store.plans.getSnapshot("plan_mig15"))!;
+      expect(snap.nodes).toHaveLength(3);
+      expect(snap.edges).toHaveLength(2);
+      expect(snap.stamps).toHaveLength(1);
+      expect(snap.findings).toHaveLength(1);
+      expect(snap.decisions).toHaveLength(1);
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    const checkDb = new NodeSqlite.DatabaseSync(filename);
+    try {
+      expect(checkDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(
+        (checkDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+      ).toBe(KNOWN_VERSION);
+    } finally {
+      checkDb.close();
+    }
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "round-trips decision context/supersedesDecisionId, enforces T-D1/FK/self-check, and separates structural spec from runtime notes",
+  () =>
+    withRawFile((_filename, store, db) =>
+      Effect.gen(function* () {
+        yield* store.putMode("root-v16", { enabled: true, source: "owner" }, null);
+        yield* store.putMode("root-v16-other", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_v16",
+          rootThreadId: "root-v16",
+          title: "V16 Features",
+          createdBy: "root-v16",
+          nodes: [
+            { nodeId: "a", title: "Node A", kind: "build", spec: "initial spec", notes: null },
+            { nodeId: "b", title: "Node B", kind: "build", spec: "spec B" },
+          ],
+        });
+        yield* store.plans.init({
+          planId: "plan_v16_other",
+          rootThreadId: "root-v16-other",
+          title: "Other Plan",
+          createdBy: "root-v16-other",
+        });
+
+        const d1 = yield* store.plans.addDecision("plan_v16", {
+          nodeId: "decision-d1",
+          title: "D1",
+          question: "q".repeat(PLAN_LIMITS.maxDecisionQuestion),
+          context: "c".repeat(PLAN_LIMITS.maxDecisionContext),
+          createdBy: "root-v16",
+        });
+        expect(d1.decision.context).toBe("c".repeat(PLAN_LIMITS.maxDecisionContext));
+        expect(d1.decision.supersedesDecisionId).toBeNull();
+
+        const d2 = yield* store.plans.addDecision("plan_v16", {
+          nodeId: "decision-d2",
+          title: "D2",
+          question: "Follow-up?",
+          context: "Narrowing D1",
+          supersedesDecisionId: d1.decision.decisionId,
+          createdBy: "root-v16",
+        });
+        expect(d2.decision.context).toBe("Narrowing D1");
+        expect(d2.decision.supersedesDecisionId).toBe(d1.decision.decisionId);
+
+        const view = yield* store.plans.getPlanView("root-v16");
+        const decoded = yield* decodePlanView(view);
+        expect(
+          decoded.decisions.find((d) => d.decisionId === d1.decision.decisionId),
+        ).toMatchObject({
+          context: "c".repeat(PLAN_LIMITS.maxDecisionContext),
+          supersedesDecisionId: null,
+        });
+        expect(
+          decoded.decisions.find((d) => d.decisionId === d2.decision.decisionId),
+        ).toMatchObject({
+          context: "Narrowing D1",
+          supersedesDecisionId: d1.decision.decisionId,
+        });
+        const viewA = decoded.nodes.find((n) => n.nodeId === "a")!;
+        expect("spec" in viewA).toBe(false);
+
+        expectSqlFailure(
+          db,
+          `UPDATE fork_orch_plan_decisions SET context = 'mutated' WHERE plan_id = 'plan_v16' AND decision_id = 'D2'`,
+          "T-D1",
+        );
+        expectSqlFailure(
+          db,
+          `UPDATE fork_orch_plan_decisions SET supersedes_decision_id = NULL WHERE plan_id = 'plan_v16' AND decision_id = 'D2'`,
+          "T-D1",
+        );
+        expectSqlFailure(
+          db,
+          `UPDATE fork_orch_plan_decisions SET supersedes_decision_id = 'D2' WHERE plan_id = 'plan_v16' AND decision_id = 'D1'`,
+          "T-D1",
+        );
+
+        db.exec(
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at)
+            VALUES ('plan_v16', 'decision-self', 'Self', 'decision', 'pending', 9, 1, 'x', 'x')`,
+        );
+        expectSqlFailure(
+          db,
+          `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at, supersedes_decision_id)
+            VALUES ('plan_v16', 'D9', 'decision-self', 'Self?', 'pending', 'root-v16', 1, 'x', 'x', 'D9')`,
+          "CHECK constraint failed",
+        );
+        expectSqlFailure(
+          db,
+          `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at, supersedes_decision_id)
+            VALUES ('plan_v16', 'D9', 'decision-self', 'Missing?', 'pending', 'root-v16', 1, 'x', 'x', 'D99')`,
+          "FOREIGN KEY constraint failed",
+        );
+        db.exec(
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at)
+            VALUES ('plan_v16_other', 'decision-cross', 'Cross', 'decision', 'pending', 0, 1, 'x', 'x')`,
+        );
+        expectSqlFailure(
+          db,
+          `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at, supersedes_decision_id)
+            VALUES ('plan_v16_other', 'D1', 'decision-cross', 'Cross?', 'pending', 'root-v16-other', 1, 'x', 'x', 'D2')`,
+          "FOREIGN KEY constraint failed",
+        );
+
+        // Notes updates are non-structural; spec updates bump structuralRevision.
+        const beforeNotes = (yield* store.plans.get("plan_v16"))!;
+        yield* store.plans.updateNode("plan_v16", "a", { notes: "runtime progress" });
+        const afterNotes = (yield* store.plans.get("plan_v16"))!;
+        expect(afterNotes.structuralRevision).toBe(beforeNotes.structuralRevision);
+        expect(yield* store.plans.getNode("plan_v16", "a")).toMatchObject({
+          spec: "initial spec",
+          notes: "runtime progress",
+        });
+
+        yield* store.plans.updateNode("plan_v16", "a", { spec: "revised spec" });
+        const afterSpec = (yield* store.plans.get("plan_v16"))!;
+        expect(afterSpec.structuralRevision).toBe(beforeNotes.structuralRevision + 1);
+        expect(yield* store.plans.getNode("plan_v16", "a")).toMatchObject({
+          spec: "revised spec",
+          notes: "runtime progress",
+        });
+
+        // Claim -> fail -> retry with notes does not bump structuralRevision and preserves spec.
+        yield* store.plans.claimNode("plan_v16", "a", claimInput("la_v16_a"));
+        yield* store.plans.transitionNodeStatus("plan_v16", "a", {
+          status: "failed",
+          notes: "attempt 1 crashed",
+        });
+        yield* store.plans.transitionNodeToPending("plan_v16", "a", {
+          notes: "retrying with fix",
+        });
+        expect((yield* store.plans.get("plan_v16"))!.structuralRevision).toBe(
+          afterSpec.structuralRevision,
+        );
+        expect(yield* store.plans.getNode("plan_v16", "a")).toMatchObject({
+          spec: "revised spec",
+          notes: "retrying with fix",
+        });
+
+        // T-N8 freezes spec on done nodes while keeping notes editable.
+        yield* store.plans.transitionNodeStatus("plan_v16", "b", {
+          status: "done",
+          doneVia: "direct",
+          notes: "done B",
+        });
+        expectSqlFailure(
+          db,
+          `UPDATE fork_orch_plan_nodes SET spec = 'altered' WHERE plan_id = 'plan_v16' AND node_id = 'b'`,
+          "T-N8",
+        );
+        const doneWithNotes = yield* store.plans.updateNode("plan_v16", "b", {
+          notes: "post-done note",
+        });
+        expect(doneWithNotes).toMatchObject({ spec: "spec B", notes: "post-done note" });
+      }),
+    ),
+);
+
+it.effect(
+  "reopenDecision abandons matching pending batch outbox rows by exact decision ID token without touching D10",
+  () =>
+    Effect.gen(function* () {
+      expect(parsePlanBatchDecisions("D1:2,D2:3")).toEqual([
+        { decisionId: "D1", revision: 2 },
+        { decisionId: "D2", revision: 3 },
+      ]);
+      expect(parsePlanBatchDecisions("D10:2")).toEqual([{ decisionId: "D10", revision: 2 }]);
+      expect(parsePlanBatchDecisions(null)).toBeNull();
+      expect(parsePlanBatchDecisions("")).toBeNull();
+      expect(parsePlanBatchDecisions("D0:1")).toBeNull();
+      expect(parsePlanBatchDecisions("D1:2,D1:3")).toBeNull();
+      expect(parsePlanBatchDecisions("D1:99999999999999999999")).toBeNull();
+
+      const store = yield* OrchStore;
+      yield* store.putMode("root-batch-reopen", { enabled: true, source: "owner" }, null);
+      yield* store.putMode("root-batch-other", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_batch_reopen",
+        rootThreadId: "root-batch-reopen",
+        title: "Batch Reopen Store Plan",
+        createdBy: "root-batch-reopen",
+      });
+      yield* store.plans.init({
+        planId: "plan_batch_reopen_other",
+        rootThreadId: "root-batch-other",
+        title: "Other Plan",
+        createdBy: "root-batch-other",
+      });
+
+      const decisionIds: Array<string> = [];
+      for (let i = 1; i <= 10; i += 1) {
+        const added = yield* store.plans.addDecision("plan_batch_reopen", {
+          nodeId: `dec-${i}`,
+          title: `Decision ${i}`,
+          question: `Question ${i}?`,
+          createdBy: i <= 2 ? "lead-a" : "root-batch-reopen",
+        });
+        decisionIds.push(added.decision.decisionId);
+      }
+      expect(decisionIds[0]).toBe("D1");
+      expect(decisionIds[1]).toBe("D2");
+      expect(decisionIds[9]).toBe("D10");
+
+      for (const decisionId of ["D1", "D2", "D10"] as const) {
+        yield* store.plans.resolveDecision("plan_batch_reopen", decisionId, {
+          answer: `answer-${decisionId}`,
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "session:owner",
+        });
+      }
+
+      const singleRow = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision:plan_batch_reopen:D1:2:root",
+        messageId: "message:umcode-orch:plan-decision:plan_batch_reopen:D1:2:root",
+        threadId: "root-batch-reopen",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision:plan_batch_reopen:D1:2:root",
+        subjectId: "plan_batch_reopen/D1",
+        fromRevision: 2,
+        text: "single D1",
+        createdBy: "user",
+      });
+      const rootBatch12 = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision-batch:plan_batch_reopen:20:root",
+        messageId: "message:umcode-orch:plan-decision-batch:plan_batch_reopen:20:root",
+        threadId: "root-batch-reopen",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision_batch:plan_batch_reopen:20:root",
+        subjectId: "plan_batch_reopen/batch:20",
+        fromRevision: 20,
+        title: "D1:2,D2:2",
+        text: "batch D1 D2 for root",
+        createdBy: "user",
+      });
+      const leadBatch12 = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision-batch:plan_batch_reopen:20:creator:lead-a",
+        messageId: "message:umcode-orch:plan-decision-batch:plan_batch_reopen:20:creator:lead-a",
+        threadId: "lead-a",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision_batch:plan_batch_reopen:20:creator:lead-a",
+        subjectId: "plan_batch_reopen/batch:20",
+        fromRevision: 20,
+        title: "D1:2,D2:2",
+        text: "batch D1 D2 for lead-a",
+        createdBy: "user",
+      });
+      const rootBatch10 = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision-batch:plan_batch_reopen:21:root",
+        messageId: "message:umcode-orch:plan-decision-batch:plan_batch_reopen:21:root",
+        threadId: "root-batch-reopen",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision_batch:plan_batch_reopen:21:root",
+        subjectId: "plan_batch_reopen/batch:21",
+        fromRevision: 21,
+        title: "D10:2",
+        text: "batch D10 only",
+        createdBy: "user",
+      });
+      const otherPlanBatch = yield* store.enqueueOutbox({
+        commandId: "command:umcode-orch:plan-decision-batch:plan_batch_reopen_other:20:root",
+        messageId: "message:umcode-orch:plan-decision-batch:plan_batch_reopen_other:20:root",
+        threadId: "root-batch-other",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision_batch:plan_batch_reopen_other:20:root",
+        subjectId: "plan_batch_reopen_other/batch:20",
+        fromRevision: 20,
+        title: "D1:2",
+        text: "other plan D1",
+        createdBy: "user",
+      });
+
+      const reopened = (yield* store.plans.reopenDecision(
+        "plan_batch_reopen",
+        "D1",
+        "decision reopened",
+      ))!;
+      expect(reopened.decision.status).toBe("pending");
+      expect(reopened.abandonedOutbox).toBe(3);
+      expect(
+        reopened.abandonedBatchRows.toSorted((a, b) => a.threadId.localeCompare(b.threadId)),
+      ).toEqual([
+        { threadId: "lead-a", title: "D1:2,D2:2" },
+        { threadId: "root-batch-reopen", title: "D1:2,D2:2" },
+      ]);
+
+      expect(yield* store.getOutbox(singleRow.commandId)).toMatchObject({
+        state: "abandoned",
+        lastError: "decision reopened",
+      });
+      expect(yield* store.getOutbox(rootBatch12.commandId)).toMatchObject({
+        state: "abandoned",
+        lastError: "decision reopened",
+      });
+      expect(yield* store.getOutbox(leadBatch12.commandId)).toMatchObject({
+        state: "abandoned",
+        lastError: "decision reopened",
+      });
+      expect(yield* store.getOutbox(rootBatch10.commandId)).toMatchObject({
+        state: "pending",
+      });
+      expect(yield* store.getOutbox(otherPlanBatch.commandId)).toMatchObject({
+        state: "pending",
+      });
+    }).pipe(Effect.provide(layerMemory)),
 );

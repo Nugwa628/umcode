@@ -338,7 +338,9 @@ it.effect("returns a null full view without a plan and refuses a foreign cursor"
       "not a plan_full cursor",
     );
     expect(
-      yield* flipMessage(getPlanFull({ rootThreadId: ROOT, planId, cursor: "pf1:plan_other:1:0" })),
+      yield* flipMessage(
+        getPlanFull({ rootThreadId: ROOT, planId, cursor: "pf2:plan_other:1:1:0" }),
+      ),
     ).toContain("call plan_full again without cursor");
   }).pipe(Effect.provide(env(world())));
 });
@@ -360,7 +362,9 @@ it.effect("pages plan_full with meta on page one only and a stable cursor", () =
     expect(first.full!.page).toMatchObject({ offset: 0, total: 7 });
     expect(first.review).toMatchObject({ state: "unreviewed" });
     const plan = (yield* store.plans.get(planId))!;
-    expect(first.nextCursor).toBe(`pf1:${planId}:${plan.structuralRevision}:3`);
+    expect(first.nextCursor).toBe(
+      `pf2:${planId}:${plan.structuralRevision}:${plan.nextDecision}:3`,
+    );
 
     const second = yield* getPlanFull({
       rootThreadId: ROOT,
@@ -376,13 +380,30 @@ it.effect("pages plan_full with meta on page one only and a stable cursor", () =
     expect(last.full!.nodes.map((node) => node.nodeId)).toEqual(["n6"]);
     expect(last.nextCursor).toBeNull();
 
+    // Concurrent decision_add (even with low sortKey) invalidates the cursor without dropping plan approval.
+    yield* addPlanDecision({
+      rootThreadId: ROOT,
+      callerId: ROOT,
+      canGate: true,
+      planId,
+      question: "Mid-page decision?",
+      sortKey: 0,
+    });
+    expect(
+      yield* flipMessage(getPlanFull({ rootThreadId: ROOT, cursor: second.nextCursor!, limit: 3 })),
+    ).toContain("call plan_full again without cursor");
+
+    const refreshed = yield* getPlanFull({ rootThreadId: ROOT, planId, limit: 3 });
+    expect(refreshed.nextCursor).not.toBeNull();
     yield* addPlanNode({
       rootThreadId: ROOT,
       planId,
       node: { nodeId: "late", title: "L", kind: "build" },
     });
     expect(
-      yield* flipMessage(getPlanFull({ rootThreadId: ROOT, cursor: second.nextCursor!, limit: 3 })),
+      yield* flipMessage(
+        getPlanFull({ rootThreadId: ROOT, cursor: refreshed.nextCursor!, limit: 3 }),
+      ),
     ).toContain("call plan_full again without cursor");
   }).pipe(Effect.provide(env(world())));
 });
@@ -394,10 +415,22 @@ it.effect("splits plan_full pages by bytes and never drops or repeats a node", (
     title: `Node ${index}`,
     kind: "build" as const,
     notes: "\u0001".repeat(1000),
+    spec: "\u0001".repeat(1000),
     ...(index > 0 ? { dependsOn: [`n${index - 1}`] } : {}),
   }));
   return Effect.gen(function* () {
     const { planId } = yield* setup(nodes);
+    for (let i = 0; i < 120; i += 1) {
+      yield* addPlanFinding({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        planId,
+        source: "review",
+        severity: "P2",
+        summary: `Finding ${i}`,
+        note: "\u0001".repeat(1000),
+      });
+    }
     const seen: Array<string> = [];
     let cursor: string | undefined;
     let pages = 0;
@@ -421,10 +454,12 @@ it.effect("splits plan_full pages by bytes and never drops or repeats a node", (
 
 it.effect("classifies writes: only structural ones drop an approval", () => {
   resetPlanRuntimeForTests();
+  const fake = world();
   return Effect.gen(function* () {
     const { store, planId } = yield* setup([
       { nodeId: "a", title: "A", kind: "build" },
       { nodeId: "b", title: "B", kind: "build", dependsOn: ["a"] },
+      { nodeId: "r", title: "R", kind: "review" },
     ]);
     const approve = Effect.gen(function* () {
       const plan = (yield* store.plans.get(planId))!;
@@ -468,22 +503,8 @@ it.effect("classifies writes: only structural ones drop an approval", () => {
       ),
     ).toEqual(keeps);
     expect(
-      yield* stateAfter(updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", notes: "n" })),
-    ).toEqual(drops);
-    expect(
-      yield* stateAfter(
-        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", status: "pending" }),
-      ),
-    ).toEqual(drops);
-    expect(
-      yield* stateAfter(
-        updatePlanPolicy({
-          rootThreadId: ROOT,
-          planId,
-          policy: { rules: [], builtins: ["no_multiline_comments"] },
-        }),
-      ),
-    ).toEqual(drops);
+      yield* stateAfter(updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r", notes: "rev" })),
+    ).toEqual(keeps);
     expect(
       yield* stateAfter(
         addPlanDecision({
@@ -498,11 +519,150 @@ it.effect("classifies writes: only structural ones drop an approval", () => {
           ],
         }),
       ),
+    ).toEqual(keeps);
+    // Runtime lifecycle transitions and runtime notes keep approval.
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "running",
+          threadId: WORKER,
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", notes: "in-flight log" }),
+      ),
+    ).toEqual(keeps);
+    fake.idle(WORKER);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "failed",
+          notes: "flake on first run",
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "pending",
+          notes: "retrying cleanly",
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "running",
+          threadId: WORKER,
+        }),
+      ),
+    ).toEqual(keeps);
+    fake.idle(WORKER);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "blocked",
+          notes: "waiting on external fix",
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", status: "pending" }),
+      ),
+    ).toEqual(keeps);
+    // Runtime notes never invalidate approval; spec edits, reopening done work, policy edits, and node removal drop approval.
+    expect(
+      yield* stateAfter(updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", notes: "n" })),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "Build B cleanly" }),
+      ),
+    ).toEqual(drops);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "running",
+          threadId: WORKER,
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", status: "failed", notes: "oom" }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "Build B with less RAM" }),
+      ),
+    ).toEqual(drops);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "blocked",
+          notes: "waiting on fix",
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "Updated blocked spec" }),
+      ),
+    ).toEqual(drops);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "pending",
+          notes: "retry",
+        }),
+      ),
+    ).toEqual(keeps);
+    expect(
+      yield* stateAfter(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", status: "pending" }),
+      ),
+    ).toEqual(drops);
+    expect(
+      yield* stateAfter(
+        updatePlanPolicy({
+          rootThreadId: ROOT,
+          planId,
+          policy: { rules: [], builtins: ["no_multiline_comments"] },
+        }),
+      ),
     ).toEqual(drops);
     expect(yield* stateAfter(removePlanNode({ rootThreadId: ROOT, planId, nodeId: "b" }))).toEqual(
       drops,
     );
-  }).pipe(Effect.provide(env(world())));
+  }).pipe(Effect.provide(env(fake)));
 });
 
 it.effect("refuses an archived or deleted reviewer thread and accepts an unarchived one", () => {
@@ -634,3 +794,112 @@ it.effect("reads plan_full inside one transaction", () => {
     ),
   );
 });
+
+it.effect(
+  "returns doneVia, attestedSha, workspace, ambientFiles, and untruncated finding notes in plan_full",
+  () => {
+    resetPlanRuntimeForTests();
+    const longNote = "detailed finding context ".repeat(40);
+    return Effect.gen(function* () {
+      const { store, planId } = yield* setup([
+        { nodeId: "done-direct", title: "Done Direct", kind: "build", status: "done" },
+        { nodeId: "work", title: "Work", kind: "build", dependsOn: ["done-direct"] },
+      ]);
+      const sha = "a".repeat(40);
+      yield* store.plans.transitionNodeStatus(planId, "work", {
+        status: "done",
+        doneVia: "direct",
+        attestedSha: sha,
+      });
+      yield* addPlanFinding({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        planId,
+        source: "review",
+        severity: "P1",
+        summary: "Unbound long finding",
+        note: longNote,
+      });
+
+      const full = yield* getPlanFull({ rootThreadId: ROOT, planId });
+      expect(full.full?.meta).toMatchObject({
+        title: "Reviewed",
+        workspace: { mode: "worktree" },
+        ambientFiles: [],
+      });
+      const directNode = full.full?.nodes.find((n) => n.nodeId === "done-direct");
+      const attestedNode = full.full?.nodes.find((n) => n.nodeId === "work");
+      expect(directNode).toMatchObject({ doneVia: "direct", attestedSha: null });
+      expect(attestedNode).toMatchObject({ doneVia: "direct", attestedSha: sha });
+      expect(full.full?.openFindings).toHaveLength(1);
+      expect(full.full?.openFindings?.[0]?.note).toBe(longNote);
+      expect(full.full?.openFindings?.[0]?.note?.length).toBe(1000);
+
+      // PlanView keeps finding note truncated to 80 chars for wire budgets.
+      const view = yield* store.plans.getPlanView(ROOT);
+      expect(view.findings[0]?.note?.length).toBe(80);
+      expect(view.findings[0]?.noteTruncated).toBe(true);
+    }).pipe(Effect.provide(env(world())));
+  },
+);
+
+it.effect(
+  "returns node spec and decision context/supersedesDecisionId in plan_full while omitting spec from PlanNodeView",
+  () => {
+    resetPlanRuntimeForTests();
+    const longSpec = "detailed node instructions ".repeat(35).trim();
+    const longContext = "decision background context ".repeat(40).trim();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* setup([
+        { nodeId: "work", title: "Work", kind: "build", spec: longSpec },
+        { nodeId: "plain", title: "Plain", kind: "build" },
+      ]);
+      const d1 = yield* addPlanDecision({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        canGate: true,
+        planId,
+        question: "Initial approach?",
+        context: longContext,
+      });
+      const d2 = yield* addPlanDecision({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        canGate: true,
+        planId,
+        question: "Follow-up approach?",
+        supersedesDecisionId: d1.decision.decisionId,
+      });
+
+      const full = yield* getPlanFull({ rootThreadId: ROOT, planId });
+      const workFull = full.full?.nodes.find((node) => node.nodeId === "work");
+      const plainFull = full.full?.nodes.find((node) => node.nodeId === "plain");
+      expect(workFull?.spec).toBe(longSpec);
+      expect(plainFull?.spec).toBeNull();
+      expect(full.full?.decisions).toEqual([
+        expect.objectContaining({
+          decisionId: d1.decision.decisionId,
+          context: longContext,
+          supersedesDecisionId: null,
+        }),
+        expect.objectContaining({
+          decisionId: d2.decision.decisionId,
+          context: null,
+          supersedesDecisionId: d1.decision.decisionId,
+        }),
+      ]);
+
+      const view = yield* store.plans.getPlanView(ROOT);
+      const workView = view.nodes.find((node) => node.nodeId === "work")!;
+      expect("spec" in workView).toBe(false);
+      expect(view.decisions.find((d) => d.decisionId === d1.decision.decisionId)).toMatchObject({
+        context: longContext,
+        supersedesDecisionId: null,
+      });
+      expect(view.decisions.find((d) => d.decisionId === d2.decision.decisionId)).toMatchObject({
+        context: null,
+        supersedesDecisionId: d1.decision.decisionId,
+      });
+    }).pipe(Effect.provide(env(world())));
+  },
+);

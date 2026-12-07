@@ -968,9 +968,11 @@ export const validatePlanGate1 = (
   for (let a = 0; a < n && !budget.exceeded; a++) {
     const patsA = parsedPatternsByNode[a]!;
     if (patsA.length === 0) continue;
+    if (sortedNodes[a]!.status === "done") continue;
     for (let b = a + 1; b < n && !budget.exceeded; b++) {
       const patsB = parsedPatternsByNode[b]!;
       if (patsB.length === 0) continue;
+      if (sortedNodes[b]!.status === "done") continue;
       if (isAncestor(a, b) || isAncestor(b, a)) continue;
 
       const collisions: [number, number][] = [];
@@ -1192,6 +1194,60 @@ export const gateDeltaAllowsWrite = (
   after: GateValidationResult,
 ): boolean => computeGateDelta(before, after).allowed;
 
+export interface PrereqNodeInput {
+  readonly nodeId: string;
+  readonly kind: PlanNodeKind;
+  readonly status?: PlanNodeStatus;
+  readonly dependsOn?: readonly string[];
+}
+
+const collectIncompletePrerequisites = (
+  nodeId: string,
+  nodeById: ReadonlyMap<string, { readonly kind: PlanNodeKind; readonly status: PlanNodeStatus }>,
+  depsById: ReadonlyMap<string, ReadonlySet<string>>,
+): string[] => {
+  const incomplete = new Set<string>();
+  const visited = new Set<string>([nodeId]);
+  const stack: string[] = [...(depsById.get(nodeId) ?? [])];
+  while (stack.length > 0) {
+    const depId = stack.pop()!;
+    if (visited.has(depId)) continue;
+    visited.add(depId);
+    const dep = nodeById.get(depId);
+    if (dep === undefined || dep.status !== "done") {
+      incomplete.add(depId);
+      continue;
+    }
+    if (dep.kind === "decision") {
+      for (const transitiveDepId of depsById.get(depId) ?? []) {
+        if (!visited.has(transitiveDepId)) stack.push(transitiveDepId);
+      }
+    }
+  }
+  return [...incomplete].toSorted(compareUtf8);
+};
+
+export const incompletePrerequisitesForNode = (
+  nodes: readonly PrereqNodeInput[],
+  edges: readonly GateEdgeInput[],
+  nodeId: string,
+): readonly string[] => {
+  const nodeById = new Map<
+    string,
+    { readonly kind: PlanNodeKind; readonly status: PlanNodeStatus }
+  >();
+  const depsById = new Map<string, Set<string>>();
+  for (const node of nodes) {
+    nodeById.set(node.nodeId, { kind: node.kind, status: node.status ?? "pending" });
+    depsById.set(node.nodeId, new Set<string>(node.dependsOn ?? []));
+  }
+  for (const edge of edges) {
+    const deps = depsById.get(edge.nodeId);
+    if (deps) deps.add(edge.dependsOn);
+  }
+  return collectIncompletePrerequisites(nodeId, nodeById, depsById);
+};
+
 export const readySet = (
   nodes: readonly GateNodeInput[],
   edges: readonly GateEdgeInput[],
@@ -1199,10 +1255,13 @@ export const readySet = (
 ): ReadySetResult => {
   if (!gate.valid) return { ready: [], withheld: [], dpCellsUsed: 0 };
 
-  const statusById = new Map<string, PlanNodeStatus>();
+  const nodeById = new Map<
+    string,
+    { readonly kind: PlanNodeKind; readonly status: PlanNodeStatus }
+  >();
   const depsById = new Map<string, Set<string>>();
   for (const node of nodes) {
-    statusById.set(node.nodeId, node.status ?? "pending");
+    nodeById.set(node.nodeId, { kind: node.kind, status: node.status ?? "pending" });
     const deps = new Set<string>(node.dependsOn ?? []);
     depsById.set(node.nodeId, deps);
   }
@@ -1222,15 +1281,7 @@ export const readySet = (
     if ((node.status ?? "pending") !== "pending") continue;
     if (node.kind === "decision") continue;
     if ((node.launchCount ?? 0) >= MAX_LAUNCH_COUNT) continue;
-
-    let depsDone = true;
-    for (const depId of depsById.get(node.nodeId) ?? []) {
-      if (statusById.get(depId) !== "done") {
-        depsDone = false;
-        break;
-      }
-    }
-    if (!depsDone) continue;
+    if (collectIncompletePrerequisites(node.nodeId, nodeById, depsById).length > 0) continue;
 
     if (node.ownedFiles.length > 0 && runningWithFiles.length > 0) {
       let conflictWith: string | null = null;

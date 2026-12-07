@@ -373,3 +373,260 @@ it.live(
     );
   },
 );
+
+it.live(
+  "delivers valid batch plan_decision rows, replaces surviving entries on partial reopen, and rejects stale revisions in planDecisionHolds",
+  () => {
+    resetPlanRuntimeForTests();
+    const fake = achatWorld();
+    fake.add("lead-a", { parent: "root" });
+    fake.add("lead-b", { parent: "root" });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const storeContext = yield* Layer.build(layerWithRoots(["root"]));
+        const threads = fake.layer;
+        yield* HttpRouter.serve(planRoutes({ deliverMode: "skip" }), {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(threads, ownerAuthLayer, Layer.succeedContext(storeContext)),
+          ),
+          Layer.build,
+        );
+        const client = yield* HttpClient.HttpClient;
+        return yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          for (const id of ["lead-a", "lead-b"] as const) {
+            yield* store.upsertMember({
+              threadId: id,
+              rootThreadId: "root",
+              parentThreadId: "root",
+              depth: 1,
+              kind: "subagent",
+              taskId: `task-${id}`,
+              source: "follower",
+            });
+          }
+          const view = yield* initPlan({
+            rootThreadId: "root",
+            callerId: "root",
+            title: "Batch Outbox Plan",
+            nodes: [{ nodeId: "a", title: "A", kind: "review" }],
+          });
+          const planId = view.plan!.planId;
+          const d1 = yield* addPlanDecision({
+            rootThreadId: "root",
+            callerId: "lead-a",
+            canGate: false,
+            planId,
+            question: "First?",
+          });
+          const d2 = yield* addPlanDecision({
+            rootThreadId: "root",
+            callerId: "lead-a",
+            canGate: false,
+            planId,
+            question: "Second?",
+          });
+          const d3 = yield* addPlanDecision({
+            rootThreadId: "root",
+            callerId: "lead-b",
+            canGate: false,
+            planId,
+            question: "Third?",
+          });
+
+          const resolvedRes = yield* postJson(
+            client,
+            `/api/fork/orchestration/threads/root/plans/${planId}/decisions/resolve-batch`,
+            {
+              items: [
+                {
+                  decisionId: d1.decision.decisionId,
+                  expectedRevision: d1.decision.revision,
+                  answer: { kind: "custom", text: "alpha" },
+                },
+                {
+                  decisionId: d2.decision.decisionId,
+                  expectedRevision: d2.decision.revision,
+                  answer: { kind: "custom", text: "beta" },
+                },
+                {
+                  decisionId: d3.decision.decisionId,
+                  expectedRevision: d3.decision.revision,
+                  answer: { kind: "custom", text: "gamma" },
+                },
+              ],
+            },
+          );
+          expect(resolvedRes.status).toBe(200);
+          const pendingRows = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 10);
+          expect(pendingRows).toHaveLength(3);
+          const rootRow = pendingRows.find((r) => r.threadId === "root")!;
+          const leadARow = pendingRows.find((r) => r.threadId === "lead-a")!;
+          const leadBRow = pendingRows.find((r) => r.threadId === "lead-b")!;
+          expect(rootRow.title).toBe("D1:2,D2:2,D3:2");
+          expect(leadARow.title).toBe("D1:2,D2:2");
+          expect(leadBRow.title).toBe("D3:2");
+
+          // Valid batch creator row delivers cleanly.
+          const sentLeadA = yield* deliver(leadARow);
+          expect(sentLeadA?.state).toBe("sent");
+          expect(fake.sent).toHaveLength(1);
+          expect(fake.sent[0]!.threadId).toBe("lead-a");
+
+          // Reopening D3 immediately abandons matching pending batches and replaces Root with surviving D1, D2.
+          const d3After = resolvedRes.body.view.decisions.find(
+            (d: { decisionId: string }) => d.decisionId === d3.decision.decisionId,
+          );
+          const reopenRes = yield* postJson(
+            client,
+            `/api/fork/orchestration/threads/root/plans/${planId}/decisions/${d3.decision.decisionId}/reopen`,
+            { expectedRevision: d3After.revision },
+          );
+          expect(reopenRes.status).toBe(200);
+          expect(yield* store.getOutbox(rootRow.commandId)).toMatchObject({
+            state: "abandoned",
+            lastError: "decision reopened",
+          });
+          expect(yield* store.getOutbox(leadBRow.commandId)).toMatchObject({
+            state: "abandoned",
+            lastError: "decision reopened",
+          });
+
+          const afterReopenPending = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 10);
+          expect(afterReopenPending).toHaveLength(1);
+          const replacementRoot = afterReopenPending[0]!;
+          expect(replacementRoot.threadId).toBe("root");
+          expect(replacementRoot.title).toBe("D1:2,D2:2");
+          expect(replacementRoot.text).toContain("D1: First?");
+          expect(replacementRoot.text).toContain("D2: Second?");
+          expect(replacementRoot.text).not.toContain("D3: Third?");
+
+          const sentReplacement = yield* deliver(replacementRoot);
+          expect(sentReplacement?.state).toBe("sent");
+          expect(fake.sent).toHaveLength(2);
+          expect(fake.sent[1]).toMatchObject({ threadId: "root" });
+          expect(fake.sent[1]!.text).toContain("alpha");
+          expect(fake.sent[1]!.text).toContain("beta");
+          expect(fake.sent[1]!.text).not.toContain("gamma");
+
+          // Re-delivering already-abandoned rows sends nothing.
+          expect((yield* deliver(rootRow))?.state).toBe("abandoned");
+          expect((yield* deliver(leadBRow))?.state).toBe("abandoned");
+          expect(fake.sent).toHaveLength(2);
+
+          // Final outbox safety check still rejects a pending batch row carrying an outdated decision revision.
+          const reresolved = yield* postJson(
+            client,
+            `/api/fork/orchestration/threads/root/plans/${planId}/decisions/${d3.decision.decisionId}/resolve`,
+            {
+              expectedRevision: reopenRes.body.decision.revision,
+              answer: { kind: "custom", text: "gamma-v2" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(reresolved.status).toBe(200);
+          const staleBatchRow = yield* store.enqueueOutbox({
+            commandId: `command:umcode-orch:plan-decision-batch:${planId}:stale:lead-b`,
+            messageId: `message:umcode-orch:plan-decision-batch:${planId}:stale:lead-b`,
+            threadId: "lead-b",
+            kind: "plan_decision",
+            dedupeKey: `plan_decision_batch:${planId}:stale:lead-b`,
+            subjectId: `${planId}/batch:999`,
+            fromRevision: 999,
+            title: "D3:2",
+            text: "stale batch for lead-b",
+            createdBy: "user",
+          });
+          const abandonedStale = yield* deliver(staleBatchRow);
+          expect(abandonedStale).toMatchObject({
+            state: "abandoned",
+            lastError: "plan decision superseded",
+          });
+          expect(fake.sent).toHaveLength(2);
+        }).pipe(Effect.provideContext(storeContext), Effect.provide(threads));
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    );
+  },
+);
+
+it.effect(
+  "abandons batch plan_decision rows when the plan is archived or when title metadata is missing or malformed",
+  () => {
+    resetPlanRuntimeForTests();
+    const fake = achatWorld();
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const view = yield* initPlan({
+        rootThreadId: "root",
+        callerId: "root",
+        title: "Batch Guard Plan",
+        nodes: [{ nodeId: "a", title: "A", kind: "review" }],
+      });
+      const planId = view.plan!.planId;
+      const dec = yield* addPlanDecision({
+        rootThreadId: "root",
+        callerId: "root",
+        canGate: false,
+        planId,
+        question: "Proceed?",
+      });
+      const resolved = (yield* store.plans.resolveDecision(planId, dec.decision.decisionId, {
+        answer: "yes",
+        optionId: null,
+        deferredFindingIds: [],
+        resolvedBy: "session:owner",
+      }))!;
+
+      for (const [label, title] of [
+        ["missing", undefined],
+        ["empty", ""],
+        ["bad-format", "D1:not-a-rev"],
+        [
+          "duplicate",
+          `${dec.decision.decisionId}:${resolved.decision.revision},${dec.decision.decisionId}:${resolved.decision.revision}`,
+        ],
+      ] as const) {
+        const badRow = yield* store.enqueueOutbox({
+          commandId: `command:umcode-orch:plan-decision-batch:${planId}:bad:${label}`,
+          messageId: `message:umcode-orch:plan-decision-batch:${planId}:bad:${label}`,
+          threadId: "root",
+          kind: "plan_decision",
+          dedupeKey: `plan_decision_batch:${planId}:bad:${label}`,
+          subjectId: `${planId}/batch:99`,
+          fromRevision: 99,
+          title,
+          text: "malformed batch",
+          createdBy: "user",
+        });
+        const outcome = yield* deliver(badRow);
+        expect(outcome, label).toMatchObject({
+          state: "abandoned",
+          lastError: "plan decision superseded",
+        });
+      }
+
+      const archivedRow = yield* store.enqueueOutbox({
+        commandId: `command:umcode-orch:plan-decision-batch:${planId}:arch:root`,
+        messageId: `message:umcode-orch:plan-decision-batch:${planId}:arch:root`,
+        threadId: "root",
+        kind: "plan_decision",
+        dedupeKey: `plan_decision_batch:${planId}:arch:root`,
+        subjectId: `${planId}/batch:100`,
+        fromRevision: 100,
+        title: `${dec.decision.decisionId}:${resolved.decision.revision}`,
+        text: "batch before archive",
+        createdBy: "user",
+      });
+      yield* store.plans.archive(planId, "owner_archive");
+      const archivedOutcome = yield* deliver(archivedRow);
+      expect(archivedOutcome).toMatchObject({
+        state: "abandoned",
+        lastError: "plan decision superseded",
+      });
+      expect(fake.sent).toHaveLength(0);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);

@@ -20,6 +20,7 @@ import {
   sectionStatus,
   sectionTarget,
   sharedBadge,
+  sharedStamp,
   showUseDefault,
   toggleDisabled,
   validateSlug,
@@ -400,10 +401,22 @@ describe("guideline helpers", () => {
   it("summarises the shared row per layer", () => {
     const empty = { bytes: 0, revision: 0 };
     expect(sharedBadge({ global: empty, root: empty })).toBeNull();
+    expect(
+      sharedBadge({ global: empty, root: empty, repo: { bytes: 40, fingerprint: "abc" } }),
+    ).toBe("repo ~10 tok");
     expect(sharedBadge({ global: { bytes: 80, revision: 1 }, root: empty })).toBe("global ~20 tok");
     expect(
-      sharedBadge({ global: { bytes: 80, revision: 1 }, root: { bytes: 9, revision: 2 } }),
-    ).toBe("global ~20 tok · root ~3 tok");
+      sharedBadge({
+        repo: { bytes: 40, fingerprint: "abc" },
+        global: { bytes: 80, revision: 1 },
+        root: { bytes: 9, revision: 2 },
+      }),
+    ).toBe("repo ~10 tok · global ~20 tok · root ~3 tok");
+    expect(
+      sharedStamp({ global: empty, root: empty, repo: { bytes: 40, fingerprint: "aaa" } }),
+    ).not.toBe(
+      sharedStamp({ global: empty, root: empty, repo: { bytes: 40, fingerprint: "bbb" } }),
+    );
   });
 
   const section = (over: Partial<GuidelineSection>): GuidelineSection => ({

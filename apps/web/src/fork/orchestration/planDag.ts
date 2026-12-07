@@ -77,23 +77,43 @@ export function planNodeTone(
   }
 }
 
-/** Pending, non-decision nodes whose prerequisites are done, whose review slot is free and that have launches left. */
+/** Pending, non-decision nodes whose direct and decision-transitive prerequisites are done, whose review slot is free and that have launches left. */
 export function readyPlanNodeIds(plan: PlanView): ReadonlySet<PlanNodeId> {
-  const statusById = new Map<PlanNodeId, PlanNodeStatus>();
+  const nodeById = new Map<PlanNodeId, PlanNodeView>();
+  const depsById = new Map<PlanNodeId, Array<PlanNodeId>>();
   const busySlots = new Set<string>();
   for (const node of plan.nodes) {
-    statusById.set(node.nodeId, node.status);
+    nodeById.set(node.nodeId, node);
     if (node.status === "running" && node.reviewSlot != null) busySlots.add(node.reviewSlot);
   }
-  const waiting = new Set<PlanNodeId>();
   for (const edge of plan.edges) {
-    if (statusById.has(edge.dependsOn) && statusById.get(edge.dependsOn) !== "done") {
-      waiting.add(edge.nodeId);
-    }
+    if (!nodeById.has(edge.dependsOn)) continue;
+    const list = depsById.get(edge.nodeId);
+    if (list === undefined) depsById.set(edge.nodeId, [edge.dependsOn]);
+    else list.push(edge.dependsOn);
   }
+  const hasIncompletePrereq = (startId: PlanNodeId): boolean => {
+    const visited = new Set<PlanNodeId>([startId]);
+    const stack = [...(depsById.get(startId) ?? [])];
+    while (stack.length > 0) {
+      const depId = stack.pop()!;
+      if (visited.has(depId)) continue;
+      visited.add(depId);
+      const dep = nodeById.get(depId);
+      if (dep === undefined) continue;
+      if (dep.status !== "done") return true;
+      if (dep.kind === "decision") {
+        for (const nextDep of depsById.get(depId) ?? []) {
+          if (!visited.has(nextDep)) stack.push(nextDep);
+        }
+      }
+    }
+    return false;
+  };
   const ready = new Set<PlanNodeId>();
   for (const node of plan.nodes) {
-    if (node.status !== "pending" || node.kind === "decision" || waiting.has(node.nodeId)) continue;
+    if (node.status !== "pending" || node.kind === "decision") continue;
+    if (hasIncompletePrereq(node.nodeId)) continue;
     if (node.launchCount >= PLAN_LIMITS.maxLaunchesPerNode) continue;
     if (node.kind === "review" && node.reviewSlot != null && busySlots.has(node.reviewSlot)) {
       continue;

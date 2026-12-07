@@ -312,7 +312,7 @@ const OrchDelegateTool = Tool.make("t3_orch_delegate", {
 
 const OrchGuidelinesTool = Tool.make("t3_orch_guidelines", {
   description:
-    'Inspect or edit standing role guidelines that attach automatically to delegated children. `list` returns metadata, revisions, and default-match flags for all live roles (no bodies). `get` returns stored global/root texts, built-in default text, and a preview for a local delegation from this tree\'s root checkout (for `*`, only wildcard layers). `set` writes `text` (`""` clears) at `scope` `root` (this tree; preferred) or `global` (all future trees; full-access default-mode only). `reset_default` restores a built-in global default. `set` and `reset_default` require `expectedRevision` for the target scope from `list`/`get`.',
+    'Inspect or edit standing role guidelines that attach automatically to delegated children. Repo files live at `.umcode/roles/<slug>.md` and `.umcode/roles/_all.md` (for `*`, all roles). `list` returns metadata, revisions, and default-match flags for all live roles (no bodies). `get` returns stored global/root texts, built-in default text, and a preview for a local delegation from this tree\'s root checkout (including the `repo` layer; for `*`, all wildcard layers). `set` writes `text` (`""` clears) at `scope` `root` (this tree; preferred) or `global` (all future trees; full-access default-mode only). `reset_default` restores a built-in global default. `set` and `reset_default` require `expectedRevision` for the target scope from `list`/`get`.',
   parameters: OrchGuidelinesInput,
   success: OrchGuidelinesResult,
   failure: OrchestratorMcpFailure,

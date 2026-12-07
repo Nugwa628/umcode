@@ -357,12 +357,71 @@ describe("t3_orch_guidelines get", () => {
       const sections = got.preview!.sections;
       expect(sections.length).toBeGreaterThan(0);
       for (const section of sections) {
-        expect(["global", "root"]).toContain(section.layer);
+        expect(["repo", "global", "root"]).toContain(section.layer);
         expect(section.applies).toBe("*");
         expect(section.inherited).toBe(false);
       }
       expect(got.preview!.rendered).not.toContain(REPO_MARKER);
     }).pipe(provide(world())),
+  );
+
+  it.effect(
+    "loads .umcode/roles/_all.md as the repo layer for * and attaches it to every role",
+    () =>
+      Effect.gen(function* () {
+        const allCheckout = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "guidelines-all-"));
+        try {
+          const ALL_MARKER = "REPO-ALL-ROLES-MARKER";
+          NodeFS.mkdirSync(NodePath.join(allCheckout, ".umcode", "roles"), { recursive: true });
+          NodeFS.writeFileSync(
+            NodePath.join(allCheckout, ".umcode", "roles", "_all.md"),
+            `- ${ALL_MARKER}\n`,
+          );
+          NodeFS.writeFileSync(
+            NodePath.join(allCheckout, ".umcode", "roles", "implementer.md"),
+            `- ${REPO_MARKER}\n`,
+          );
+          yield* Effect.gen(function* () {
+            yield* setup;
+            const star = yield* ok(ROOT, { action: "get", slug: "*" });
+            expect(
+              star.preview!.sections.find(
+                (section) => section.layer === "repo" && section.applies === "*",
+              ),
+            ).toMatchObject({ status: "ok", path: ".umcode/roles/_all.md" });
+            expect(star.preview!.rendered).toContain(ALL_MARKER);
+            expect(star.preview!.rendered).not.toContain(REPO_MARKER);
+
+            const impl = yield* ok(ROOT, { action: "get", slug: "implementer" });
+            expect(
+              impl.preview!.sections.find(
+                (section) => section.layer === "repo" && section.applies === "*",
+              ),
+            ).toMatchObject({ status: "ok", path: ".umcode/roles/_all.md" });
+            expect(impl.preview!.rendered).toContain(ALL_MARKER);
+            expect(impl.preview!.rendered).toContain(REPO_MARKER);
+            expect(impl.preview!.rendered.indexOf(ALL_MARKER)).toBeLessThan(
+              impl.preview!.rendered.indexOf(REPO_MARKER),
+            );
+
+            const lead = yield* ok(ROOT, { action: "get", slug: "lead" });
+            expect(lead.preview!.rendered).toContain(ALL_MARKER);
+          }).pipe(
+            provide(
+              new Phase3World()
+                .working(ROOT, { worktreePath: allCheckout })
+                .working(LEAD, subagentOf(ROOT))
+                .working(NESTED, subagentOf(LEAD))
+                .working(CAPPED, subagentOf(NESTED))
+                .working(WORKER, subagentOf(ROOT))
+                .working(SCRIPT, scriptShell)
+                .working(PLAIN),
+            ),
+          );
+        } finally {
+          NodeFS.rmSync(allCheckout, { recursive: true, force: true });
+        }
+      }),
   );
 
   it.effect("needs a known slug for get, set and reset_default", () =>

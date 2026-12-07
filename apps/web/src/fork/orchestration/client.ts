@@ -21,6 +21,8 @@ import {
   ReopenDecisionResponse,
   type ResolveDecisionRequest,
   ResolveDecisionResponse,
+  type ResolveDecisionsBatchRequest,
+  ResolveDecisionsBatchResponse,
   type SetPlanReviewRequest,
   SetPlanReviewResponse,
 } from "./planWire";
@@ -793,6 +795,9 @@ const mutatePlanAt = Effect.fn("orchestration.plan.mutate")(
 
 export const resolvePlanDecisionAt = (url: string, body: ResolveDecisionRequest) =>
   mutatePlanAt(withBody(HttpClientRequest.post(url), body), ResolveDecisionResponse);
+
+export const resolvePlanDecisionsBatchAt = (url: string, body: ResolveDecisionsBatchRequest) =>
+  mutatePlanAt(withBody(HttpClientRequest.post(url), body), ResolveDecisionsBatchResponse);
 
 export const reopenPlanDecisionAt = (url: string, body: ReopenDecisionRequest) =>
   mutatePlanAt(withBody(HttpClientRequest.post(url), body), ReopenDecisionResponse);

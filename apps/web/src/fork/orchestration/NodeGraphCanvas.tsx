@@ -1,5 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { ScanIcon, ZoomInIcon, ZoomOutIcon } from "lucide-react";
+import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
+import { Maximize2Icon, Minimize2Icon, XIcon, ZoomInIcon, ZoomOutIcon } from "lucide-react";
 import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -14,11 +15,13 @@ import {
 import { flushSync } from "react-dom";
 
 import { Button } from "~/components/ui/button";
+import { closeOpenPopups, hasOpenPopups } from "~/components/ui/open-popups";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { isEditableFocused } from "~/lib/editableFocus";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
+import { useNativeTitlebarHeight } from "~/lib/windowControlsOverlay";
 import {
   anchoredScroll,
   clampPointToSize,
@@ -47,6 +50,8 @@ export interface NodeGraphCanvasProps {
   readonly label: string;
   readonly resetKey?: string;
   readonly variant?: "fill" | "embedded";
+  readonly allowFullscreen?: boolean;
+  readonly fullscreenAside?: ReactNode;
   readonly fitAnchor?: Point;
   readonly limits?: ZoomLimits;
   readonly className?: string;
@@ -132,18 +137,22 @@ function NodeGraphControls({
   scale,
   limits,
   isFit,
+  isFullscreen,
   onZoomOut,
   onResetZoom,
   onZoomIn,
   onFit,
+  onToggleFullscreen,
 }: {
   readonly scale: number;
   readonly limits: ZoomLimits;
   readonly isFit: boolean;
+  readonly isFullscreen: boolean;
   readonly onZoomOut: () => void;
   readonly onResetZoom: () => void;
   readonly onZoomIn: () => void;
   readonly onFit: () => void;
+  readonly onToggleFullscreen: (() => void) | undefined;
 }) {
   return (
     <div
@@ -193,7 +202,7 @@ function NodeGraphControls({
       <SharedTooltipTrigger
         render={
           <Button
-            size="icon-xs"
+            size="xs"
             variant={isFit ? "secondary" : "ghost"}
             aria-pressed={isFit}
             aria-label="Fit to view"
@@ -203,8 +212,28 @@ function NodeGraphControls({
         side="top"
         label="Fit to view (0)"
       >
-        <ScanIcon className="size-3.5" />
+        Fit
       </SharedTooltipTrigger>
+      {onToggleFullscreen ? (
+        <SharedTooltipTrigger
+          render={
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+              onClick={onToggleFullscreen}
+            />
+          }
+          side="top"
+          label={isFullscreen ? "Exit fullscreen (Esc)" : "Fullscreen"}
+        >
+          {isFullscreen ? (
+            <Minimize2Icon className="size-3.5" />
+          ) : (
+            <Maximize2Icon className="size-3.5" />
+          )}
+        </SharedTooltipTrigger>
+      ) : null}
     </div>
   );
 }
@@ -214,24 +243,41 @@ export function NodeGraphCanvas({
   label,
   resetKey,
   variant = "fill",
+  allowFullscreen = true,
+  fullscreenAside,
   fitAnchor = DEFAULT_FIT_ANCHOR,
   limits = NODE_GRAPH_ZOOM_LIMITS,
   className,
   style,
   children,
 }: NodeGraphCanvasProps) {
+  const nativeTitlebarHeight = useNativeTitlebarHeight();
   const [fitViewport, setFitViewport] = useState<Size>(ZERO_SIZE);
   const [scrollbar, setScrollbar] = useState<Size | null>(null);
   const [prevResetKey, setPrevResetKey] = useState(resetKey);
   const [mode, setMode] = useState<ZoomMode>({ kind: "fit" });
   const [panning, setPanning] = useState(false);
   const [spaceHeld, setSpaceHeld] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
 
   if (prevResetKey !== resetKey) {
     setPrevResetKey(resetKey);
     setMode({ kind: "fit" });
     if (panning) setPanning(false);
+    if (fullscreen) setFullscreen(false);
   }
+
+  const isFullscreen = allowFullscreen && fullscreen;
+  const [prevIsFullscreen, setPrevIsFullscreen] = useState(isFullscreen);
+  if (prevIsFullscreen !== isFullscreen) {
+    setPrevIsFullscreen(isFullscreen);
+    setFitViewport(ZERO_SIZE);
+    setMode({ kind: "fit" });
+    if (panning) setPanning(false);
+    if (spaceHeld) setSpaceHeld(false);
+  }
+
+  const effectiveVariant = isFullscreen ? "fill" : variant;
 
   const effectiveScrollbar = scrollbar ?? ZERO_SIZE;
   const scale = scaleOf(mode, content, fitViewport, limits);
@@ -242,11 +288,13 @@ export function NodeGraphCanvas({
     scrollbar: effectiveScrollbar,
   });
 
+  const outerRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const hoveredRef = useRef(false);
   const spaceHeldRef = useRef(false);
   const scrollbarMeasuredRef = useRef(false);
   const lastResetKeyRef = useRef(resetKey);
+  const lastFullscreenRef = useRef(isFullscreen);
   const initialFitAppliedRef = useRef(false);
   const touchedRef = useRef(false);
   const pendingWheelRef = useRef<{
@@ -510,6 +558,7 @@ export function NodeGraphCanvas({
   });
 
   const attachOuter = useStableCallback((node: HTMLDivElement | null) => {
+    outerRef.current = node;
     if (node === null) return undefined;
     node.addEventListener("wheel", onWheel, { passive: false });
     node.addEventListener("gesturestart", onGestureStart, { passive: false });
@@ -523,6 +572,9 @@ export function NodeGraphCanvas({
       cancelPendingWheelZoom();
       gestureRef.current = { active: false, lastScale: 1 };
       hoveredRef.current = false;
+      if (outerRef.current === node) {
+        outerRef.current = null;
+      }
     };
   });
 
@@ -542,10 +594,12 @@ export function NodeGraphCanvas({
     return () => {
       stopResize();
       node.removeEventListener("click", onViewportClickCapture, true);
-      cancelPendingWheelZoom();
-      abortDrag();
-      clearClickSuppression();
-      viewportRef.current = null;
+      if (viewportRef.current === node) {
+        cancelPendingWheelZoom();
+        abortDrag();
+        clearClickSuppression();
+        viewportRef.current = null;
+      }
     };
   });
 
@@ -602,6 +656,44 @@ export function NodeGraphCanvas({
     setSpaceHeld(false);
   });
 
+  const setFullscreenMode = useStableCallback((next: boolean) => {
+    cancelPendingWheelZoom();
+    gestureRef.current = { active: false, lastScale: 1 };
+    abortDrag();
+    clearClickSuppression();
+    hoveredRef.current = false;
+    spaceHeldRef.current = false;
+    touchedRef.current = false;
+    initialFitAppliedRef.current = false;
+    setPanning(false);
+    setSpaceHeld(false);
+    setFitViewport(ZERO_SIZE);
+    setMode({ kind: "fit" });
+    setFullscreen(next);
+  });
+
+  const onFullscreenKeyDown = useStableCallback((event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    if (event.defaultPrevented || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    if (hasOpenPopups()) {
+      closeOpenPopups();
+      return;
+    }
+    setFullscreenMode(false);
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- intercepts Escape in capture phase while fullscreen overlay is active
+  useEffect(() => {
+    if (!isFullscreen) return undefined;
+    window.addEventListener("keydown", onFullscreenKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onFullscreenKeyDown, true);
+    };
+  }, [isFullscreen, onFullscreenKeyDown]);
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes window keydown/keyup/blur listeners for Space-pan while mounted
   useEffect(() => {
     window.addEventListener("keydown", onWindowKeyDown);
@@ -615,12 +707,14 @@ export function NodeGraphCanvas({
     };
   }, [onWindowKeyDown, onWindowKeyUp, onWindowBlur]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs native DOM scrollLeft/scrollTop and cancels pending rAF/drag on resetKey change or initial fit
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs native DOM scrollLeft/scrollTop and cancels pending rAF/drag on resetKey/fullscreen change or initial fit
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     const resetChanged = lastResetKeyRef.current !== resetKey;
-    if (resetChanged) {
+    const fullscreenChanged = lastFullscreenRef.current !== isFullscreen;
+    if (resetChanged || fullscreenChanged) {
       lastResetKeyRef.current = resetKey;
+      lastFullscreenRef.current = isFullscreen;
       cancelPendingWheelZoom();
       gestureRef.current = { active: false, lastScale: 1 };
       abortDrag();
@@ -632,7 +726,7 @@ export function NodeGraphCanvas({
     const hasMeasure =
       fitViewport.width > 0 && fitViewport.height > 0 && content.width > 0 && content.height > 0;
     if (!hasMeasure) {
-      if (resetChanged) {
+      if (resetChanged || fullscreenChanged) {
         viewport.scrollLeft = 0;
         viewport.scrollTop = 0;
       }
@@ -640,6 +734,7 @@ export function NodeGraphCanvas({
     }
     if (
       resetChanged ||
+      fullscreenChanged ||
       (!initialFitAppliedRef.current && !touchedRef.current && mode.kind === "fit")
     ) {
       const nextScroll = fitScroll(frame.sizer, frame.clientViewport, fitAnchor);
@@ -649,6 +744,7 @@ export function NodeGraphCanvas({
     }
   }, [
     resetKey,
+    isFullscreen,
     content.width,
     content.height,
     fitViewport.width,
@@ -819,7 +915,7 @@ export function NodeGraphCanvas({
     }
   };
 
-  return (
+  const canvas = (
     <div
       ref={attachOuter}
       data-node-graph
@@ -831,10 +927,10 @@ export function NodeGraphCanvas({
       }}
       className={cn(
         "relative flex min-h-0 min-w-0 flex-col",
-        variant === "fill" && "flex-1",
-        className,
+        effectiveVariant === "fill" && "flex-1",
+        !isFullscreen && className,
       )}
-      style={style}
+      style={isFullscreen ? undefined : style}
     >
       <div
         ref={attachViewport}
@@ -854,7 +950,7 @@ export function NodeGraphCanvas({
           "size-full min-h-0 min-w-0 flex-1 select-none bg-muted/20 cursor-grab [touch-action:pan-x_pan-y]",
           "outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           "data-[panning]:cursor-grabbing data-[panning]:**:cursor-grabbing data-[space-pan]:**:cursor-grab",
-          variant === "fill" ? "overscroll-contain" : "overscroll-x-contain",
+          effectiveVariant === "fill" ? "overscroll-contain" : "overscroll-x-contain",
         )}
         onPointerDown={onPointerDown}
         onAuxClick={onAuxClick}
@@ -883,11 +979,73 @@ export function NodeGraphCanvas({
         scale={scale}
         limits={limits}
         isFit={mode.kind === "fit"}
+        isFullscreen={isFullscreen}
         onZoomOut={() => zoomTo(scale / NODE_GRAPH_ZOOM_STEP)}
         onResetZoom={() => zoomTo(1)}
         onZoomIn={() => zoomTo(scale * NODE_GRAPH_ZOOM_STEP)}
         onFit={fit}
+        onToggleFullscreen={allowFullscreen ? () => setFullscreenMode(!isFullscreen) : undefined}
       />
     </div>
+  );
+
+  return (
+    <>
+      {isFullscreen ? null : canvas}
+      {allowFullscreen ? (
+        <DialogPrimitive.Root
+          open={isFullscreen}
+          modal
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setFullscreenMode(false);
+          }}
+        >
+          <DialogPrimitive.Portal>
+            <DialogPrimitive.Viewport className="fixed inset-0 z-50 flex flex-col [-webkit-app-region:no-drag]">
+              <DialogPrimitive.Popup
+                aria-label={`${label} fullscreen`}
+                initialFocus={() => viewportRef.current ?? true}
+                finalFocus={() =>
+                  outerRef.current?.querySelector<HTMLButtonElement>(
+                    'button[aria-label="Fullscreen"]',
+                  ) ?? false
+                }
+                className="flex size-full min-h-0 flex-col bg-background outline-none [-webkit-app-region:no-drag]"
+                style={nativeTitlebarHeight > 0 ? { paddingTop: nativeTitlebarHeight } : undefined}
+              >
+                <div
+                  data-node-graph-fullscreen-header
+                  data-node-graph-no-pan
+                  className="flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 pl-(--workspace-gutter-start) pr-(--workspace-gutter-end) wco:pr-(--workspace-native-controls-inset) [-webkit-app-region:no-drag]"
+                >
+                  <span className="truncate text-xs font-medium text-foreground">{label}</span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    aria-label="Close fullscreen"
+                    onClick={() => setFullscreenMode(false)}
+                  >
+                    <XIcon className="size-3.5" />
+                    Close
+                  </Button>
+                </div>
+                <div className="flex min-h-0 flex-1 overflow-hidden">
+                  {isFullscreen ? canvas : null}
+                  {fullscreenAside ? (
+                    <aside
+                      data-node-graph-fullscreen-aside
+                      data-node-graph-no-pan
+                      className="min-h-0 shrink-0 overflow-y-auto border-l border-border/70 bg-background"
+                    >
+                      {fullscreenAside}
+                    </aside>
+                  ) : null}
+                </div>
+              </DialogPrimitive.Popup>
+            </DialogPrimitive.Viewport>
+          </DialogPrimitive.Portal>
+        </DialogPrimitive.Root>
+      ) : null}
+    </>
   );
 }

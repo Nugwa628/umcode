@@ -12,6 +12,7 @@ export const PLAN_LIMITS = {
   maxPlanTitle: 80,
   maxNodeTitle: 80,
   maxNodeNotesStored: 1000,
+  maxNodeSpecStored: 1000,
   maxNodeNotesView: 80,
   maxArtifactPath: 100,
   maxDependsOnPerNode: 64,
@@ -23,8 +24,8 @@ export const PLAN_LIMITS = {
   maxWildcardsPerPattern: 6,
   maxLeadingWildcardPatterns: 16,
   maxPathLength: 256,
-  maxInterfacesPerList: 16,
-  maxInterfaceRefsPerPlan: 200,
+  maxInterfacesPerList: 64,
+  maxInterfaceRefsPerPlan: 512,
   maxInterfaceName: 80,
   maxFindings: 120,
   maxFindingSummary: 120,
@@ -33,9 +34,10 @@ export const PLAN_LIMITS = {
   maxFindingSource: 40,
   maxDecisions: 24,
   maxPendingDecisionsAgent: 20,
-  maxDecisionQuestion: 400,
+  maxDecisionQuestion: 800,
+  maxDecisionContext: 1200,
   maxDecisionOptions: 6,
-  maxDecisionOptionLabel: 60,
+  maxDecisionOptionLabel: 120,
   maxDecisionOptionId: 48,
   maxDecisionLinkedFindings: 20,
   maxDecisionAnswerStored: 2000,
@@ -71,7 +73,7 @@ export const PLAN_LIMITS = {
   maxAmbientFiles: 16,
   maxWorkspacePath: 1024,
   maxReviewNote: 1000,
-  maxPlanFullPageBytes: 512 * 1024,
+  maxPlanFullPageBytes: 1536 * 1024,
 } as const;
 
 /** @public */
@@ -158,6 +160,8 @@ export type PlanArchiveReason = typeof PlanArchiveReason.Type;
 
 export const PlanNodeKind = Schema.Literals(["seam", "lane", "build", "review", "decision"]);
 export type PlanNodeKind = typeof PlanNodeKind.Type;
+
+const PlanCreatableNodeKind = Schema.Literals(["seam", "lane", "build", "review"]);
 
 export const PlanNodeStatus = Schema.Literals(["pending", "running", "done", "failed", "blocked"]);
 export type PlanNodeStatus = typeof PlanNodeStatus.Type;
@@ -326,7 +330,7 @@ export type PlanEvidenceKind = typeof PlanEvidenceKind.Type;
 export const NodeInput = Schema.Struct({
   nodeId: PlanNodeId,
   title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxNodeTitle)),
-  kind: PlanNodeKind,
+  kind: PlanCreatableNodeKind,
   dependsOn: Schema.optionalKey(
     Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode)),
   ),
@@ -347,6 +351,9 @@ export const NodeInput = Schema.Struct({
   ),
   notes: Schema.optionalKey(
     Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
+  ),
+  spec: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeSpecStored))),
   ),
   sortKey: Schema.optionalKey(Schema.Int),
   status: Schema.optionalKey(Schema.Literals(["pending", "done"])),
@@ -529,6 +536,10 @@ export const DecisionView = Schema.Struct({
   revision: Schema.Int,
   createdAt: PlanTimestamp,
   updatedAt: PlanTimestamp,
+  context: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionContext))),
+  ),
+  supersedesDecisionId: Schema.optionalKey(Schema.NullOr(PlanDecisionId)),
 });
 export type DecisionView = typeof DecisionView.Type;
 
@@ -610,6 +621,11 @@ export const PlanFullNode = Schema.Struct({
     Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxArtifactPath)),
   ),
   notes: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
+  spec: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeSpecStored))),
+  ),
+  doneVia: Schema.NullOr(PlanDoneVia),
+  attestedSha: Schema.NullOr(PlanCommitSha),
   reviewSlot: Schema.NullOr(PlanReviewSlot),
   sortKey: Schema.Int,
 });
@@ -635,6 +651,10 @@ export const PlanFullDecision = Schema.Struct({
   options: Schema.Array(DecisionOption).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionOptions)),
   status: PlanDecisionStatus,
   answer: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionAnswerView))),
+  context: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionContext))),
+  ),
+  supersedesDecisionId: Schema.optionalKey(Schema.NullOr(PlanDecisionId)),
 });
 export type PlanFullDecision = typeof PlanFullDecision.Type;
 
@@ -647,7 +667,7 @@ export const PlanFullFinding = Schema.Struct({
   ),
   nodeId: Schema.NullOr(PlanNodeId),
   status: PlanFindingStatus,
-  note: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxFindingNoteView))),
+  note: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxFindingNoteStored))),
 });
 export type PlanFullFinding = typeof PlanFullFinding.Type;
 
@@ -743,7 +763,7 @@ export const PlanToolInput = Schema.Struct({
     Schema.Array(NodeInput).check(Schema.isMaxLength(PLAN_LIMITS.maxNodes)),
   ),
   nodeId: Schema.optionalKey(PlanNodeId),
-  kind: Schema.optionalKey(PlanNodeKind),
+  kind: Schema.optionalKey(PlanCreatableNodeKind),
   status: Schema.optionalKey(Schema.Union([PlanNodeStatus, PlanFindingStatus])),
   dependsOn: Schema.optionalKey(
     Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode)),
@@ -769,6 +789,9 @@ export const PlanToolInput = Schema.Struct({
   notes: Schema.optionalKey(
     Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
   ),
+  spec: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeSpecStored))),
+  ),
   sortKey: Schema.optionalKey(Schema.Int),
   threadId: Schema.optionalKey(PlanThreadId),
   baseRef: Schema.optionalKey(PlanBaseRef),
@@ -792,6 +815,10 @@ export const PlanToolInput = Schema.Struct({
   question: Schema.optionalKey(
     Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxDecisionQuestion)),
   ),
+  context: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionContext)),
+  ),
+  supersedesDecisionId: Schema.optionalKey(PlanDecisionId),
   options: Schema.optionalKey(
     Schema.Array(DecisionOption).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionOptions)),
   ),
@@ -827,6 +854,7 @@ export const PlanToolResult = Schema.Struct({
   review: Schema.optionalKey(PlanReviewView),
   full: Schema.optionalKey(Schema.NullOr(PlanFullView)),
   nextCursor: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  warning: Schema.optionalKey(Schema.String),
 });
 export type PlanToolResult = typeof PlanToolResult.Type;
 
@@ -870,6 +898,38 @@ export const ResolveDecisionResponse = Schema.Struct({
   notified: Schema.Array(PlanThreadId),
 });
 export type ResolveDecisionResponse = typeof ResolveDecisionResponse.Type;
+
+export const ResolveDecisionsBatchItem = Schema.Struct({
+  decisionId: PlanDecisionId,
+  expectedRevision: Schema.Int,
+  answer: DecisionAnswerInput,
+  deferLinkedFindings: Schema.optionalKey(Schema.Boolean),
+});
+export type ResolveDecisionsBatchItem = typeof ResolveDecisionsBatchItem.Type;
+
+export const ResolveDecisionsBatchRequest = Schema.Struct({
+  items: Schema.Array(ResolveDecisionsBatchItem)
+    .check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxDecisions))
+    .check(
+      Schema.makeFilter(
+        (items) =>
+          new Set(items.map((item) => item.decisionId)).size === items.length ||
+          "Decision IDs in a batch resolve request must be unique.",
+      ),
+    ),
+});
+export type ResolveDecisionsBatchRequest = typeof ResolveDecisionsBatchRequest.Type;
+
+export const ResolveDecisionsBatchResponse = Schema.Struct({
+  version: Schema.Literal(PLAN_API_VERSION),
+  planRevision: Schema.Int,
+  resolvedDecisionIds: Schema.Array(PlanDecisionId),
+  deferredFindingIds: Schema.Array(PlanFindingId),
+  newlyReady: Schema.Array(PlanNodeId),
+  notified: Schema.Array(PlanThreadId),
+  view: PlanView,
+});
+export type ResolveDecisionsBatchResponse = typeof ResolveDecisionsBatchResponse.Type;
 
 export const ReopenDecisionRequest = Schema.Struct({
   expectedRevision: Schema.Int,
@@ -968,6 +1028,7 @@ export const computePlanViewMaxBytes = (
     limits.maxFindings * limits.maxFindingSummary +
     limits.maxFindings * limits.maxFindingNoteView +
     limits.maxDecisions * limits.maxDecisionQuestion +
+    limits.maxDecisions * limits.maxDecisionContext +
     limits.maxDecisions * limits.maxDecisionOptions * limits.maxDecisionOptionLabel +
     limits.maxDecisions * limits.maxDecisionAnswerView +
     limits.maxPolicyRules *
@@ -988,7 +1049,7 @@ export const computePlanViewMaxBytes = (
     limits.maxOwnedFilesPerPlan * 4 +
     limits.maxInterfaceRefsPerPlan * 84 +
     limits.maxFindings * (392 + 2 * limits.maxViewIdBytes) +
-    limits.maxDecisions * (1216 + limits.maxDependsOnPerNode * 84 + 2 * limits.maxViewIdBytes) +
+    limits.maxDecisions * (1264 + limits.maxDependsOnPerNode * 84 + 2 * limits.maxViewIdBytes) +
     (limits.maxGateErrors + limits.maxGateWarnings) * 1100 +
     limits.maxPolicyRules * 140;
 
@@ -1010,27 +1071,30 @@ export const computePlanFullPageMaxBytes = (
   const metaUnits =
     limits.maxPlanTitle +
     limits.maxWorkspacePath +
+    limits.maxReviewNote +
     limits.maxAmbientFiles * limits.maxPatternLength +
     policyUnits +
     limits.maxDecisions *
       (limits.maxDecisionQuestion +
+        limits.maxDecisionContext +
         limits.maxDecisionOptions * limits.maxDecisionOptionLabel +
         limits.maxDecisionAnswerView) +
-    limits.maxFindings * (limits.maxFindingSummary + limits.maxFindingNoteView);
+    limits.maxFindings * (limits.maxFindingSummary + limits.maxFindingNoteStored);
   const metaStructure =
     512 +
     limits.maxPolicyRules * 140 +
-    limits.maxDecisions * (150 + 48 + limits.maxDecisionOptions * (40 + 48)) +
+    limits.maxDecisions * (198 + 48 + limits.maxDecisionOptions * (40 + 48)) +
     limits.maxFindings * (150 + 48) +
     256 +
     limits.maxThreadIdBytes;
   const nodeUnits =
     limits.maxNodeTitle +
     limits.maxNodeNotesStored +
+    limits.maxNodeSpecStored +
     limits.maxArtifactPath +
     limits.maxOwnedFilesPerNode * limits.maxPatternLength;
   const nodeStructure =
-    400 +
+    536 +
     limits.maxDependsOnPerNode * (limits.maxViewIdBytes + 4) +
     limits.maxOwnedFilesPerNode * 4 +
     2 * limits.maxInterfacesPerList * (limits.maxInterfaceName + 4);

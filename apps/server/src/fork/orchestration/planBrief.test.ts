@@ -62,7 +62,9 @@ describe("renderPlanBrief", () => {
           consumes: ["WireSchema"],
           baseCommitSha: shaB,
           baseSource: "manual",
-          notes: "Keep git runner raw-byte safe.",
+          spec: "Keep git runner raw-byte safe.",
+          notes: "Previous attempt timed out on symlink test.",
+          launchCount: 1,
         }),
         makeNode("lane-c", {
           status: "pending",
@@ -140,7 +142,10 @@ describe("renderPlanBrief", () => {
     expect(rendered).toContain(
       "- `no-todo` [added_lines, path: src/**]: Disallow TODO markers (/TODO/)",
     );
-    expect(rendered).toContain("### notes\nKeep git runner raw-byte safe.");
+    expect(rendered).toContain("### spec\nKeep git runner raw-byte safe.");
+    expect(rendered).toContain(
+      "### notes (last outcome)\nPrevious attempt timed out on symlink test.",
+    );
 
     const shuffled = renderPlanBrief({
       ...baseInput,
@@ -238,6 +243,52 @@ describe("renderPlanBrief", () => {
     });
     expect(truncated.length).toBeLessThanOrEqual(PLAN_LIMITS.maxPlanBriefChars);
     expect(truncated).toContain("[truncated to 8000 chars]");
+  });
+
+  it("renders ### spec whenever non-empty and ### notes (last outcome) only when launchCount > 0", () => {
+    const briefOf = (overrides: Partial<PlanBriefNode>) =>
+      renderPlanBrief({
+        planId: "plan_spec",
+        planTitle: "Spec vs Notes",
+        nodeId: "lane-a",
+        nodes: [makeNode("lane-a", overrides)],
+        edges: [],
+        findings: [],
+        policy: { rules: [], builtins: [] },
+      });
+
+    const unlaunched = briefOf({
+      spec: "  Implement v16 migration  ",
+      notes: "Stale pre-launch note",
+      launchCount: 0,
+    });
+    expect(unlaunched).toContain("### spec\nImplement v16 migration");
+    expect(unlaunched).not.toContain("### notes (last outcome)");
+    expect(unlaunched).not.toContain("Stale pre-launch note");
+
+    const omittedLaunchCount = briefOf({
+      spec: "Spec only",
+      notes: "Should not render",
+    });
+    expect(omittedLaunchCount).toContain("### spec\nSpec only");
+    expect(omittedLaunchCount).not.toContain("### notes (last outcome)");
+
+    const launched = briefOf({
+      spec: "Implement v16 migration",
+      notes: "  First attempt failed lint  ",
+      launchCount: 1,
+    });
+    expect(launched).toContain("### spec\nImplement v16 migration");
+    expect(launched).toContain("### notes (last outcome)\nFirst attempt failed lint");
+    expect(launched.indexOf("### spec")).toBeLessThan(launched.indexOf("### notes (last outcome)"));
+
+    const blanks = briefOf({
+      spec: "   ",
+      notes: "   ",
+      launchCount: 2,
+    });
+    expect(blanks).not.toContain("### spec");
+    expect(blanks).not.toContain("### notes (last outcome)");
   });
 });
 

@@ -309,6 +309,7 @@ describe("T3 orchestration instructions by agent policy", () => {
       "`t3_todos` and `t3_orch_plan`",
       "`t3_orch_question answer`",
       "only the owner can make",
+      "prefer `t3_orch_plan` `decision_add` when a plan is active",
     ]) {
       assert.include(section, part);
     }
@@ -351,7 +352,7 @@ describe("T3 orchestration instructions by agent policy", () => {
     }
     const [lead1] = sectionsOf(TIERS.lead1);
     assert.include(lead1, "Ask root with `t3_orch_ask_parent` before the owner");
-    assert.include(lead1, "`decision_add`");
+    assert.include(lead1, "prefer `t3_orch_plan` `decision_add` when a plan is active");
     const [leadN] = sectionsOf(TIERS.leadN);
     assert.include(leadN, "Questions go to your parent with `t3_orch_ask_parent`");
     assert.include(leadN, "never ask the user (no ask-user tool, `decision_add` or `needs_owner`)");

@@ -245,7 +245,7 @@ export const ownerSetPlanReview = Effect.fn("OrchPlanReview.ownerSet")(function*
   return reviewResult(updated);
 });
 
-const CURSOR_PATTERN = /^pf1:(plan_[A-Za-z0-9_-]{1,35}):([0-9]{1,9}):([0-9]{1,9})$/;
+const CURSOR_PATTERN = /^pf2:(plan_[A-Za-z0-9_-]{1,35}):([0-9]{1,9}):([0-9]{1,9}):([0-9]{1,9})$/;
 const DEFAULT_FULL_LIMIT = 100;
 
 const fullNodesOf = (snap: PlanSnapshot) => {
@@ -267,6 +267,9 @@ const fullNodesOf = (snap: PlanSnapshot) => {
     allowEmpty: node.allowEmpty,
     artifactPath: node.artifactPath,
     notes: node.notes,
+    spec: node.spec,
+    doneVia: node.doneVia,
+    attestedSha: node.attestedSha,
     reviewSlot: node.reviewSlot,
     sortKey: node.sortKey,
   }));
@@ -280,12 +283,11 @@ const fullMetaOf = (snap: PlanSnapshot) => ({
   meta: {
     title: snap.plan.title,
     policy: snap.plan.policy,
-    ...(snap.plan.workspacePath === null
-      ? {}
-      : { workspace: { mode: "shared" as const, path: snap.plan.workspacePath } }),
-    ...(snap.plan.workspacePath === null || snap.plan.ambientFiles.length === 0
-      ? {}
-      : { ambientFiles: [...snap.plan.ambientFiles] }),
+    workspace:
+      snap.plan.workspacePath === null
+        ? { mode: "worktree" as const }
+        : { mode: "shared" as const, path: snap.plan.workspacePath },
+    ambientFiles: [...snap.plan.ambientFiles],
   },
   decisions: snap.decisions
     .toSorted((a, b) => numericSuffix(a.decisionId) - numericSuffix(b.decisionId))
@@ -299,6 +301,8 @@ const fullMetaOf = (snap: PlanSnapshot) => ({
         decision.answer === null
           ? null
           : truncateCodeUnits(decision.answer, PLAN_LIMITS.maxDecisionAnswerView),
+      context: decision.context,
+      supersedesDecisionId: decision.supersedesDecisionId,
     })),
   openFindings: snap.findings
     .filter((finding) => finding.status === "open" || finding.status === "assigned")
@@ -309,10 +313,7 @@ const fullMetaOf = (snap: PlanSnapshot) => ({
       summary: finding.summary,
       nodeId: finding.nodeId,
       status: finding.status,
-      note:
-        finding.note === null
-          ? null
-          : truncateCodeUnits(finding.note, PLAN_LIMITS.maxFindingNoteView),
+      note: finding.note,
     })),
 });
 
@@ -338,7 +339,12 @@ export const getPlanFull = Effect.fn("OrchPlanReview.full")(function* (args: {
           const match = CURSOR_PATTERN.exec(args.cursor);
           return match === null
             ? null
-            : { planId: match[1]!, structuralRevision: Number(match[2]), offset: Number(match[3]) };
+            : {
+                planId: match[1]!,
+                structuralRevision: Number(match[2]),
+                nextDecision: Number(match[3]),
+                offset: Number(match[4]),
+              };
         })();
   if (args.cursor !== undefined && cursor === null) {
     return yield* failInvalid("cursor is not a plan_full cursor; omit it to start again.");
@@ -355,10 +361,12 @@ export const getPlanFull = Effect.fn("OrchPlanReview.full")(function* (args: {
   const { plan } = snap;
   if (
     cursor !== null &&
-    (cursor.planId !== plan.planId || cursor.structuralRevision !== plan.structuralRevision)
+    (cursor.planId !== plan.planId ||
+      cursor.structuralRevision !== plan.structuralRevision ||
+      cursor.nextDecision !== plan.nextDecision)
   ) {
     return yield* failStale(
-      `plan ${plan.planId} changed (structural revision now ${plan.structuralRevision}) since page 1; call plan_full again without cursor.`,
+      `plan ${plan.planId} changed (structural revision now ${plan.structuralRevision}, next decision ${plan.nextDecision}) since page 1; call plan_full again without cursor.`,
       { currentRevision: plan.structuralRevision },
     );
   }
@@ -377,7 +385,7 @@ export const getPlanFull = Effect.fn("OrchPlanReview.full")(function* (args: {
     full,
     nextCursor,
   });
-  const worstCursor = `pf1:${plan.planId}:${plan.structuralRevision}:${total}`;
+  const worstCursor = `pf2:${plan.planId}:${plan.structuralRevision}:${plan.nextDecision}:${total}`;
   let bytes = jsonBytes(result({ ...head, nodes: [], page }, worstCursor));
   const taken: Array<(typeof nodes)[number]> = [];
   for (let index = offset; index < total && taken.length < limit; index += 1) {
@@ -387,7 +395,10 @@ export const getPlanFull = Effect.fn("OrchPlanReview.full")(function* (args: {
     bytes += size;
   }
   const end = offset + taken.length;
-  const nextCursor = end < total ? `pf1:${plan.planId}:${plan.structuralRevision}:${end}` : null;
+  const nextCursor =
+    end < total
+      ? `pf2:${plan.planId}:${plan.structuralRevision}:${plan.nextDecision}:${end}`
+      : null;
   return result({ ...head, nodes: taken, page }, nextCursor);
 });
 

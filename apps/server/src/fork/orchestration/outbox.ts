@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { barrierOver } from "./admission.ts";
+import { parsePlanBatchDecisions } from "./planStore.ts";
 import { retargetQuestion } from "./questionNotes.ts";
 import { QUESTION_CLOSED, type QuestionRow } from "./questionStore.ts";
 import { hasWaiter } from "./questionWaiters.ts";
@@ -84,6 +85,21 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
     if (planSubject === null || row.fromRevision === null) return false;
     const plan = yield* store.plans.get(planSubject.planId);
     if (plan === null || plan.state !== "active") return false;
+    if (planSubject.decisionId.startsWith("batch:")) {
+      const batchDecisions = parsePlanBatchDecisions(row.title);
+      if (batchDecisions === null) return false;
+      for (const entry of batchDecisions) {
+        const decision = yield* store.plans.getDecision(planSubject.planId, entry.decisionId);
+        if (
+          decision === null ||
+          decision.status !== "resolved" ||
+          decision.revision !== entry.revision
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
     const decision = yield* store.plans.getDecision(planSubject.planId, planSubject.decisionId);
     return (
       decision !== null && decision.status === "resolved" && decision.revision === row.fromRevision

@@ -16,10 +16,12 @@ import type {
   RoleGuidelinesPreview,
   RoleGuidelinesState,
   SharedGuideline,
+  SharedRepoGuideline,
 } from "../wire.ts";
 
 export const ROLE_SLUG_PATTERN = /^[a-z][a-z0-9-]{1,39}$/;
 export const ALL_ROLES = "*";
+const REPO_ALL_ROLES_FILE = "_all";
 const GUIDELINE_ROW_MAX_BYTES = 4096;
 const GUIDELINE_FILE_MAX_BYTES = 8192;
 export const GUIDELINES_MAX_BYTES = ROLE_GUIDELINES_BUDGET;
@@ -33,7 +35,8 @@ const byteLength = (text: string): number => encoder.encode(text).length;
 const escapeTags = (text: string): string =>
   text.replace(/<(\/?)(section|role_guidelines)/gi, "&lt;$1$2");
 
-const rolePath = (slug: string): string => `.umcode/roles/${slug}.md`;
+const rolePath = (slug: string): string =>
+  `.umcode/roles/${slug === ALL_ROLES ? REPO_ALL_ROLES_FILE : slug}.md`;
 
 export const EMPTY_SUMMARY: RoleGuidelinesState = { bytes: 0, sources: [], revision: 0 };
 
@@ -80,13 +83,13 @@ class GuidelineReadError extends Schema.TaggedError<GuidelineReadError>()("Guide
   code: Schema.String,
 }) {}
 
-/** Reads `<checkout>/.umcode/roles/<slug>.md` through a descriptor-anchored walk; every outcome is a status, never a failure. */
+/** Reads `<checkout>/.umcode/roles/<slug>.md` (`_all.md` for `*`) through a descriptor-anchored walk; every outcome is a status, never a failure. */
 export const readRepoGuideline = (
   checkout: string,
   slug: string,
   options?: OpenBeneathOptions,
 ): Effect.Effect<RepoSection> =>
-  !ROLE_SLUG_PATTERN.test(slug)
+  slug !== ALL_ROLES && !ROLE_SLUG_PATTERN.test(slug)
     ? Effect.succeed(repoSection(slug, "outside_root"))
     : Effect.tryPromise({
         try: () => readGuarded(checkout, slug, options),
@@ -200,9 +203,8 @@ const slotsOf = (
   const all = role.slug === ALL_ROLES;
   const slots: Array<Slot> = [];
   for (const layer of LAYERS) {
-    if (layer === "repo" && all) continue;
     const applies = [
-      ...(layer === "repo" || all ? [] : [ALL_ROLES]),
+      ...(all ? [] : [ALL_ROLES]),
       ...(base === null || all ? [] : [base]),
       role.slug,
     ];
@@ -356,16 +358,22 @@ export const guidelineContext = Effect.fn("OrchGuidelines.context")(function* (
     memo.set(slug, read);
     return read;
   });
+  const allRepo = yield* repoOf(ALL_ROLES);
+  const sharedRepo: SharedRepoGuideline =
+    allRepo.status === "ok" && allRepo.text !== null
+      ? { bytes: byteLength(allRepo.text), fingerprint: sha256(allRepo.text).slice(0, 16) }
+      : { bytes: 0, fingerprint: allRepo.status };
   return {
     shared: {
       global: sharedOf(rows, "global"),
       root: sharedOf(rows, "root"),
+      repo: sharedRepo,
     },
     render: Effect.fn("OrchGuidelines.render")(function* (role: GuidelineRoleInput) {
       const slugs =
         role.slug === ALL_ROLES
-          ? []
-          : [...new Set([...(role.base === null ? [] : [role.base]), role.slug])];
+          ? [ALL_ROLES]
+          : [...new Set([ALL_ROLES, ...(role.base === null ? [] : [role.base]), role.slug])];
       const repo: Array<RepoSection> = [];
       for (const slug of slugs) repo.push(yield* repoOf(slug));
       return renderRoleGuidelines({ role, rows, repo });
@@ -396,12 +404,20 @@ export const roleGuidelinesOrNull = (input: Parameters<typeof roleGuidelinesFor>
 
 export interface GuidelineSummaries {
   readonly bySlug: ReadonlyMap<string, RoleGuidelinesState>;
-  readonly shared: { readonly global: SharedGuideline; readonly root: SharedGuideline };
+  readonly shared: {
+    readonly global: SharedGuideline;
+    readonly root: SharedGuideline;
+    readonly repo: SharedRepoGuideline;
+  };
 }
 
 const NO_SUMMARIES: GuidelineSummaries = {
   bySlug: new Map(),
-  shared: { global: { bytes: 0, revision: 0 }, root: { bytes: 0, revision: 0 } },
+  shared: {
+    global: { bytes: 0, revision: 0 },
+    root: { bytes: 0, revision: 0 },
+    repo: { bytes: 0, fingerprint: null },
+  },
 };
 
 /** Sizes and sources only, never bodies; an error yields empty summaries. */

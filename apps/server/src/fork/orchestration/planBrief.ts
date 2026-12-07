@@ -37,6 +37,8 @@ export interface PlanBriefNode {
   readonly attestedSha?: string | null | undefined;
   readonly artifactPath?: string | null | undefined;
   readonly notes?: string | null | undefined;
+  readonly spec?: string | null | undefined;
+  readonly launchCount?: number | undefined;
   readonly sortKey?: number | undefined;
 }
 
@@ -328,8 +330,12 @@ export const renderPlanBrief = (input: PlanBriefInput): string => {
   const policyLines = policyLinesRaw.length === 0 ? ["- (none)"] : capListLines(policyLinesRaw);
   sections.push(`### policy_rules\n${policyLines.join("\n")}`);
 
-  if (target.notes != null && target.notes.trim().length > 0) {
-    sections.push(`### notes\n${target.notes.trim()}`);
+  if (target.spec != null && target.spec.trim().length > 0) {
+    sections.push(`### spec\n${target.spec.trim()}`);
+  }
+
+  if ((target.launchCount ?? 0) > 0 && target.notes != null && target.notes.trim().length > 0) {
+    sections.push(`### notes (last outcome)\n${target.notes.trim()}`);
   }
 
   const full = sections.join("\n\n");

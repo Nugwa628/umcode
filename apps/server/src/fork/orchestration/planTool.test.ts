@@ -15,6 +15,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -289,6 +290,14 @@ describe("t3_orch_plan MCP tool", () => {
             gates: ["a"],
           })).isFailure,
         ).toBe(false);
+        const warned = yield* invokePlan(ROOT, {
+          action: "decision_add",
+          planId,
+          question: "Root depends on a?",
+          dependsOn: ["a"],
+        });
+        expect(warned.isFailure).toBe(false);
+        expect((warned.result as PlanToolResult).warning).toContain("a (pending)");
       }).pipe(Effect.provide(baseLayer(world)));
     },
   );
@@ -412,7 +421,8 @@ describe("t3_orch_plan MCP tool", () => {
           })).isFailure,
         ).toBe(true);
 
-        // 8. running -> blocked refused.
+        // 8. running -> blocked refused while bound thread is actively working.
+        world.working(CHILD);
         yield* invokePlan(ROOT, {
           action: "plan_update_node",
           planId,
@@ -636,6 +646,12 @@ describe("t3_orch_plan MCP tool", () => {
               { nodeId: "rev-1", title: "Review 1", kind: "review" },
               { nodeId: "seam-empty", title: "Fileless Seam", kind: "seam" },
               { nodeId: "lane-empty", title: "Fileless Lane", kind: "lane" },
+              {
+                nodeId: "lane-allow-empty",
+                title: "Allow Empty Lane",
+                kind: "lane",
+                allowEmpty: true,
+              },
               { nodeId: "build-empty", title: "Fileless Build", kind: "build" },
             ],
           });
@@ -661,18 +677,34 @@ describe("t3_orch_plan MCP tool", () => {
           );
           yield* approvePlanForTest(ROOT, planId);
 
-          // Ready fileless seam, lane, and build nodes are refused via t3_orch_delegate.
-          for (const emptyId of ["seam-empty", "lane-empty", "build-empty"] as const) {
-            const refused = yield* callDelegate(ROOT, {
+          // Fileless lane without allowEmpty is still refused; fileless seam, build, and allowEmpty lane succeed and complete via report.
+          const refusedLane = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "lane-empty",
+            task: "Do work",
+          });
+          expect(refusedLane.isFailure).toBe(true);
+          expect(String((refusedLane.result as OrchestratorMcpFailure).message)).toContain(
+            "cannot be delegated via planNodeId without ownedFiles or allowEmpty: true",
+          );
+          for (const delegatableId of ["seam-empty", "build-empty", "lane-allow-empty"] as const) {
+            const launchedEmpty = yield* callDelegate(ROOT, {
               role: "reviewer",
-              planNodeId: emptyId,
-              task: "Do work",
+              planNodeId: delegatableId,
+              task: `Run ${delegatableId}`,
             });
-            expect(refused.isFailure, emptyId).toBe(true);
-            expect(String((refused.result as OrchestratorMcpFailure).message)).toContain(
-              "Only file-owning nodes or review nodes",
-            );
+            expect(launchedEmpty.isFailure, delegatableId).toBe(false);
+            const completed = yield* invokePlan(ROOT, {
+              action: "plan_update_node",
+              planId,
+              nodeId: delegatableId,
+              status: "done",
+              notes: "completed via report",
+            });
+            expect(completed.isFailure, delegatableId).toBe(false);
+            expect((completed.result as PlanToolResult).node?.doneVia).toBe("report");
           }
+          delegatedCalls.length = 0;
 
           // Stale expectedRevision fails with stale BEFORE state checks (even on not-ready lane-b).
           const staleNotReady = yield* callDelegate(ROOT, {
@@ -1295,4 +1327,174 @@ describe("t3_orch_plan edited spec-reviewer", () => {
       Effect.provide(baseLayer(world)),
     );
   });
+
+  it.effect(
+    "rejects kind decision at the MCP input schema boundary for plan_init and plan_add_node",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().thread(ROOT);
+      return Effect.gen(function* () {
+        yield* setupTree;
+        const decodeParams = Schema.decodeUnknownExit(
+          PlanToolkit.tools.t3_orch_plan.parametersSchema,
+        );
+        expect(
+          decodeParams({
+            action: "plan_init",
+            title: "Bad Plan",
+            nodes: [{ nodeId: "d1", title: "D1", kind: "decision" }],
+          })._tag,
+        ).toBe("Failure");
+
+        const initRuntime = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Bad Plan",
+          nodes: [{ nodeId: "d1", title: "D1", kind: "decision" as never }],
+        });
+        expect(initRuntime.isFailure).toBe(true);
+        expect(String((initRuntime.result as OrchestratorMcpFailure).message)).toContain(
+          'Expected "seam" | "lane" | "build" | "review"',
+        );
+
+        const valid = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Good Plan",
+          nodes: [{ nodeId: "a", title: "A", kind: "build" }],
+        });
+        expect(valid.isFailure).toBe(false);
+        const planId = (valid.result as PlanToolResult).planId!;
+
+        expect(
+          decodeParams({
+            action: "plan_add_node",
+            planId,
+            nodeId: "d1",
+            title: "D1",
+            kind: "decision",
+          })._tag,
+        ).toBe("Failure");
+
+        const addRuntime = yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "d1",
+          title: "D1",
+          kind: "decision" as never,
+        });
+        expect(addRuntime.isFailure).toBe(true);
+        expect(String((addRuntime.result as OrchestratorMcpFailure).message)).toContain(
+          'Expected "seam" | "lane" | "build" | "review"',
+        );
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+
+  it.effect(
+    "wires decision context/supersedesDecisionId and node spec across plan_init, plan_add_node, plan_update_node, plan_full, and plan_brief",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().thread(ROOT);
+      return Effect.gen(function* () {
+        yield* setupTree;
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Spec And Follow-up Plan",
+          nodes: [
+            {
+              nodeId: "a",
+              title: "Node A",
+              kind: "build",
+              spec: "  Initial spec for A  ",
+              notes: "draft pre-launch note",
+            },
+          ],
+        });
+        expect(init.isFailure).toBe(false);
+        const planId = (init.result as PlanToolResult).planId!;
+        expect("spec" in (init.result as PlanToolResult).view!.nodes[0]!).toBe(false);
+
+        const added = yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "b",
+          title: "Node B",
+          kind: "build",
+          spec: "Spec for B",
+        });
+        expect(added.isFailure).toBe(false);
+        expect("spec" in (added.result as PlanToolResult).node!).toBe(false);
+
+        const updated = yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "b",
+          spec: "Updated spec for B",
+        });
+        expect(updated.isFailure).toBe(false);
+
+        const briefA = yield* invokePlan(ROOT, {
+          action: "plan_brief",
+          planId,
+          nodeId: "a",
+        });
+        expect(briefA.isFailure).toBe(false);
+        const briefText = (briefA.result as PlanToolResult).brief!;
+        expect(briefText).toContain("### spec\nInitial spec for A");
+        expect(briefText).not.toContain("### notes (last outcome)");
+
+        const d1 = yield* invokePlan(ROOT, {
+          action: "decision_add",
+          planId,
+          question: "Use strategy A or B?",
+          context: "  Strategy A is simpler  ",
+          options: [
+            { id: "a", label: "Strategy A" },
+            { id: "b", label: "Strategy B" },
+          ],
+        });
+        expect(d1.isFailure).toBe(false);
+        const d1Decision = (d1.result as PlanToolResult).decision!;
+        expect(d1Decision.context).toBe("Strategy A is simpler");
+        expect(d1Decision.supersedesDecisionId).toBeNull();
+
+        const missingSup = yield* invokePlan(ROOT, {
+          action: "decision_add",
+          planId,
+          question: "Bad follow-up?",
+          supersedesDecisionId: "D99",
+        });
+        expect(missingSup.isFailure).toBe(true);
+
+        const d2 = yield* invokePlan(ROOT, {
+          action: "decision_add",
+          planId,
+          question: "Follow-up on strategy?",
+          context: "   ",
+          supersedesDecisionId: d1Decision.decisionId,
+        });
+        expect(d2.isFailure).toBe(false);
+        const d2Decision = (d2.result as PlanToolResult).decision!;
+        expect(d2Decision.context).toBeNull();
+        expect(d2Decision.supersedesDecisionId).toBe(d1Decision.decisionId);
+
+        const full = yield* invokePlan(ROOT, { action: "plan_full", planId });
+        expect(full.isFailure).toBe(false);
+        const fullView = (full.result as PlanToolResult).full!;
+        expect(fullView.nodes.find((n) => n.nodeId === "a")?.spec).toBe("Initial spec for A");
+        expect(fullView.nodes.find((n) => n.nodeId === "b")?.spec).toBe("Updated spec for B");
+        expect(
+          fullView.decisions?.find((d) => d.decisionId === d1Decision.decisionId),
+        ).toMatchObject({
+          context: "Strategy A is simpler",
+          supersedesDecisionId: null,
+        });
+        expect(
+          fullView.decisions?.find((d) => d.decisionId === d2Decision.decisionId),
+        ).toMatchObject({
+          context: null,
+          supersedesDecisionId: d1Decision.decisionId,
+        });
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
 });

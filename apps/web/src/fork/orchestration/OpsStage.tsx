@@ -279,12 +279,14 @@ export function OpsStage({
           <AgentTreeTab
             root={root}
             tree={tree}
+            todos={ops?.todos ?? []}
             openPaneCount={openPaneCount}
             onOpenAgent={onOpenThread}
             onOpenCoordinator={onOpenCoordinator}
             onAddSplit={onAddSplit}
             onOpenPanes={onOpenPanes}
             onOpenScripts={() => onSelectTab("scripts")}
+            onOpenTodosTab={() => onSelectTab("todos")}
             onFocusAsker={onFocusAsker}
             onRefreshOps={onRefreshOps}
           />

@@ -43,6 +43,7 @@ import {
   type ReadyModes,
   reopenPlanDecisionAt,
   resolvePlanDecisionAt,
+  resolvePlanDecisionsBatchAt,
   saveRebased,
   SNAPSHOT_SECTIONS,
 } from "./client";
@@ -2354,6 +2355,177 @@ describe("plan owner mutations", () => {
         if (resolved._tag === "Done") {
           expect(resolved.value.notified).toEqual([longThreadId]);
         }
+      }),
+  );
+
+  it.effect("resolvePlanDecisionsBatchAt posts batch items and decodes 200 Done response", () =>
+    Effect.gen(function* () {
+      const followUpDecision = {
+        ...RESOLVED_DECISION,
+        decisionId: "D2",
+        nodeId: "decide-cache",
+        question: "Pick cache layer?",
+        options: [{ id: "memory", label: "In-memory" }],
+        optionId: null,
+        answer: "Keep it stateless",
+        context: "Line 1 tradeoffs\nLine 2 constraints",
+        supersedesDecisionId: "D1",
+        revision: 4,
+      };
+      const responseBody = {
+        version: 1,
+        planRevision: 5,
+        resolvedDecisionIds: ["D1", "D2"],
+        deferredFindingIds: ["F1"],
+        newlyReady: ["lane-a"],
+        notified: [THREAD],
+        view: {
+          ...ACTIVE_PLAN,
+          decisions: [RESOLVED_DECISION, followUpDecision],
+        },
+      };
+      const { seen, client } = request(200, responseBody);
+      const batchBody = {
+        items: [
+          {
+            decisionId: "D1",
+            expectedRevision: 1,
+            answer: { kind: "option" as const, optionId: "sqlite", note: "Low ops overhead" },
+            deferLinkedFindings: true,
+          },
+          {
+            decisionId: "D2",
+            expectedRevision: 3,
+            answer: { kind: "custom" as const, text: "Keep it stateless" },
+            deferLinkedFindings: false,
+          },
+        ],
+      };
+      const result = yield* resolvePlanDecisionsBatchAt(
+        "http://x/threads/t/plans/plan_alpha/decisions/resolve-batch",
+        batchBody,
+      ).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.method).toBe("POST");
+      expect(JSON.parse(seen[0]!.body)).toEqual(batchBody);
+      expect(result._tag).toBe("Done");
+      if (result._tag === "Done") {
+        expect(result.value.planRevision).toBe(5);
+        expect(result.value.resolvedDecisionIds).toEqual(["D1", "D2"]);
+        expect(result.value.deferredFindingIds).toEqual(["F1"]);
+        expect(result.value.newlyReady).toEqual(["lane-a"]);
+        expect(result.value.notified).toEqual([THREAD]);
+        expect(result.value.view.decisions[1]?.context).toBe(
+          "Line 1 tradeoffs\nLine 2 constraints",
+        );
+        expect(result.value.view.decisions[1]?.supersedesDecisionId).toBe("D1");
+      }
+    }),
+  );
+
+  it.effect(
+    "resolvePlanDecisionsBatchAt maps 409 Stale, 409 Conflict, 404, 400, 422, 401, 403, and 500 cleanly",
+    () =>
+      Effect.gen(function* () {
+        const body = {
+          items: [
+            {
+              decisionId: "D1",
+              expectedRevision: 1,
+              answer: { kind: "custom" as const, text: "Ship it" },
+              deferLinkedFindings: false,
+            },
+          ],
+        };
+
+        const stale = request(409, {
+          error: "stale",
+          message: "Decision revision mismatch.",
+          currentRevision: 4,
+          currentPlanId: "plan_alpha",
+        });
+        expect(
+          yield* resolvePlanDecisionsBatchAt("http://x/resolve-batch", body).pipe(
+            Effect.provideService(HttpClient.HttpClient, stale.client),
+          ),
+        ).toEqual({
+          _tag: "Stale",
+          message: "Decision revision mismatch.",
+          currentRevision: 4,
+          currentPlanId: "plan_alpha",
+        });
+
+        const conflict = request(409, {
+          error: "conflict",
+          message: "D1 already resolved.",
+          reason: "already_resolved",
+          affected: ["lane-a"],
+        });
+        expect(
+          yield* resolvePlanDecisionsBatchAt("http://x/resolve-batch", body).pipe(
+            Effect.provideService(HttpClient.HttpClient, conflict.client),
+          ),
+        ).toEqual({
+          _tag: "Conflict",
+          message: "D1 already resolved.",
+          reason: "already_resolved",
+          affected: ["lane-a"],
+          prerequisites: undefined,
+        });
+
+        const notFound = request(404, { error: "not_found", message: "Decision D1 not found." });
+        expect(
+          yield* resolvePlanDecisionsBatchAt("http://x/resolve-batch", body).pipe(
+            Effect.provideService(HttpClient.HttpClient, notFound.client),
+          ),
+        ).toEqual({ _tag: "NotFound", message: "Decision D1 not found." });
+
+        const badRequest400 = request(400, {
+          error: "bad_request",
+          message: "Duplicate decisionId in batch.",
+        });
+        expect(
+          yield* resolvePlanDecisionsBatchAt("http://x/resolve-batch", body).pipe(
+            Effect.provideService(HttpClient.HttpClient, badRequest400.client),
+          ),
+        ).toEqual({ _tag: "Invalid", message: "Duplicate decisionId in batch." });
+
+        const badRequest422 = request(422, {
+          error: "bad_request",
+          message: "Unknown option id.",
+        });
+        expect(
+          yield* resolvePlanDecisionsBatchAt("http://x/resolve-batch", body).pipe(
+            Effect.provideService(HttpClient.HttpClient, badRequest422.client),
+          ),
+        ).toEqual({ _tag: "Invalid", message: "Unknown option id." });
+
+        const unauthorized = request(401, {
+          error: "unauthorized",
+          message: "Authentication required.",
+        });
+        expect(
+          yield* resolvePlanDecisionsBatchAt("http://x/resolve-batch", body).pipe(
+            Effect.provideService(HttpClient.HttpClient, unauthorized.client),
+          ),
+        ).toEqual({ _tag: "Forbidden", message: "Authentication required." });
+
+        const forbidden = request(403, {
+          error: "insufficient_scope",
+          message: "Operate scope required.",
+        });
+        expect(
+          yield* resolvePlanDecisionsBatchAt("http://x/resolve-batch", body).pipe(
+            Effect.provideService(HttpClient.HttpClient, forbidden.client),
+          ),
+        ).toEqual({ _tag: "Forbidden", message: "Operate scope required." });
+
+        const failed = request(500, { error: "internal", message: "Database busy." });
+        expect(
+          yield* resolvePlanDecisionsBatchAt("http://x/resolve-batch", body).pipe(
+            Effect.provideService(HttpClient.HttpClient, failed.client),
+          ),
+        ).toEqual({ _tag: "Failed", message: "Database busy." });
       }),
   );
 });

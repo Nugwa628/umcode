@@ -60,6 +60,7 @@ const decodePlanView = Schema.decodeEffect(PlanView);
 class FakeReceiptStore {
   readonly receipts = new Map<string, CommandReceiptStore.CommandReceiptV2>();
   failReads = false;
+  onRead: ((commandId: string) => Effect.Effect<void>) | null = null;
 
   put(commandId: string, status: "accepted" | "rejected", threadId = ROOT) {
     this.receipts.set(commandId, {
@@ -77,9 +78,13 @@ class FakeReceiptStore {
     const self = this;
     return Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
       getByCommandId: (commandId) =>
-        self.failReads
-          ? Effect.fail(new CommandReceiptStore.CommandReceiptStoreReadError({ commandId }))
-          : Effect.succeed(Option.fromNullishOr(self.receipts.get(commandId))),
+        Effect.gen(function* () {
+          if (self.onRead !== null) yield* self.onRead(commandId);
+          if (self.failReads) {
+            return yield* new CommandReceiptStore.CommandReceiptStoreReadError({ commandId });
+          }
+          return Option.fromNullishOr(self.receipts.get(commandId));
+        }),
       getProjectByCommandId: () => Effect.succeedNone,
       insertIfAbsent: () => Effect.succeed(true),
       upsert: () => Effect.void,
@@ -903,7 +908,7 @@ describe("plan claim recovery and server-owned dispatch", () => {
   );
 
   it.effect(
-    "checks expectedRevision before state checks and refuses fileless seam/lane/build nodes in launchPlanNode",
+    "checks expectedRevision before state checks, refuses fileless lane without allowEmpty, and delegates fileless build/seam/allowEmpty lane",
     () => {
       resetPlanRuntimeForTests();
       const world = new Phase3World().idle(ROOT).idle(CHILD1);
@@ -924,27 +929,53 @@ describe("plan claim recovery and server-owned dispatch", () => {
             },
             { nodeId: "seam-empty", title: "Fileless Seam", kind: "seam" },
             { nodeId: "lane-empty", title: "Fileless Lane", kind: "lane" },
+            {
+              nodeId: "lane-allow-empty",
+              title: "Allow Empty Lane",
+              kind: "lane",
+              allowEmpty: true,
+            },
             { nodeId: "build-empty", title: "Fileless Build", kind: "build" },
           ],
         });
         const planId = view.plan!.planId;
 
-        // Fileless seam, lane, and build nodes are refused.
-        for (const id of ["seam-empty", "lane-empty", "build-empty"] as const) {
-          const res = yield* Effect.exit(
-            launchPlanNode({
-              scope: makeScope("session-elig"),
-              rootThreadId: ROOT,
-              callerKind: "root",
-              planNodeId: id,
-              task: "Do work",
-              dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "t", raw: "ok" }),
-            }),
-          );
-          expect(Exit.isFailure(res), id).toBe(true);
-          if (Exit.isFailure(res)) {
-            expect(String(res.cause)).toContain("PlanInvalid");
-          }
+        // Fileless lane without allowEmpty is refused even before plan approval.
+        const refusedLane = yield* Effect.exit(
+          launchPlanNode({
+            scope: makeScope("session-elig"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "lane-empty",
+            task: "Do work",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "t", raw: "ok" }),
+          }),
+        );
+        expect(Exit.isFailure(refusedLane)).toBe(true);
+        if (Exit.isFailure(refusedLane)) {
+          expect(String(refusedLane.cause)).toContain("PlanInvalid");
+        }
+
+        // Fileless seam, build, and allowEmpty lane are eligible work nodes and launch once approved.
+        yield* approvePlanForTest(ROOT, planId);
+        for (const id of ["seam-empty", "build-empty", "lane-allow-empty"] as const) {
+          const ok = yield* launchPlanNode({
+            scope: makeScope("session-elig"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: id,
+            task: `Work on ${id}`,
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: `t-${id}`, raw: id }),
+          });
+          expect(ok).toBe(id);
+          const done = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: id,
+            status: "done",
+            notes: "reported done",
+          });
+          expect(done.node.doneVia).toBe("report");
         }
 
         // Stale expectedRevision beats not-ready state check.
@@ -2176,6 +2207,90 @@ describe("plan review gate on launch", () => {
           expect(delegated.result.childThreadId).toBe(CHILD1);
         }).pipe(Effect.provide(env(world, receipts)));
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+    },
+  );
+
+  it.effect(
+    "preserves expectedRevision when running -> blocked recovers and releases a dead unbound claim",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Dead Claim Block",
+          nodes: [
+            { nodeId: "dead-claim-rev", title: "Dead Claim Review", kind: "review" },
+            { nodeId: "raced-claim-rev", title: "Raced Claim Review", kind: "review" },
+          ],
+        });
+        const planId = view.plan!.planId;
+        const cmdId = delegateRequestKey(
+          planDelegateNamespace(planId, "dead-claim-rev"),
+          "r-blk",
+          false,
+        );
+        const claimed = yield* store.plans.claimNode(planId, "dead-claim-rev", {
+          launchAttemptId: "la_dead_block",
+          dispatchCommandId: cmdId,
+          clientRequestAlias: null,
+          claimRootHead: null,
+        });
+        expect(claimed?.status).toBe("running");
+
+        const blocked = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "dead-claim-rev",
+          status: "blocked",
+          notes: "Blocked after dead claim recovery",
+          expectedRevision: claimed!.revision,
+        });
+        expect(blocked.node.status).toBe("blocked");
+        expect(blocked.node.notes).toBe("Blocked after dead claim recovery");
+
+        // Concurrent edit during receipt lookup with the same starting revision must reject
+        // the recovery-assisted block as stale and preserve the concurrent edit's notes.
+        const racedCmd = delegateRequestKey(
+          planDelegateNamespace(planId, "raced-claim-rev"),
+          "r-race",
+          false,
+        );
+        const racedClaim = yield* store.plans.claimNode(planId, "raced-claim-rev", {
+          launchAttemptId: "la_raced_block",
+          dispatchCommandId: racedCmd,
+          clientRequestAlias: null,
+          claimRootHead: null,
+        });
+        expect(racedClaim?.status).toBe("running");
+        const startRev = racedClaim!.revision;
+        let injected = false;
+        receipts.onRead = () => {
+          if (injected) return Effect.void;
+          injected = true;
+          return store.plans
+            .updateNode(planId, "raced-claim-rev", { notes: "concurrent newer notes" })
+            .pipe(Effect.asVoid, Effect.orDie);
+        };
+        const staleErr = yield* Effect.flip(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "raced-claim-rev",
+            status: "blocked",
+            notes: "stale block notes",
+            expectedRevision: startRev,
+          }),
+        );
+        receipts.onRead = null;
+        expect(staleErr._tag).toBe("PlanStale");
+        const afterRace = (yield* store.plans.getNode(planId, "raced-claim-rev"))!;
+        expect(afterRace.status).toBe("running");
+        expect(afterRace.notes).toBe("concurrent newer notes");
+      }).pipe(Effect.provide(env(world, receipts)));
     },
   );
 });

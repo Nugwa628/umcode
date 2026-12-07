@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type { AiError } from "effect/ai";
 
@@ -27,6 +28,7 @@ import {
   upsertTodo,
 } from "./todos.ts";
 import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
+import { TODO_CHECKLIST_TEXT_LIMIT, TodosToolInput } from "./wire.ts";
 
 const ROOT = "thread:todo-root";
 const CHILD = "thread:todo-child";
@@ -624,4 +626,199 @@ it.effect("lets owner-UI and facade writes raise needs_owner on a thread outside
       expect(message(strict)).toContain(MODE_OFF);
     }),
   ),
+);
+
+it.effect(
+  "upsert applies status atomically, preserves open status when omitted, and clears fronts on close",
+  () =>
+    run(freshWorld(), (call) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const started = yield* call({
+          action: "upsert",
+          title: "Build pipeline",
+          status: "in_progress",
+        });
+        expect(started.changed).toMatchObject({
+          id: "build-pipeline",
+          status: "in_progress",
+          closedAt: null,
+          closedBy: null,
+        });
+        const kept = yield* call({
+          action: "upsert",
+          id: "build-pipeline",
+          doneCondition: "green CI",
+        });
+        expect(kept.changed).toMatchObject({
+          id: "build-pipeline",
+          status: "in_progress",
+          doneCondition: "green CI",
+        });
+        yield* call({
+          action: "front",
+          id: "build-pipeline",
+          front: { state: "parked", why: "waiting on runner", unparkCondition: "runner up" },
+        });
+        const unpark = (yield* ownerTodoAction(store, ROOT, "build-pipeline", 3, "unpark", true))
+          .notify!;
+        const closedDone = yield* call({
+          action: "upsert",
+          id: "build-pipeline",
+          title: "Build pipeline shipped",
+          status: "done",
+        });
+        expect(closedDone.changed).toMatchObject({
+          id: "build-pipeline",
+          title: "Build pipeline shipped",
+          status: "done",
+          closedBy: "agent",
+          front: null,
+        });
+        expect(closedDone.changed.closedAt).toEqual(expect.any(String));
+        expect((yield* store.todos.get(ROOT, "build-pipeline"))?.lastFrontState).toBe("parked");
+        expect((yield* store.getOutbox(unpark.commandId))?.state).toBe("abandoned");
+        const revived = yield* call({
+          action: "upsert",
+          id: "build-pipeline",
+          status: "in_progress",
+        });
+        expect(revived.changed).toMatchObject({
+          status: "in_progress",
+          closedAt: null,
+          closedBy: null,
+        });
+        const dropped = yield* call({
+          action: "upsert",
+          title: "Already obsolete",
+          status: "dropped",
+        });
+        expect(dropped.changed).toMatchObject({
+          id: "already-obsolete",
+          status: "dropped",
+          closedBy: "agent",
+          front: null,
+        });
+        expect(dropped.changed.closedAt).toEqual(expect.any(String));
+
+        const closedWithFront = yield* call({
+          action: "upsert",
+          title: "Cannot close with front",
+          status: "done",
+          front: { state: "parked", why: "waiting", unparkCondition: "later" },
+        }).pipe(
+          Effect.map((value) => JSON.stringify(value)),
+          Effect.catch((error) => Effect.succeed(String(error))),
+        );
+        expect(closedWithFront).toContain("Cannot set a front on a closed todo");
+      }),
+    ),
+);
+
+it.effect(
+  "mutation responses return only changed and open, while list returns items and open",
+  () =>
+    run(freshWorld(), (call) =>
+      Effect.gen(function* () {
+        yield* call({ action: "upsert", title: "Background item" });
+        const upserted = yield* call({ action: "upsert", title: "Active item" });
+        expect("items" in upserted).toBe(false);
+        expect(upserted.changed.id).toBe("active-item");
+        expect(upserted.open.pending).toBe(2);
+
+        const statused = yield* call({
+          action: "status",
+          id: "active-item",
+          status: "in_progress",
+        });
+        expect("items" in statused).toBe(false);
+        expect(statused.changed.status).toBe("in_progress");
+        expect(statused.open.inProgress).toBe(1);
+
+        const fronted = yield* call({
+          action: "front",
+          id: "active-item",
+          front: { state: "parked", why: "w", unparkCondition: "u" },
+        });
+        expect("items" in fronted).toBe(false);
+        expect(fronted.changed.front?.state).toBe("parked");
+        expect(fronted.open.parked).toBe(1);
+
+        const assigned = yield* call({
+          action: "assign",
+          id: "active-item",
+          owner: { taskId: "task-child" },
+        });
+        expect("items" in assigned).toBe(false);
+        expect(assigned.changed.ownerThreadId).toBe(CHILD);
+
+        const logged = yield* call({ action: "log", id: "active-item", line: "progress note" });
+        expect("items" in logged).toBe(false);
+        expect(logged.changed.journal.at(-1)?.text).toBe("progress note");
+
+        const listed = yield* call({ action: "list" });
+        expect("changed" in listed).toBe(false);
+        expect(listed.items.map((item: Reply) => item.id)).toEqual([
+          "background-item",
+          "active-item",
+        ]);
+        expect(listed.open.parked).toBe(1);
+      }),
+    ),
+);
+
+it.effect(
+  "exposes maxLength 200 on checklist[].text in JSON schema and enforces it at runtime",
+  () =>
+    run(freshWorld(), (call) =>
+      Effect.gen(function* () {
+        const doc = Schema.toJsonSchemaDocument(TodosToolInput);
+        const properties = (doc.schema as Record<string, any>).properties;
+        expect(properties.checklist.items.properties.text.maxLength).toBe(
+          TODO_CHECKLIST_TEXT_LIMIT,
+        );
+        expect(TODO_CHECKLIST_TEXT_LIMIT).toBe(200);
+
+        const ok = yield* call({
+          action: "upsert",
+          title: `  ${"t".repeat(120)}  `,
+          doneCondition: `  ${"d".repeat(300)}  `,
+          ref: `  ${"r".repeat(300)}  `,
+          checklist: [{ text: "x".repeat(TODO_CHECKLIST_TEXT_LIMIT), done: false }],
+        });
+        expect(ok.changed.title).toHaveLength(120);
+        expect(ok.changed.doneCondition).toHaveLength(300);
+        expect(ok.changed.ref).toHaveLength(300);
+        expect(ok.changed.checklist[0].text).toHaveLength(TODO_CHECKLIST_TEXT_LIMIT);
+
+        const paddedFront = yield* call({
+          action: "front",
+          id: ok.changed.id,
+          front: {
+            state: "parked",
+            why: `  ${"w".repeat(500)}  `,
+            unparkCondition: `  ${"u".repeat(300)}  `,
+          },
+        });
+        expect(paddedFront.changed.front?.why).toHaveLength(500);
+        expect(paddedFront.changed.front?.unparkCondition).toHaveLength(300);
+
+        const paddedLog = yield* call({
+          action: "log",
+          id: ok.changed.id,
+          line: `  ${"l".repeat(300)}  `,
+        });
+        expect(paddedLog.changed.journal.at(-1)?.text).toHaveLength(300);
+
+        const tooLong = yield* call({
+          action: "upsert",
+          id: ok.changed.id,
+          checklist: [{ text: "x".repeat(TODO_CHECKLIST_TEXT_LIMIT + 1), done: false }],
+        }).pipe(
+          Effect.map((value) => JSON.stringify(value)),
+          Effect.catch((error) => Effect.succeed(String(error))),
+        );
+        expect(tooLong).not.toContain('"changed"');
+      }),
+    ),
 );

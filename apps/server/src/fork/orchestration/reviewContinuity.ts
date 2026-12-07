@@ -461,6 +461,47 @@ export const reviewerCheckoutMismatch = Effect.fn("OrchReview.reviewerCheckoutMi
   },
 );
 
+/** Whether an explicitly supplied `reviewerThreadId` can be adopted for a plan review node. */
+export const assessExplicitPlanReviewer = Effect.fn("OrchReview.explicitPlanReviewer")(
+  function* (input: {
+    readonly rootThreadId: string;
+    readonly threadId: string;
+    readonly isolation: "shared" | "worktree" | undefined;
+    readonly workspace?: string | null | undefined;
+  }) {
+    const found = yield* assessReviewer(input.threadId, input.rootThreadId);
+    if (!found.reusable) {
+      return `reviewerThreadId ${input.threadId} is not a live reviewer in this tree (${found.why}).`;
+    }
+    const roleSlug = found.member.roleSlug;
+    const adoptableRole =
+      roleSlug === null ||
+      roleSlug === "reviewer" ||
+      roleSlug === "spec-reviewer" ||
+      roleSlug === "review" ||
+      isReviewRole(roleSlug);
+    if (!adoptableRole) {
+      return `reviewerThreadId ${input.threadId} is not a live reviewer in this tree (it ran as role ${roleSlug}).`;
+    }
+    if (found.state === "running" || found.state === "waiting") {
+      return `reviewerThreadId ${input.threadId} is still active (${found.state}); wait for it to finish before adopting.`;
+    }
+    if (!found.originalSettled) {
+      return `reviewerThreadId ${input.threadId} has not delivered its previous result yet; wait for it to settle before adopting.`;
+    }
+    const checkout = yield* checkoutMismatch(
+      found.worktreePath,
+      input.rootThreadId,
+      input.isolation,
+      input.workspace,
+    );
+    if (checkout !== null) {
+      return `reviewerThreadId ${input.threadId} cannot be adopted because ${checkout}.`;
+    }
+    return null;
+  },
+);
+
 /** Whether a relaunched `review` node can send its re-check to the reviewer it ran last. */
 export const decidePlanReuse = Effect.fn("OrchReview.planReuse")(function* (
   input: {

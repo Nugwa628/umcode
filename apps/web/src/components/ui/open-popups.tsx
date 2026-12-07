@@ -10,6 +10,13 @@ const PopupActionsContext = createContext<PopupActionsRef | null>(null);
  * Popups sit above dialogs so they can open inside one. A dialog opened from the keyboard gets no
  * outside press to dismiss popups opened before it, so it closes them here.
  */
+export function hasOpenPopups(): boolean {
+  for (const { actionsRef } of openPopups) {
+    if (actionsRef.current) return true;
+  }
+  return false;
+}
+
 export function closeOpenPopups(): void {
   for (const { actionsRef } of Array.from(openPopups)) actionsRef.current?.close();
 }

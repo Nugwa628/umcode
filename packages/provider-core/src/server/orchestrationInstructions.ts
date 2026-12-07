@@ -22,7 +22,7 @@ const rootBullets: ReadonlyArray<string> = [
   RESULTS_ARRIVE,
   "- Track work with `t3_todos` and `t3_orch_plan`. Answer each child's question promptly with `t3_orch_question answer` from decisions already made.",
   GUIDELINES_BULLET,
-  "- Ask the owner only for a decision only the owner can make (chat, `decision_add`, `needs_owner`), then answer the child.",
+  "- Ask the owner only for a decision only the owner can make (prefer `t3_orch_plan` `decision_add` when a plan is active; chat or `needs_owner` otherwise), then answer the child.",
 ];
 
 const leadBullets = (policy: AgentPolicy): ReadonlyArray<string> => [
@@ -35,7 +35,7 @@ const leadBullets = (policy: AgentPolicy): ReadonlyArray<string> => [
   GUIDELINES_BULLET,
   "- Answer each child's question promptly with `t3_orch_question answer` from your brief and decisions already made; pass up what you can't answer with `t3_orch_question escalate`.",
   policy.canAskUser
-    ? "- Ask root with `t3_orch_ask_parent` before the owner; ask the owner (chat, `decision_add`, `needs_owner`) only for a decision only the owner can make."
+    ? "- Ask root with `t3_orch_ask_parent` before the owner; ask the owner only for a decision only the owner can make (prefer `t3_orch_plan` `decision_add` when a plan is active; chat or `needs_owner` otherwise)."
     : "- Questions go to your parent with `t3_orch_ask_parent`; never ask the user (no ask-user tool, `decision_add` or `needs_owner`). Don't re-decide what your brief, parent or root already settled.",
 ];
 

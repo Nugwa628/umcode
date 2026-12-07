@@ -29,6 +29,7 @@ import {
   verifyPlanLane,
 } from "./plan.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
+import { getPlanFull } from "./planReview.ts";
 import { approvePlanForTest } from "./planV9.testkit.ts";
 import { runRawGit } from "./planVerify.ts";
 import { OrchStore } from "./store.ts";
@@ -862,4 +863,86 @@ describe("shared workspace plans", () => {
       ),
     );
   });
+
+  it.effect(
+    "exposes shared workspace and ambientFiles in plan_full and delegates fileless build/seam/allowEmpty lane in shared mode",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      return Effect.gen(function* () {
+        const { repo, lane } = yield* makeRepo;
+        world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repo } as never);
+        world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: lane } as never);
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Shared Fileless",
+            workspace: { mode: "shared", path: lane },
+            ambientFiles: ["pnpm-lock.yaml"],
+            nodes: [
+              { nodeId: "seam-0", title: "Seam", kind: "seam" },
+              { nodeId: "build-0", title: "Build", kind: "build" },
+              { nodeId: "lane-ok", title: "Allow Empty Lane", kind: "lane", allowEmpty: true },
+              { nodeId: "lane-no", title: "Strict Fileless Lane", kind: "lane" },
+            ],
+          });
+          const planId = view.plan!.planId;
+          const full = yield* getPlanFull({ rootThreadId: ROOT, planId });
+          expect(full.full?.meta?.workspace).toEqual({ mode: "shared", path: lane });
+          expect(full.full?.meta?.ambientFiles).toEqual(["pnpm-lock.yaml"]);
+
+          yield* approvePlanForTest(ROOT, planId);
+          for (const nodeId of ["seam-0", "build-0", "lane-ok"] as const) {
+            let dispatchedWorkspace: string | undefined;
+            yield* launchPlanNode({
+              scope: makeScope(`session-${nodeId}`),
+              rootThreadId: ROOT,
+              callerKind: "root",
+              planNodeId: nodeId,
+              task: `Run ${nodeId}`,
+              dispatch: (launch) => {
+                dispatchedWorkspace = launch.workspace?.worktreePath;
+                expect(launch.isolation).toBe("shared");
+                return Effect.succeed({ childThreadId: CHILD, taskId: "task-child", raw: "ok" });
+              },
+            });
+            expect(dispatchedWorkspace).toBe(lane);
+            expect((yield* store.plans.getNode(planId, nodeId))?.worktreePath).toBe(lane);
+            const done = yield* updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId,
+              status: "done",
+              notes: "verified in shared workspace",
+            });
+            expect(done.node.doneVia).toBe("report");
+          }
+
+          const refused = yield* Effect.exit(
+            launchPlanNode({
+              scope: makeScope("session-no"),
+              rootThreadId: ROOT,
+              callerKind: "root",
+              planNodeId: "lane-no",
+              task: "Should fail",
+              dispatch: () =>
+                Effect.succeed({ childThreadId: CHILD, taskId: "task-child", raw: "ok" }),
+            }),
+          );
+          expect(failureText(refused)).toContain("cannot be delegated via planNodeId");
+        }).pipe(Effect.provide(layerFor(world, repo)));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
 });

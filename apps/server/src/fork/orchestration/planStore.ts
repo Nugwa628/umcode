@@ -937,6 +937,341 @@ export const PLAN_REVIEW_MIGRATION: ReadonlyArray<string> = [
   END`,
 ];
 
+export const PLAN_DECISION_PREREQ_MIGRATION: ReadonlyArray<string> = [
+  `DROP TRIGGER IF EXISTS fork_orch_plan_decisions_td6`,
+  `DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn15`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn15 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN NEW.status = 'done' AND OLD.status <> 'done'
+    AND NOT (NEW.kind = 'decision' AND NEW.done_via IS 'decision')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N15 cannot complete a node while a prerequisite is not done')
+    WHERE EXISTS (
+      WITH RECURSIVE prereqs(node_id, kind, status) AS (
+        SELECT d.node_id, d.kind, d.status
+        FROM fork_orch_plan_edges e
+        JOIN fork_orch_plan_nodes d ON d.plan_id = e.plan_id AND d.node_id = e.depends_on
+        WHERE e.plan_id = NEW.plan_id AND e.node_id = NEW.node_id
+        UNION
+        SELECT d.node_id, d.kind, d.status
+        FROM prereqs p
+        JOIN fork_orch_plan_edges e ON e.plan_id = NEW.plan_id AND e.node_id = p.node_id
+        JOIN fork_orch_plan_nodes d ON d.plan_id = e.plan_id AND d.node_id = e.depends_on
+        WHERE p.kind = 'decision'
+      )
+      SELECT 1 FROM prereqs WHERE status <> 'done'
+    );
+  END`,
+];
+
+const findPlanDdl = (migration: ReadonlyArray<string>, prefix: string): string => {
+  const statement = migration.find((item) => item.startsWith(prefix));
+  if (statement === undefined) {
+    throw new Error(`Missing plan DDL statement for ${prefix}`);
+  }
+  return statement;
+};
+
+const PLAN_NODES_V15_COLUMNS = `plan_id, node_id, title, kind, status, allow_empty,
+  owned_json, produces_json, consumes_json,
+  launch_attempt_id, launch_count, dispatch_command_id, client_request_alias, dispatch_epoch,
+  claimed_at, claim_root_head, thread_id, task_id, worktree_path, base_commit_sha, base_source,
+  stamp_id, verified_head_sha, artifact_path, notes, sort_key, revision,
+  created_at, updated_at, started_at, finished_at,
+  last_thread_id, last_head, done_via, attested_sha, review_slot, reuse_thread_id, base_tree`;
+
+const CROSS_TABLE_NODE_TRIGGERS: ReadonlyArray<readonly [string, string]> = [
+  ["fork_orch_plans_tp4", findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plans_tp4 ")],
+  [
+    "fork_orch_plan_edges_te1",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te1 "),
+  ],
+  [
+    "fork_orch_plan_edges_te3_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te3_ins "),
+  ],
+  [
+    "fork_orch_plan_edges_te3_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te3_del "),
+  ],
+  [
+    "fork_orch_plan_edges_te4_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te4_ins "),
+  ],
+  [
+    "fork_orch_plan_edges_te4_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te4_del "),
+  ],
+  [
+    "fork_orch_plan_findings_tf3_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tf3_ins "),
+  ],
+  [
+    "fork_orch_plan_findings_tf3_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tf3_upd "),
+  ],
+  [
+    "fork_orch_plan_findings_tf8_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tf8_ins "),
+  ],
+  [
+    "fork_orch_plan_findings_tf8_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tf8_upd "),
+  ],
+  [
+    "fork_orch_plan_decisions_td3",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td3 "),
+  ],
+  [
+    "fork_orch_plan_decisions_td4",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td4 "),
+  ],
+  [
+    "fork_orch_plan_stamps_ts2",
+    findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_stamps_ts2 "),
+  ],
+];
+
+const ARCHIVED_CHILD_TRIGGERS: ReadonlyArray<readonly [string, string]> = [
+  [
+    "fork_orch_plan_edges_tc2_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_tc2_ins "),
+  ],
+  [
+    "fork_orch_plan_edges_tc2_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_tc2_upd "),
+  ],
+  [
+    "fork_orch_plan_edges_tc2_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_tc2_del "),
+  ],
+  [
+    "fork_orch_plan_findings_tc3_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tc3_ins "),
+  ],
+  [
+    "fork_orch_plan_findings_tc3_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tc3_upd "),
+  ],
+  [
+    "fork_orch_plan_findings_tc3_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tc3_del "),
+  ],
+  [
+    "fork_orch_plan_decisions_tc4_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_ins "),
+  ],
+  [
+    "fork_orch_plan_decisions_tc4_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_upd "),
+  ],
+  [
+    "fork_orch_plan_decisions_tc4_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_del "),
+  ],
+];
+
+export const PLAN_NODES_V15_MIGRATION: ReadonlyArray<string> = [
+  ...CROSS_TABLE_NODE_TRIGGERS.map(([name]) => `DROP TRIGGER IF EXISTS ${name}`),
+  ...ARCHIVED_CHILD_TRIGGERS.map(([name]) => `DROP TRIGGER IF EXISTS ${name}`),
+  `CREATE TABLE fork_orch_plan_nodes_v15 (
+    plan_id              TEXT NOT NULL REFERENCES fork_orch_plans (plan_id),
+    node_id              TEXT NOT NULL CHECK (node_id GLOB '[a-z0-9]*' AND node_id NOT GLOB '*[^a-z0-9-]*' AND length(node_id) <= 48),
+    title                TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+    kind                 TEXT NOT NULL CHECK (kind IN ('seam','lane','build','review','decision')),
+    status               TEXT NOT NULL CHECK (status IN ('pending','running','done','failed','blocked')),
+    allow_empty          INTEGER NOT NULL DEFAULT 0 CHECK (allow_empty IN (0,1)),
+    owned_json           TEXT NOT NULL DEFAULT '[]' CHECK (length(owned_json) <= 24000),
+    produces_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(produces_json) <= 6000),
+    consumes_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(consumes_json) <= 6000),
+    launch_attempt_id    TEXT CHECK (launch_attempt_id IS NULL OR (launch_attempt_id GLOB 'la_*' AND length(launch_attempt_id) <= 40)),
+    launch_count         INTEGER NOT NULL DEFAULT 0 CHECK (launch_count BETWEEN 0 AND 20),
+    dispatch_command_id  TEXT CHECK (dispatch_command_id IS NULL OR length(dispatch_command_id) <= 400),
+    client_request_alias TEXT CHECK (client_request_alias IS NULL OR length(client_request_alias) <= 256),
+    dispatch_epoch       INTEGER NOT NULL DEFAULT 0,
+    claimed_at           TEXT,
+    claim_root_head      TEXT CHECK (claim_root_head IS NULL OR (length(claim_root_head) IN (40,64) AND claim_root_head NOT GLOB '*[^0-9a-f]*')),
+    thread_id            TEXT,
+    task_id              TEXT,
+    worktree_path        TEXT CHECK (worktree_path IS NULL OR length(worktree_path) <= 1024),
+    base_commit_sha      TEXT CHECK (base_commit_sha IS NULL OR (length(base_commit_sha) IN (40,64) AND base_commit_sha NOT GLOB '*[^0-9a-f]*')),
+    base_source          TEXT CHECK (base_source IN ('prepared','manual','unknown')),
+    stamp_id             INTEGER,
+    verified_head_sha    TEXT CHECK (verified_head_sha IS NULL OR (length(verified_head_sha) IN (40,64) AND verified_head_sha NOT GLOB '*[^0-9a-f]*')),
+    artifact_path        TEXT CHECK (artifact_path IS NULL OR length(artifact_path) <= 100),
+    notes                TEXT CHECK (notes IS NULL OR length(notes) <= 1000),
+    sort_key             INTEGER NOT NULL,
+    revision             INTEGER NOT NULL,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    started_at           TEXT,
+    finished_at          TEXT,
+    last_thread_id       TEXT,
+    last_head            TEXT,
+    done_via             TEXT CHECK (done_via IS NULL OR done_via IN ('verify','report','direct','decision')),
+    attested_sha         TEXT ${shaColumnCheck("attested_sha")},
+    review_slot          TEXT CHECK (review_slot IS NULL OR (length(review_slot) BETWEEN 1 AND 48 AND review_slot NOT GLOB '*[^a-z0-9._:-]*')),
+    reuse_thread_id      TEXT,
+    base_tree            TEXT ${shaColumnCheck("base_tree")},
+    PRIMARY KEY (plan_id, node_id),
+    FOREIGN KEY (plan_id, node_id, stamp_id) REFERENCES fork_orch_plan_stamps (plan_id, node_id, stamp_id),
+    CHECK (kind NOT IN ('review','decision') OR owned_json = '[]'),
+    CHECK (kind <> 'decision' OR (status IN ('pending','done') AND launch_attempt_id IS NULL AND thread_id IS NULL)),
+    CHECK (status <> 'running' OR launch_attempt_id IS NOT NULL),
+    CHECK ((launch_attempt_id IS NULL) = (claimed_at IS NULL)),
+    CHECK (launch_attempt_id IS NULL OR status IN ('running','done','failed','blocked')),
+    CHECK (
+      (base_source IS NULL AND base_commit_sha IS NULL)
+      OR (base_source = 'unknown' AND base_commit_sha IS NULL)
+      OR (base_source IN ('prepared','manual') AND base_commit_sha IS NOT NULL)
+    ),
+    CHECK ((stamp_id IS NULL) = (verified_head_sha IS NULL))
+  )`,
+  `INSERT INTO fork_orch_plan_nodes_v15 (${PLAN_NODES_V15_COLUMNS})
+    SELECT ${PLAN_NODES_V15_COLUMNS} FROM fork_orch_plan_nodes`,
+  `DROP TABLE fork_orch_plan_nodes`,
+  `ALTER TABLE fork_orch_plan_nodes_v15 RENAME TO fork_orch_plan_nodes`,
+  findPlanDdl(PLAN_MIGRATION, "CREATE INDEX fork_orch_plan_nodes_running "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE INDEX fork_orch_plan_nodes_thread "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE UNIQUE INDEX fork_orch_plan_nodes_running_slot "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn1 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn2 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn3 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn4 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn5 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn6 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn7 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn8 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn10 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn11 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn12 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn13 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn14_ins "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn14_upd "),
+  findPlanDdl(PLAN_DECISION_PREREQ_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn15 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn16 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn17_ins "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn17_upd "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_ins "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_upd "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_del "),
+  ...CROSS_TABLE_NODE_TRIGGERS.map(([, ddl]) => ddl),
+  ...ARCHIVED_CHILD_TRIGGERS.map(([, ddl]) => ddl),
+];
+
+const PLAN_DECISIONS_V15_COLUMNS = `plan_id, decision_id, node_id, question, options_json, linked_json, status,
+  answer, option_id, deferred_json, resolved_by, resolved_at,
+  created_by, revision, created_at, updated_at`;
+
+const CROSS_TABLE_DECISION_TRIGGERS: ReadonlyArray<readonly [string, string]> = [
+  ["fork_orch_plans_tp4", findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plans_tp4 ")],
+  [
+    "fork_orch_plan_nodes_tn4",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn4 "),
+  ],
+  [
+    "fork_orch_plan_edges_te1",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te1 "),
+  ],
+  [
+    "fork_orch_plan_edges_te4_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te4_ins "),
+  ],
+  [
+    "fork_orch_plan_edges_te4_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te4_del "),
+  ],
+  [
+    "fork_orch_plan_findings_tf5",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tf5 "),
+  ],
+];
+
+export const PLAN_DECISIONS_V16_MIGRATION: ReadonlyArray<string> = [
+  ...CROSS_TABLE_DECISION_TRIGGERS.map(([name]) => `DROP TRIGGER IF EXISTS ${name}`),
+  `CREATE TABLE fork_orch_plan_decisions_v16 (
+    plan_id                TEXT NOT NULL REFERENCES fork_orch_plans (plan_id),
+    decision_id            TEXT NOT NULL CHECK (decision_id GLOB 'D[1-9]*' AND decision_id NOT GLOB 'D*[^0-9]*' AND length(decision_id) <= 6),
+    node_id                TEXT NOT NULL,
+    question               TEXT NOT NULL CHECK (length(question) BETWEEN 1 AND 800),
+    options_json           TEXT NOT NULL DEFAULT '[]' CHECK (length(options_json) <= 6400),
+    linked_json            TEXT NOT NULL DEFAULT '[]' CHECK (length(linked_json) <= 200),
+    status                 TEXT NOT NULL CHECK (status IN ('pending','resolved')),
+    answer                 TEXT CHECK (answer IS NULL OR length(answer) BETWEEN 1 AND 2000),
+    option_id              TEXT,
+    deferred_json          TEXT NOT NULL DEFAULT '[]',
+    resolved_by            TEXT,
+    resolved_at            TEXT,
+    created_by             TEXT NOT NULL,
+    revision               INTEGER NOT NULL,
+    created_at             TEXT NOT NULL,
+    updated_at             TEXT NOT NULL,
+    context                TEXT CHECK (context IS NULL OR length(context) <= 1200),
+    supersedes_decision_id TEXT,
+    PRIMARY KEY (plan_id, decision_id),
+    UNIQUE (plan_id, node_id),
+    FOREIGN KEY (plan_id, node_id) REFERENCES fork_orch_plan_nodes (plan_id, node_id),
+    FOREIGN KEY (plan_id, supersedes_decision_id) REFERENCES fork_orch_plan_decisions (plan_id, decision_id),
+    CHECK ((status = 'resolved') = (answer IS NOT NULL AND resolved_by IS NOT NULL AND resolved_at IS NOT NULL)),
+    CHECK (status = 'resolved' OR (option_id IS NULL AND deferred_json = '[]')),
+    CHECK (supersedes_decision_id IS NULL OR supersedes_decision_id <> decision_id)
+  )`,
+  `INSERT INTO fork_orch_plan_decisions_v16 (${PLAN_DECISIONS_V15_COLUMNS})
+    SELECT ${PLAN_DECISIONS_V15_COLUMNS} FROM fork_orch_plan_decisions`,
+  `DROP TABLE fork_orch_plan_decisions`,
+  `ALTER TABLE fork_orch_plan_decisions_v16 RENAME TO fork_orch_plan_decisions`,
+  findPlanDdl(PLAN_MIGRATION, "CREATE INDEX fork_orch_plan_decisions_pending "),
+  `CREATE TRIGGER fork_orch_plan_decisions_td1 BEFORE UPDATE OF plan_id, decision_id, node_id, question, options_json, linked_json, created_by, created_at, context, supersedes_decision_id ON fork_orch_plan_decisions
+  WHEN NEW.plan_id IS NOT OLD.plan_id
+    OR NEW.decision_id IS NOT OLD.decision_id
+    OR NEW.node_id IS NOT OLD.node_id
+    OR NEW.question IS NOT OLD.question
+    OR NEW.options_json IS NOT OLD.options_json
+    OR NEW.linked_json IS NOT OLD.linked_json
+    OR NEW.created_by IS NOT OLD.created_by
+    OR NEW.created_at IS NOT OLD.created_at
+    OR NEW.context IS NOT OLD.context
+    OR NEW.supersedes_decision_id IS NOT OLD.supersedes_decision_id
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-D1 decision definition fields are immutable');
+  END`,
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td2 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td3 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td4 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td5 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_ins "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_upd "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_del "),
+  ...CROSS_TABLE_DECISION_TRIGGERS.map(([, ddl]) => ddl),
+  `ALTER TABLE fork_orch_plan_nodes ADD COLUMN spec TEXT CHECK (spec IS NULL OR length(spec) <= 1000)`,
+  `DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tc1_upd`,
+  `DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn8`,
+  `UPDATE fork_orch_plan_nodes SET spec = notes WHERE notes IS NOT NULL`,
+  `UPDATE fork_orch_plan_nodes SET notes = NULL WHERE status IN ('pending', 'running') AND launch_count = 0`,
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_upd "),
+  `CREATE TRIGGER fork_orch_plan_nodes_tn8 BEFORE UPDATE ON fork_orch_plan_nodes
+  WHEN OLD.status = 'done' AND NEW.status = 'done' AND (
+    NEW.stamp_id IS NOT OLD.stamp_id
+    OR NEW.verified_head_sha IS NOT OLD.verified_head_sha
+    OR NEW.base_commit_sha IS NOT OLD.base_commit_sha
+    OR NEW.base_source IS NOT OLD.base_source
+    OR NEW.launch_attempt_id IS NOT OLD.launch_attempt_id
+    OR NEW.thread_id IS NOT OLD.thread_id
+    OR NEW.worktree_path IS NOT OLD.worktree_path
+    OR NEW.owned_json IS NOT OLD.owned_json
+    OR NEW.produces_json IS NOT OLD.produces_json
+    OR NEW.consumes_json IS NOT OLD.consumes_json
+    OR NEW.done_via IS NOT OLD.done_via
+    OR NEW.attested_sha IS NOT OLD.attested_sha
+    OR NEW.review_slot IS NOT OLD.review_slot
+    OR NEW.base_tree IS NOT OLD.base_tree
+    OR NEW.reuse_thread_id IS NOT OLD.reuse_thread_id
+    OR NEW.spec IS NOT OLD.spec
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N8 done node evidence and contract fields are immutable');
+  END`,
+];
+
 export type PlanDoneVia = "verify" | "report" | "direct" | "decision";
 
 export type PlanEvidenceKind = "commit" | "tree";
@@ -1021,6 +1356,7 @@ export interface PlanNodeRow {
   readonly baseTree: string | null;
   readonly artifactPath: string | null;
   readonly notes: string | null;
+  readonly spec: string | null;
   readonly sortKey: number;
   readonly revision: number;
   readonly createdAt: string;
@@ -1069,6 +1405,8 @@ export interface PlanDecisionRow {
   readonly revision: number;
   readonly createdAt: string;
   readonly updatedAt: string;
+  readonly context: string | null;
+  readonly supersedesDecisionId: string | null;
 }
 
 export interface PlanStampRow {
@@ -1136,6 +1474,7 @@ export interface PlanNodeCreateInput {
   readonly consumes?: ReadonlyArray<string> | undefined;
   readonly artifactPath?: string | null | undefined;
   readonly notes?: string | null | undefined;
+  readonly spec?: string | null | undefined;
   readonly sortKey?: number | undefined;
   readonly reviewSlot?: string | null | undefined;
 }
@@ -1167,6 +1506,7 @@ export interface PlanNodePatchInput {
   readonly consumes?: ReadonlyArray<string> | undefined;
   readonly artifactPath?: string | null | undefined;
   readonly notes?: string | null | undefined;
+  readonly spec?: string | null | undefined;
   readonly sortKey?: number | undefined;
   readonly reviewSlot?: string | null | undefined;
   readonly expectedStatus?: PlanNodeStatus | undefined;
@@ -1186,6 +1526,8 @@ export interface PlanNodeClaimInput {
   readonly baseSource?: PlanBaseSource | null | undefined;
   readonly reuseThreadId?: string | null | undefined;
   readonly baseTree?: string | null | undefined;
+  readonly notes?: string | null | undefined;
+  readonly allowFromFailed?: boolean | undefined;
 }
 
 export interface PlanNodeBindInput {
@@ -1253,6 +1595,8 @@ export interface PlanDecisionCreateInput {
   readonly gates?: ReadonlyArray<string> | undefined;
   readonly sortKey?: number | undefined;
   readonly createdBy: string;
+  readonly context?: string | null | undefined;
+  readonly supersedesDecisionId?: string | null | undefined;
 }
 
 export interface PlanDecisionResolveInput {
@@ -1338,6 +1682,7 @@ interface PlanNodeDb {
   readonly base_tree: string | null;
   readonly artifact_path: string | null;
   readonly notes: string | null;
+  readonly spec: string | null;
   readonly sort_key: number;
   readonly revision: number;
   readonly created_at: string;
@@ -1386,6 +1731,8 @@ interface PlanDecisionDb {
   readonly revision: number;
   readonly created_at: string;
   readonly updated_at: string;
+  readonly context: string | null;
+  readonly supersedes_decision_id: string | null;
 }
 
 interface PlanStampDb {
@@ -1521,6 +1868,7 @@ const toNode = (row: PlanNodeDb): PlanNodeRow => ({
   baseTree: row.base_tree,
   artifactPath: row.artifact_path,
   notes: row.notes,
+  spec: row.spec,
   sortKey: row.sort_key,
   revision: row.revision,
   createdAt: row.created_at,
@@ -1569,6 +1917,8 @@ const toDecision = (row: PlanDecisionDb): PlanDecisionRow => ({
   revision: row.revision,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
+  context: row.context,
+  supersedesDecisionId: row.supersedes_decision_id,
 });
 
 const toStamp = (row: PlanStampDb): PlanStampRow => ({
@@ -1692,8 +2042,8 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
     });
   }
 
-  const nodeStatusById = new Map<string, PlanNodeStatus>();
-  for (const node of sortedNodes) nodeStatusById.set(node.nodeId, node.status);
+  const nodeById = new Map<string, PlanNodeRow>();
+  for (const node of sortedNodes) nodeById.set(node.nodeId, node);
 
   const depsByNode = new Map<string, Array<string>>();
   for (const edge of sortedEdges) {
@@ -1771,16 +2121,54 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
   let decisionsAwaitingPrerequisites = 0;
   const decisionViews: Array<DecisionView> = sortedDecisions.map((decision) => {
     const answer = truncateCodeUnits(decision.answer, PLAN_LIMITS.maxDecisionAnswerView);
-    const prerequisites: Array<DecisionPrerequisite> = (depsByNode.get(decision.nodeId) ?? []).map(
-      (depId) => ({
-        nodeId: depId,
-        status: nodeStatusById.get(depId) ?? "pending",
-      }),
+    const allPrerequisites: Array<DecisionPrerequisite> = [];
+    const listed = new Set<string>();
+    const walked = new Set<string>([decision.nodeId]);
+    const decisionQueue: Array<string> = [];
+    for (const depId of depsByNode.get(decision.nodeId) ?? []) {
+      const depNode = nodeById.get(depId);
+      if (!listed.has(depId)) {
+        listed.add(depId);
+        allPrerequisites.push({
+          nodeId: depId,
+          status: depNode?.status ?? "pending",
+        });
+      }
+      if (depNode?.kind === "decision" && !walked.has(depId)) {
+        walked.add(depId);
+        decisionQueue.push(depId);
+      }
+    }
+    while (decisionQueue.length > 0) {
+      const currentId = decisionQueue.shift()!;
+      for (const upId of depsByNode.get(currentId) ?? []) {
+        const upNode = nodeById.get(upId);
+        if (upNode !== undefined && upNode.status !== "done" && !listed.has(upId)) {
+          listed.add(upId);
+          allPrerequisites.push({
+            nodeId: upId,
+            status: upNode.status,
+          });
+        }
+        if (upNode?.kind === "decision" && !walked.has(upId)) {
+          walked.add(upId);
+          decisionQueue.push(upId);
+        }
+      }
+    }
+    const hasIncompletePrerequisite = allPrerequisites.some(
+      (prerequisite) => prerequisite.status !== "done",
     );
-    if (
-      decision.status === "pending" &&
-      prerequisites.some((prerequisite) => prerequisite.status !== "done")
-    ) {
+    // Keep the wire list within DecisionView's maxDependsOnPerNode cap; when transitive
+    // prerequisites behind chained decisions would push past the cap, prioritize unfinished items.
+    const prerequisites =
+      allPrerequisites.length <= PLAN_LIMITS.maxDependsOnPerNode
+        ? allPrerequisites
+        : [
+            ...allPrerequisites.filter((prerequisite) => prerequisite.status !== "done"),
+            ...allPrerequisites.filter((prerequisite) => prerequisite.status === "done"),
+          ].slice(0, PLAN_LIMITS.maxDependsOnPerNode);
+    if (decision.status === "pending" && hasIncompletePrerequisite) {
       decisionsAwaitingPrerequisites += 1;
     }
     return {
@@ -1801,6 +2189,8 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       revision: decision.revision,
       createdAt: decision.createdAt,
       updatedAt: decision.updatedAt,
+      context: decision.context,
+      supersedesDecisionId: decision.supersedesDecisionId,
     };
   });
 
@@ -1888,15 +2278,30 @@ export const planOutboxPrefixRange = (planId: string) => ({
   high: `${planId}0`,
 });
 
-/** S1: a node's notes change outside completion rewrites the plan; S2: reopening a done non-decision node invalidates the review. */
-const isStructuralTransition = (
-  current: PlanNodeRow | null,
-  status: PlanNodeStatus,
-  notes: string | null | undefined,
-): boolean =>
-  current !== null &&
-  ((notes !== undefined && notes !== current.notes && status !== "done") ||
-    (current.status === "done" && status !== "done" && current.kind !== "decision"));
+const PLAN_BATCH_DECISION_ENTRY = /^(D[1-9][0-9]{0,4}):([1-9][0-9]*)$/;
+
+export const parsePlanBatchDecisions = (
+  title: string | null,
+): ReadonlyArray<{ readonly decisionId: string; readonly revision: number }> | null => {
+  if (title === null || title.length === 0) return null;
+  const parts = title.split(",");
+  const entries: Array<{ readonly decisionId: string; readonly revision: number }> = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const match = PLAN_BATCH_DECISION_ENTRY.exec(part);
+    if (match === null) return null;
+    const decisionId = match[1]!;
+    const revision = Number(match[2]!);
+    if (!Number.isSafeInteger(revision) || seen.has(decisionId)) return null;
+    seen.add(decisionId);
+    entries.push({ decisionId, revision });
+  }
+  return entries.length > 0 ? entries : null;
+};
+
+// Reopening a done non-decision node invalidates plan review; runtime transitions and their notes do not.
+const isStructuralTransition = (current: PlanNodeRow | null, status: PlanNodeStatus): boolean =>
+  current !== null && current.status === "done" && status !== "done" && current.kind !== "decision";
 
 export interface PlanReviewTransitionInput {
   readonly from: ReadonlyArray<PlanReviewState>;
@@ -1996,38 +2401,82 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       }),
     );
 
-  const abandonDecisionOutboxSql = (
+  const abandonDecisionOutboxSql = Effect.fn("PlanStore.abandonDecisionOutboxSql")(function* (
     planId: string,
     reason: string,
     at: string,
     decisionId?: string,
-  ) => {
+  ) {
     if (decisionId !== undefined) {
       const subjectId = `${planId}/${decisionId}`;
-      return sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
+      const singleRows = yield* sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
         SET state = 'abandoned', last_error = ${reason}, updated_at = ${at}
         WHERE kind = 'plan_decision' AND state = 'pending' AND subject_id = ${subjectId}
-        RETURNING command_id`.pipe(Effect.map((rows) => rows.length));
+        RETURNING command_id`;
+      const batchLow = `${planId}/batch:`;
+      const batchHigh = `${planId}/batch;`;
+      const pendingBatches = yield* sql<{
+        readonly command_id: string;
+        readonly title: string | null;
+      }>`SELECT command_id, title FROM fork_orch_outbox
+        WHERE kind = 'plan_decision' AND state = 'pending'
+          AND subject_id >= ${batchLow} AND subject_id < ${batchHigh}
+        ORDER BY created_at, command_id`;
+      const abandonedBatchRows: Array<{ readonly threadId: string; readonly title: string }> = [];
+      for (const batchRow of pendingBatches) {
+        const parsed = parsePlanBatchDecisions(batchRow.title);
+        if (parsed === null || !parsed.some((entry) => entry.decisionId === decisionId)) {
+          continue;
+        }
+        const updated = yield* sql<{
+          readonly command_id: string;
+          readonly thread_id: string;
+          readonly title: string | null;
+        }>`UPDATE fork_orch_outbox
+          SET state = 'abandoned', last_error = ${reason}, updated_at = ${at}
+          WHERE command_id = ${batchRow.command_id} AND state = 'pending'
+          RETURNING command_id, thread_id, title`;
+        for (const abandoned of updated) {
+          if (abandoned.title !== null) {
+            abandonedBatchRows.push({ threadId: abandoned.thread_id, title: abandoned.title });
+          }
+        }
+      }
+      return {
+        count: singleRows.length + abandonedBatchRows.length,
+        abandonedBatchRows: abandonedBatchRows as ReadonlyArray<{
+          readonly threadId: string;
+          readonly title: string;
+        }>,
+      };
     }
     const range = planOutboxPrefixRange(planId);
-    return sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
+    const rows = yield* sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
       SET state = 'abandoned', last_error = ${reason}, updated_at = ${at}
       WHERE kind = 'plan_decision' AND state = 'pending'
         AND subject_id >= ${range.low} AND subject_id < ${range.high}
-      RETURNING command_id`.pipe(Effect.map((rows) => rows.length));
-  };
+      RETURNING command_id`;
+    return {
+      count: rows.length,
+      abandonedBatchRows: [] as ReadonlyArray<{
+        readonly threadId: string;
+        readonly title: string;
+      }>,
+    };
+  });
 
   const insertNodeSql = (planId: string, input: PlanNodeCreateInput, sortKey: number, at: string) =>
     sql`INSERT INTO fork_orch_plan_nodes (
       plan_id, node_id, title, kind, status, allow_empty, owned_json, produces_json, consumes_json,
-      artifact_path, notes, review_slot, sort_key, revision, created_at, updated_at
+      artifact_path, notes, spec, review_slot, sort_key, revision, created_at, updated_at
     ) VALUES (
       ${planId}, ${input.nodeId}, ${input.title}, ${input.kind}, 'pending',
       ${input.allowEmpty === true ? 1 : 0},
       ${encodeJson(input.ownedFiles ?? [])},
       ${encodeJson(input.produces ?? [])},
       ${encodeJson(input.consumes ?? [])},
-      ${input.artifactPath ?? null}, ${input.notes ?? null}, ${input.reviewSlot ?? null},
+      ${input.artifactPath ?? null}, ${input.notes ?? null}, ${input.spec ?? null},
+      ${input.reviewSlot ?? null},
       ${sortKey}, 1, ${at}, ${at}
     )`;
 
@@ -2187,11 +2636,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             SET state = 'archived', archive_reason = 'agent_replace', archived_at = ${at},
               revision = revision + 1, updated_at = ${at}
             WHERE plan_id = ${existing.planId} AND state = 'active'`;
-          abandonedOutbox = yield* abandonDecisionOutboxSql(
+          abandonedOutbox = (yield* abandonDecisionOutboxSql(
             existing.planId,
             input.abandonReason ?? "plan replaced",
             at,
-          );
+          )).count;
           archivedPlanId = existing.planId;
         }
         const plan = yield* insertPlanGraphSql(input, at);
@@ -2323,7 +2772,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         const expectedEpoch = patch.expectedEpoch ?? null;
         const next = {
           title: patch.title ?? current.title,
-          notes: patch.notes !== undefined ? patch.notes : current.notes,
+          spec: patch.spec !== undefined ? patch.spec : current.spec,
           artifactPath:
             patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath,
           reviewSlot: patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot,
@@ -2337,7 +2786,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           encodeJson(next) !==
           encodeJson({
             title: current.title,
-            notes: current.notes,
+            spec: current.spec,
             artifactPath: current.artifactPath,
             reviewSlot: current.reviewSlot,
             ownedFiles: current.ownedFiles,
@@ -2354,6 +2803,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             consumes_json = ${encodeJson(patch.consumes ?? current.consumes)},
             artifact_path = ${patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath},
             notes = ${patch.notes !== undefined ? patch.notes : current.notes},
+            spec = ${patch.spec !== undefined ? patch.spec : current.spec},
             sort_key = ${patch.sortKey ?? current.sortKey},
             review_slot = ${patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot},
             revision = revision + 1,
@@ -2402,7 +2852,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         const current = yield* readNode(planId, nodeId);
         const updated = yield* resetNodeToPendingSql(planId, nodeId, at, options);
         if (updated !== null) {
-          yield* isStructuralTransition(current, "pending", options?.notes)
+          yield* isStructuralTransition(current, "pending")
             ? markStructuralSql(planId, at)
             : bumpPlanSql(planId, at);
         }
@@ -2433,7 +2883,10 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             const isDone = input.status === "done";
             const doneVia = input.status === "done" ? input.doneVia : null;
             const attestedSha = input.status === "done" ? (input.attestedSha ?? null) : null;
-            const setFinished = input.status === "done" || input.status === "failed";
+            const setFinished =
+              input.status === "done" ||
+              input.status === "failed" ||
+              (current?.status === "running" && input.status === "blocked");
             const expectedStatus = input.expectedStatus ?? null;
             const hasExpectedAttempt = input.expectedAttemptId !== undefined;
             const expectedAttempt = input.expectedAttemptId ?? null;
@@ -2456,7 +2909,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
               RETURNING *`;
             if (rows[0] === undefined) return null;
             yield* closeAttemptsSql(planId, nodeId, at);
-            yield* isStructuralTransition(current, input.status, input.notes)
+            yield* isStructuralTransition(current, input.status)
               ? markStructuralSql(planId, at)
               : bumpPlanSql(planId, at);
             return toNode(rows[0]);
@@ -2472,8 +2925,10 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       "Could not claim the plan node.",
       Effect.gen(function* () {
         const at = yield* now;
+        const setNotes = input.notes !== undefined;
         const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
             status = 'running',
+            notes = CASE WHEN ${setNotes ? 1 : 0} = 1 THEN ${input.notes ?? null} ELSE notes END,
             launch_attempt_id = ${input.launchAttemptId},
             launch_count = launch_count + 1,
             dispatch_command_id = ${input.dispatchCommandId},
@@ -2494,7 +2949,27 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             finished_at = NULL,
             revision = revision + 1,
             updated_at = ${at}
-          WHERE plan_id = ${planId} AND node_id = ${nodeId} AND status = 'pending'
+          WHERE plan_id = ${planId} AND node_id = ${nodeId}
+            AND (status = 'pending' OR (${input.allowFromFailed ? 1 : 0} = 1 AND status = 'failed'))
+            AND NOT EXISTS (
+              WITH RECURSIVE prereq(node_id) AS (
+                SELECT e.depends_on
+                FROM fork_orch_plan_edges e
+                WHERE e.plan_id = ${planId} AND e.node_id = ${nodeId}
+                UNION
+                SELECT e.depends_on
+                FROM prereq p
+                JOIN fork_orch_plan_nodes pn
+                  ON pn.plan_id = ${planId} AND pn.node_id = p.node_id AND pn.kind = 'decision'
+                JOIN fork_orch_plan_edges e
+                  ON e.plan_id = ${planId} AND e.node_id = p.node_id
+              )
+              SELECT 1
+              FROM prereq p
+              JOIN fork_orch_plan_nodes d
+                ON d.plan_id = ${planId} AND d.node_id = p.node_id
+              WHERE d.status <> 'done'
+            )
           RETURNING *`;
         if (rows[0] === undefined) return null;
         yield* sql`INSERT INTO fork_orch_plan_attempts (
@@ -2762,7 +3237,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       Effect.gen(function* () {
         const at = yield* now;
         const [allocated] = yield* sql<{ readonly allocated: number }>`UPDATE fork_orch_plans
-          SET next_decision = next_decision + 1, ${structuralSetSql(at)}
+          SET next_decision = next_decision + 1, revision = revision + 1, updated_at = ${at}
           WHERE plan_id = ${planId} AND state = 'active'
           RETURNING next_decision - 1 AS allocated`;
         const decisionId = `D${allocated?.allocated ?? 1}`;
@@ -2781,13 +3256,14 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         yield* sql`INSERT INTO fork_orch_plan_decisions (
           plan_id, decision_id, node_id, question, options_json, linked_json, status,
           answer, option_id, deferred_json, resolved_by, resolved_at,
-          created_by, revision, created_at, updated_at
+          created_by, revision, created_at, updated_at, context, supersedes_decision_id
         ) VALUES (
           ${planId}, ${decisionId}, ${input.nodeId}, ${input.question},
           ${encodeJson(input.options ?? [])},
           ${encodeJson(input.linkedFindingIds ?? [])},
           'pending', NULL, NULL, '[]', NULL, NULL,
-          ${input.createdBy}, 1, ${at}, ${at}
+          ${input.createdBy}, 1, ${at}, ${at},
+          ${input.context ?? null}, ${input.supersedesDecisionId ?? null}
         )`;
         for (const gated of input.gates ?? []) {
           yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
@@ -2859,6 +3335,10 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     readonly node: PlanNodeRow;
     readonly reopenedFindingIds: ReadonlyArray<string>;
     readonly abandonedOutbox: number;
+    readonly abandonedBatchRows: ReadonlyArray<{
+      readonly threadId: string;
+      readonly title: string;
+    }>;
   } | null> =>
     query(
       "Could not reopen the plan decision.",
@@ -2883,12 +3363,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             revision = revision + 1,
             updated_at = ${at}
           WHERE plan_id = ${planId} AND decision_id = ${decisionId}`;
-        const abandonedOutbox = yield* abandonDecisionOutboxSql(
-          planId,
-          outboxReason,
-          at,
-          decisionId,
-        );
+        const abandoned = yield* abandonDecisionOutboxSql(planId, outboxReason, at, decisionId);
         yield* bumpPlanSql(planId, at);
         return {
           decision: (yield* readDecision(planId, decisionId))!,
@@ -2896,7 +3371,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           reopenedFindingIds: reopenedRows
             .map((row) => row.finding_id)
             .toSorted((a, b) => numericSuffix(a) - numericSuffix(b)),
-          abandonedOutbox,
+          abandonedOutbox: abandoned.count,
+          abandonedBatchRows: abandoned.abandonedBatchRows,
         };
       }),
     );
@@ -2913,10 +3389,22 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           p.root_thread_id,
           d.question,
           d.created_at,
-          (SELECT count(*)
-            FROM fork_orch_plan_edges e
-            JOIN fork_orch_plan_nodes n ON n.plan_id = e.plan_id AND n.node_id = e.depends_on
-            WHERE e.plan_id = d.plan_id AND e.node_id = d.node_id AND n.status <> 'done'
+          (WITH RECURSIVE prereq(node_id) AS (
+              SELECT e.depends_on
+              FROM fork_orch_plan_edges e
+              WHERE e.plan_id = d.plan_id AND e.node_id = d.node_id
+              UNION
+              SELECT e.depends_on
+              FROM prereq p
+              JOIN fork_orch_plan_nodes pn
+                ON pn.plan_id = d.plan_id AND pn.node_id = p.node_id AND pn.kind = 'decision'
+              JOIN fork_orch_plan_edges e
+                ON e.plan_id = d.plan_id AND e.node_id = p.node_id
+            )
+            SELECT count(*)
+            FROM prereq p
+            JOIN fork_orch_plan_nodes n ON n.plan_id = d.plan_id AND n.node_id = p.node_id
+            WHERE n.status <> 'done'
           ) AS prerequisites_pending
         FROM fork_orch_plan_decisions d
         JOIN fork_orch_plans p ON p.plan_id = d.plan_id
@@ -3092,7 +3580,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
   ): StoreResult<number> =>
     query(
       "Could not abandon plan decision notes.",
-      Effect.flatMap(now, (at) => abandonDecisionOutboxSql(planId, reason, at, decisionId)),
+      Effect.flatMap(now, (at) =>
+        abandonDecisionOutboxSql(planId, reason, at, decisionId).pipe(
+          Effect.map((result) => result.count),
+        ),
+      ),
     );
 
   const loadSnapshotSql = Effect.fn("PlanStore.loadSnapshot")(function* (plan: PlanRow) {

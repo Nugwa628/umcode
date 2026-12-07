@@ -389,6 +389,12 @@ export type RoleGuidelinesSaveResponse = typeof RoleGuidelinesSaveResponse.Type;
 export const SharedGuideline = Schema.Struct({ bytes: Schema.Int, revision: Schema.Int });
 export type SharedGuideline = typeof SharedGuideline.Type;
 
+export const SharedRepoGuideline = Schema.Struct({
+  bytes: Schema.Int,
+  fingerprint: Schema.NullOr(Schema.String),
+});
+export type SharedRepoGuideline = typeof SharedRepoGuideline.Type;
+
 export const RoleConfigView = Schema.Struct({
   slug: Schema.String,
   label: Schema.String,
@@ -430,7 +436,13 @@ export const RootRoles = Schema.Struct({
   roles: Schema.Array(RoleConfigView),
   routes: Schema.Record(Schema.String, RoleRoute),
   cooldowns: Schema.Array(CooldownView),
-  shared: Schema.optionalKey(Schema.Struct({ global: SharedGuideline, root: SharedGuideline })),
+  shared: Schema.optionalKey(
+    Schema.Struct({
+      global: SharedGuideline,
+      root: SharedGuideline,
+      repo: Schema.optionalKey(SharedRepoGuideline),
+    }),
+  ),
 });
 export type RootRoles = typeof RootRoles.Type;
 

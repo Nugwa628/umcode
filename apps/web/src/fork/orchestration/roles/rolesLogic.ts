@@ -441,13 +441,16 @@ export const hasNothingToShow = (sections: ReadonlyArray<GuidelineSection>) =>
 
 export type SharedGuidelines = NonNullable<RootRoles["shared"]>;
 
-/** Changes whenever either shared row does, so an open panel reads its preview again. */
+/** Changes whenever any shared layer does, so an open panel reads its preview again. */
 export const sharedStamp = (shared: SharedGuidelines) =>
-  `${shared.global.bytes}.${shared.global.revision}|${shared.root.bytes}.${shared.root.revision}`;
+  `${shared.global.bytes}.${shared.global.revision}|${shared.root.bytes}.${shared.root.revision}|${shared.repo?.bytes ?? 0}.${shared.repo?.fingerprint ?? ""}`;
 
-/** The All roles header: what each layer of the shared row holds, or null when both are empty. */
+/** The All roles header: what each layer of the shared row holds, or null when all are empty. */
 export function sharedBadge(shared: SharedGuidelines): string | null {
   const parts = [
+    shared.repo === undefined || shared.repo.bytes === 0
+      ? null
+      : `repo ~${approxTokens(shared.repo.bytes)} tok`,
     shared.global.bytes === 0 ? null : `global ~${approxTokens(shared.global.bytes)} tok`,
     shared.root.bytes === 0 ? null : `root ~${approxTokens(shared.root.bytes)} tok`,
   ].filter((part) => part !== null);

@@ -24,7 +24,7 @@ import {
   RotateCcwIcon,
   XIcon,
 } from "lucide-react";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -44,7 +44,8 @@ import {
   archivePlanAtom,
   planOpsAtomFamily,
   reopenPlanDecisionAtom,
-  resolvePlanDecisionAtom,
+  resolvePlanDecisionNow,
+  resolvePlanDecisionsBatchNow,
   setPlanReviewAtom,
 } from "./clientAtoms";
 import { NodeGraphCanvas } from "./NodeGraphCanvas";
@@ -76,6 +77,7 @@ import type {
   PlanNodeView,
   PlanReviewView,
   PlanView,
+  ResolveDecisionsBatchItem,
   ValidationIssue,
 } from "./planWire";
 
@@ -228,12 +230,115 @@ type AnswerDraft =
   | { readonly kind: "option"; readonly optionId: string; readonly note: string }
   | { readonly kind: "custom"; readonly text: string };
 
+interface DecisionDraft {
+  readonly revision: number;
+  readonly answer: AnswerDraft;
+  readonly deferLinkedFindings: boolean;
+}
+
+interface BatchFeedback {
+  readonly planId: PlanHeader["planId"];
+  readonly message: string;
+  readonly affectedNodes: ReadonlyArray<string>;
+}
+
+const EMPTY_ANSWER_DRAFT: AnswerDraft = { kind: "none" };
+
+const decisionDraftKey = (planId: string, decisionId: string) => `${planId}:${decisionId}`;
+
+let busyTokenSeq = 0;
+
+const nextBatchBusyToken = (planId: PlanHeader["planId"]) => `${planId}:${++busyTokenSeq}`;
+
+const nextSingleBusyToken = (
+  planId: PlanHeader["planId"],
+  decisionId: DecisionView["decisionId"],
+  revision: number,
+) => `${planId}:${decisionId}:${revision}:${++busyTokenSeq}`;
+
+function hasSetPrefix(values: ReadonlySet<string>, prefix: string): boolean {
+  for (const value of values) {
+    if (value.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function updateTokenSet(
+  current: ReadonlySet<string>,
+  token: string,
+  busy: boolean,
+): ReadonlySet<string> {
+  if (busy) {
+    if (current.has(token)) return current;
+    const next = new Set(current);
+    next.add(token);
+    return next;
+  }
+  if (!current.has(token)) return current;
+  const next = new Set(current);
+  next.delete(token);
+  return next;
+}
+
+function emptyDecisionDraft(revision: number): DecisionDraft {
+  return { revision, answer: EMPTY_ANSWER_DRAFT, deferLinkedFindings: false };
+}
+
+function buildDecisionAnswerInput(
+  decision: DecisionView,
+  answer: AnswerDraft,
+): DecisionAnswerInput | null {
+  if (answer.kind === "option") {
+    if (!decision.options.some((option) => option.id === answer.optionId)) return null;
+    return {
+      kind: "option",
+      optionId: answer.optionId,
+      ...(answer.note.trim().length > 0 ? { note: answer.note } : {}),
+    };
+  }
+  if (answer.kind === "custom" && answer.text.trim().length > 0) {
+    return { kind: "custom", text: answer.text };
+  }
+  return null;
+}
+
+function nonEmptyText(value: string | null | undefined): string | null {
+  return value !== undefined && value !== null && value.trim().length > 0 ? value : null;
+}
+
+function BatchFeedbackBanner({ feedback }: { readonly feedback: BatchFeedback }) {
+  return (
+    <div
+      role="status"
+      data-umcode-plan-decisions-batch-error
+      className="flex flex-col gap-1 rounded-md border border-destructive/30 bg-destructive/8 px-2.5 py-2 text-xs text-destructive-foreground"
+    >
+      <p>{feedback.message}</p>
+      {feedback.affectedNodes.length > 0 ? (
+        <div className="flex flex-wrap gap-1">
+          {feedback.affectedNodes.map((nodeId) => (
+            <Badge key={nodeId} size="sm" variant="error">
+              {nodeId}
+            </Badge>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function PendingDecisionCard({
   planId,
   rootThreadId,
   decision,
   findingById,
   canOperate,
+  draft,
+  batchBusy,
+  singleBusy,
+  onDraftChange,
+  onClearDraft,
+  onBusyChange,
   onMutated,
 }: {
   readonly planId: PlanHeader["planId"];
@@ -241,35 +346,36 @@ function PendingDecisionCard({
   readonly decision: DecisionView;
   readonly findingById: ReadonlyMap<string, FindingView>;
   readonly canOperate: boolean;
+  readonly draft: DecisionDraft;
+  readonly batchBusy: boolean;
+  readonly singleBusy: boolean;
+  readonly onDraftChange: (updater: (current: DecisionDraft) => DecisionDraft) => void;
+  readonly onClearDraft: () => void;
+  readonly onBusyChange: (token: string, busy: boolean) => void;
   readonly onMutated: () => void;
 }) {
-  const resolveDecision = useAtomSet(resolvePlanDecisionAtom, { mode: "promiseExit" });
-  const [answer, setAnswer] = useState<AnswerDraft>({ kind: "none" });
-  const [deferLinkedFindings, setDeferLinkedFindings] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [affectedNodes, setAffectedNodes] = useState<ReadonlyArray<string>>([]);
 
+  const { answer, deferLinkedFindings } = draft;
+  const isBusy = singleBusy || batchBusy;
+  const supersedesId = nonEmptyText(decision.supersedesDecisionId);
+  const contextText = nonEmptyText(decision.context);
   const incompletePrereqs = decision.prerequisites.filter((prereq) => prereq.status !== "done");
-  const blockedByPrereqs = incompletePrereqs.length > 0;
-  const canSubmit =
-    answer.kind === "option" || (answer.kind === "custom" && answer.text.trim().length > 0);
+  const selectedOption =
+    answer.kind === "option"
+      ? decision.options.find((option) => option.id === answer.optionId)
+      : undefined;
+  const payloadAnswer = buildDecisionAnswerInput(decision, answer);
+  const canSubmit = payloadAnswer !== null;
 
   const submit = async () => {
-    if (!canOperate || blockedByPrereqs || !canSubmit) return;
-    const payloadAnswer: DecisionAnswerInput =
-      answer.kind === "option"
-        ? {
-            kind: "option",
-            optionId: answer.optionId,
-            ...(answer.note.trim().length > 0 ? { note: answer.note } : {}),
-          }
-        : { kind: "custom", text: answer.text };
-
-    setBusy(true);
+    if (!canOperate || isBusy || payloadAnswer === null) return;
+    const busyToken = nextSingleBusyToken(planId, decision.decisionId, decision.revision);
+    onBusyChange(busyToken, true);
     setError(null);
     setAffectedNodes([]);
-    const exit = await resolveDecision({
+    const result = await resolvePlanDecisionNow({
       threadId: rootThreadId,
       planId,
       decisionId: decision.decisionId,
@@ -279,14 +385,10 @@ function PendingDecisionCard({
         deferLinkedFindings: decision.linkedFindingIds.length > 0 ? deferLinkedFindings : false,
       },
     });
-    setBusy(false);
-    if (Exit.isFailure(exit)) {
-      setError("Could not reach the server.");
-      return;
-    }
-    const result = exit.value;
+    onBusyChange(busyToken, false);
     switch (result._tag) {
       case "Done":
+        onClearDraft();
         onMutated();
         return;
       case "Stale":
@@ -319,8 +421,26 @@ function PendingDecisionCard({
         <Badge size="sm" variant="warning">
           {decision.decisionId}
         </Badge>
-        <span className="min-w-0 flex-1 font-medium">{decision.question}</span>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          {supersedesId === null ? null : (
+            <div className="flex flex-wrap items-center gap-1">
+              <Badge size="sm" variant="outline" data-umcode-decision-followup={supersedesId}>
+                Follow-up to {supersedesId}
+              </Badge>
+            </div>
+          )}
+          <span className="min-w-0 break-words font-medium">{decision.question}</span>
+        </div>
       </div>
+
+      {contextText === null ? null : (
+        <div
+          data-umcode-decision-context={decision.decisionId}
+          className="rounded-sm bg-muted/50 px-2 py-1.5 text-xs text-muted-foreground whitespace-pre-wrap break-words"
+        >
+          {contextText}
+        </div>
+      )}
 
       {decision.prerequisites.length > 0 ? (
         <div className="flex flex-col gap-1">
@@ -336,9 +456,10 @@ function PendingDecisionCard({
               </Badge>
             ))}
           </div>
-          {blockedByPrereqs ? (
-            <p className="text-xs text-muted-foreground" data-umcode-decision-waiting>
-              Waiting on: {incompletePrereqs.map((prereq) => prereq.nodeId).join(", ")}
+          {incompletePrereqs.length > 0 ? (
+            <p className="text-xs text-muted-foreground" data-umcode-decision-prereq-note>
+              {incompletePrereqs.map((prereq) => prereq.nodeId).join(", ")} still in progress.
+              Resolving delivers your answer now; downstream nodes wait until prerequisites finish.
             </p>
           ) : null}
         </div>
@@ -375,8 +496,10 @@ function PendingDecisionCard({
             <label className="flex items-center gap-1.5 text-xs">
               <Checkbox
                 checked={deferLinkedFindings}
-                disabled={busy}
-                onCheckedChange={(next) => setDeferLinkedFindings(next === true)}
+                disabled={isBusy}
+                onCheckedChange={(next) =>
+                  onDraftChange((current) => ({ ...current, deferLinkedFindings: next === true }))
+                }
               />
               <span>Defer linked findings ({decision.linkedFindingIds.join(", ")})</span>
             </label>
@@ -396,23 +519,28 @@ function PendingDecisionCard({
               <Button
                 key={option.id}
                 type="button"
-                size="xs"
+                size="sm-multiline"
                 variant={selected ? "default" : "outline"}
+                className="max-w-full justify-start"
                 aria-pressed={selected}
-                disabled={!canOperate || busy}
+                disabled={!canOperate || isBusy}
                 onClick={() =>
-                  setAnswer((current) =>
-                    current.kind === "option" && current.optionId === option.id
-                      ? { kind: "none" }
-                      : {
-                          kind: "option",
-                          optionId: option.id,
-                          note: current.kind === "option" ? current.note : "",
-                        },
-                  )
+                  onDraftChange((current) => ({
+                    ...current,
+                    answer:
+                      current.answer.kind === "option" && current.answer.optionId === option.id
+                        ? EMPTY_ANSWER_DRAFT
+                        : {
+                            kind: "option",
+                            optionId: option.id,
+                            note: current.answer.kind === "option" ? current.answer.note : "",
+                          },
+                  }))
                 }
               >
-                {option.label}
+                <span className="min-w-0 max-w-full wrap-anywhere text-left text-xs">
+                  {option.label}
+                </span>
               </Button>
             );
           })}
@@ -424,12 +552,14 @@ function PendingDecisionCard({
           size="sm"
           aria-label={`Option note for ${decision.decisionId}`}
           placeholder="Optional note for selected option…"
-          disabled={busy}
+          disabled={isBusy}
           value={answer.note}
           onChange={(event) => {
             const nextNote = event.target.value;
-            setAnswer((current) =>
-              current.kind === "option" ? { ...current, note: nextNote } : current,
+            onDraftChange((current) =>
+              current.answer.kind === "option"
+                ? { ...current, answer: { ...current.answer, note: nextNote } }
+                : current,
             );
           }}
         />
@@ -441,29 +571,33 @@ function PendingDecisionCard({
           rows={2}
           aria-label={`Custom answer for ${decision.decisionId}`}
           placeholder="Write a custom answer…"
-          disabled={busy}
+          disabled={isBusy}
           value={answer.kind === "custom" ? answer.text : ""}
           onChange={(event) => {
             const nextText = event.target.value;
-            setAnswer(
-              nextText.length === 0 ? { kind: "none" } : { kind: "custom", text: nextText },
-            );
+            onDraftChange((current) => ({
+              ...current,
+              answer:
+                nextText.length === 0 ? EMPTY_ANSWER_DRAFT : { kind: "custom", text: nextText },
+            }));
           }}
         />
       ) : null}
 
       {canOperate ? (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             type="button"
             size="xs"
-            disabled={busy || blockedByPrereqs || !canSubmit}
+            disabled={isBusy || !canSubmit}
             onClick={() => void submit()}
           >
             Resolve
           </Button>
           {answer.kind === "option" ? (
-            <span className="text-xs text-muted-foreground">Option: {answer.optionId}</span>
+            <span className="min-w-0 break-words text-xs text-muted-foreground">
+              Option: {selectedOption?.label ?? answer.optionId}
+            </span>
           ) : answer.kind === "custom" ? (
             <span className="text-xs text-muted-foreground">Custom answer</span>
           ) : null}
@@ -505,6 +639,8 @@ function ResolvedDecisionCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [affectedNodes, setAffectedNodes] = useState<ReadonlyArray<string>>([]);
+  const supersedesId = nonEmptyText(decision.supersedesDecisionId);
+  const contextText = nonEmptyText(decision.context);
 
   const reopen = async () => {
     if (!canOperate) return;
@@ -557,7 +693,16 @@ function ResolvedDecisionCard({
         <Badge size="sm" variant="success">
           {decision.decisionId}
         </Badge>
-        <span className="min-w-0 flex-1 font-medium text-sm">{decision.question}</span>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          {supersedesId === null ? null : (
+            <div className="flex flex-wrap items-center gap-1">
+              <Badge size="sm" variant="outline" data-umcode-decision-followup={supersedesId}>
+                Follow-up to {supersedesId}
+              </Badge>
+            </div>
+          )}
+          <span className="min-w-0 break-words font-medium text-sm">{decision.question}</span>
+        </div>
         {canOperate ? (
           <Button
             type="button"
@@ -573,13 +718,23 @@ function ResolvedDecisionCard({
         ) : null}
       </div>
       {decision.answer === null ? null : (
-        <p className="text-muted-foreground">
+        <p className="break-words text-muted-foreground">
           {decision.optionId === null ? null : (
             <span className="font-medium text-foreground">[{decision.optionId}] </span>
           )}
           {decision.answer}
           {decision.answerTruncated ? " (truncated)" : ""}
         </p>
+      )}
+      {contextText === null ? null : (
+        <details data-umcode-decision-context={decision.decisionId} className="min-w-0 text-xs">
+          <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">
+            Context
+          </summary>
+          <p className="mt-1 rounded-sm bg-muted/50 px-2 py-1.5 text-muted-foreground whitespace-pre-wrap break-words">
+            {contextText}
+          </p>
+        </details>
       )}
       {decision.deferredFindingIds.length > 0 ? (
         <p className="text-muted-foreground">
@@ -768,11 +923,13 @@ function PlanDagGraph({
   selectedNodeId,
   openFindingsByNode,
   onSelectNode,
+  fullscreenAside,
 }: {
   readonly planView: PlanView;
   readonly selectedNodeId: PlanNodeId | null;
   readonly openFindingsByNode: ReadonlyMap<PlanNodeId, number>;
   readonly onSelectNode: (nodeId: PlanNodeId) => void;
+  readonly fullscreenAside?: ReactNode;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [orientation, setOrientation] = useState<"horizontal" | "vertical">("vertical");
@@ -816,6 +973,7 @@ function PlanDagGraph({
           resetKey={`${planView.plan?.planId ?? ""}:${layout.orientation}`}
           fitAnchor={layout.orientation === "vertical" ? { x: 0.5, y: 0 } : { x: 0, y: 0.5 }}
           content={{ width: layout.width, height: layout.height }}
+          fullscreenAside={fullscreenAside}
           className="overflow-hidden rounded-lg border border-border/60"
           style={{
             height: Math.min(Math.max(layout.height + PLAN_DAG_CONTROLS_BAR_HEIGHT, 240), 560),
@@ -1523,6 +1681,18 @@ export function PlanTab({
   const [selectedNodeId, setSelectedNodeId] = useState<PlanNodeId | null>(null);
   const [archiving, setArchiving] = useState(false);
   const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [decisionDrafts, setDecisionDrafts] = useState<Readonly<Record<string, DecisionDraft>>>(
+    () => ({}),
+  );
+  const [busySingleDecisions, setBusySingleDecisions] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [busyBatchSubmissions, setBusyBatchSubmissions] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [batchFeedbackByPlan, setBatchFeedbackByPlan] = useState<
+    Readonly<Record<string, BatchFeedback>>
+  >(() => ({}));
 
   const selectViewMode = (next: PlanViewMode) => {
     setViewModeState(next);
@@ -1535,6 +1705,66 @@ export function PlanTab({
       if (!next.delete(nodeId)) next.add(nodeId);
       return next;
     });
+
+  const updateDecisionDraft = (
+    planId: PlanHeader["planId"],
+    decision: DecisionView,
+    updater: (current: DecisionDraft) => DecisionDraft,
+  ) => {
+    const draftKey = decisionDraftKey(planId, decision.decisionId);
+    setDecisionDrafts((current) => {
+      const existing = current[draftKey];
+      const base =
+        existing !== undefined && existing.revision === decision.revision
+          ? existing
+          : emptyDecisionDraft(decision.revision);
+      const next = updater(base);
+      return {
+        ...current,
+        [draftKey]: { ...next, revision: decision.revision },
+      };
+    });
+  };
+
+  const clearDecisionDrafts = (
+    entries: ReadonlyArray<{ readonly key: string; readonly revision: number }>,
+  ) => {
+    if (entries.length === 0) return;
+    setDecisionDrafts((current) => {
+      const dropByKey = new Map(entries.map((entry) => [entry.key, entry.revision]));
+      let changed = false;
+      const next: Record<string, DecisionDraft> = {};
+      for (const [draftKey, draftValue] of Object.entries(current)) {
+        if (dropByKey.get(draftKey) === draftValue.revision) {
+          changed = true;
+        } else {
+          next[draftKey] = draftValue;
+        }
+      }
+      return changed ? next : current;
+    });
+  };
+
+  const setSingleDecisionBusy = (token: string, busy: boolean) =>
+    setBusySingleDecisions((current) => updateTokenSet(current, token, busy));
+
+  const setBatchSubmissionBusy = (token: string, busy: boolean) =>
+    setBusyBatchSubmissions((current) => updateTokenSet(current, token, busy));
+
+  const clearBatchFeedback = (planId: PlanHeader["planId"]) => {
+    setBatchFeedbackByPlan((current) => {
+      if (!(planId in current)) return current;
+      const next: Record<string, BatchFeedback> = {};
+      for (const [id, feedback] of Object.entries(current)) {
+        if (id !== planId) next[id] = feedback;
+      }
+      return next;
+    });
+  };
+
+  const setPlanBatchFeedback = (feedback: BatchFeedback) => {
+    setBatchFeedbackByPlan((current) => ({ ...current, [feedback.planId]: feedback }));
+  };
 
   const onMutated = () => {
     refreshPlan();
@@ -1590,6 +1820,32 @@ export function PlanTab({
 
   const pendingDecisions = planView.decisions.filter((decision) => decision.status === "pending");
   const resolvedDecisions = planView.decisions.filter((decision) => decision.status === "resolved");
+  const readyDraftItems: Array<{
+    readonly key: string;
+    readonly item: ResolveDecisionsBatchItem;
+  }> = [];
+  for (const decision of pendingDecisions) {
+    const draftKey = decisionDraftKey(plan.planId, decision.decisionId);
+    const rawDraft = decisionDrafts[draftKey];
+    if (rawDraft === undefined || rawDraft.revision !== decision.revision) continue;
+    const answer = buildDecisionAnswerInput(decision, rawDraft.answer);
+    if (answer === null) continue;
+    readyDraftItems.push({
+      key: draftKey,
+      item: {
+        decisionId: decision.decisionId,
+        expectedRevision: decision.revision,
+        answer,
+        deferLinkedFindings:
+          decision.linkedFindingIds.length > 0 ? rawDraft.deferLinkedFindings : false,
+      },
+    });
+  }
+  const planBusyPrefix = `${plan.planId}:`;
+  const isBatchBusy = hasSetPrefix(busyBatchSubmissions, planBusyPrefix);
+  const anySingleBusyForPlan = hasSetPrefix(busySingleDecisions, planBusyPrefix);
+  const activeBatchFeedback = batchFeedbackByPlan[plan.planId] ?? null;
+
   const selectedNode = selectedNodeId === null ? null : (nodeById.get(selectedNodeId) ?? null);
   const selectedNodeFindings =
     selectedNode === null
@@ -1601,6 +1857,65 @@ export function PlanTab({
       : [...planView.gate.errors, ...planView.gate.warnings].filter((issue) =>
           issue.nodeIds.includes(selectedNode.nodeId),
         );
+
+  const handleBatchSubmit = async () => {
+    if (!canOperate || isBatchBusy || anySingleBusyForPlan || readyDraftItems.length < 2) return;
+    const submittedDrafts = readyDraftItems.map((entry) => ({
+      key: entry.key,
+      revision: entry.item.expectedRevision,
+    }));
+    const items = readyDraftItems.map((entry) => entry.item);
+    const targetPlanId = plan.planId;
+    const batchToken = nextBatchBusyToken(targetPlanId);
+    setBatchSubmissionBusy(batchToken, true);
+    clearBatchFeedback(targetPlanId);
+    const result = await resolvePlanDecisionsBatchNow({
+      threadId: root.threadId,
+      planId: targetPlanId,
+      request: { items },
+    });
+    setBatchSubmissionBusy(batchToken, false);
+    switch (result._tag) {
+      case "Done":
+        clearDecisionDrafts(submittedDrafts);
+        clearBatchFeedback(targetPlanId);
+        onMutated();
+        return;
+      case "Stale":
+        setPlanBatchFeedback({
+          planId: targetPlanId,
+          message: "Decisions changed elsewhere; reloaded.",
+          affectedNodes: [],
+        });
+        onMutated();
+        return;
+      case "NotFound":
+        setPlanBatchFeedback({
+          planId: targetPlanId,
+          message: "One or more decisions no longer exist; reloaded.",
+          affectedNodes: [],
+        });
+        onMutated();
+        return;
+      case "Conflict":
+        setPlanBatchFeedback({
+          planId: targetPlanId,
+          message: formatConflictMessage(result),
+          affectedNodes: result.affected ?? [],
+        });
+        onMutated();
+        return;
+      case "Invalid":
+      case "Forbidden":
+      case "Failed":
+        setPlanBatchFeedback({
+          planId: targetPlanId,
+          message: result.message,
+          affectedNodes: [],
+        });
+        return;
+    }
+  };
 
   const handleArchive = async () => {
     if (!canOperate || plan.state !== "active") return;
@@ -1689,24 +2004,62 @@ export function PlanTab({
 
       {pendingDecisions.length > 0 ? (
         <section aria-label="Pending decisions" className="flex flex-col gap-2">
-          <h4 className="font-medium text-xs text-muted-foreground">
-            Pending decisions ({pendingDecisions.length})
-          </h4>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="font-medium text-xs text-muted-foreground">
+              Pending decisions ({pendingDecisions.length})
+            </h4>
+            {canOperate && (readyDraftItems.length >= 2 || isBatchBusy) ? (
+              <Button
+                type="button"
+                size="xs"
+                disabled={isBatchBusy || anySingleBusyForPlan || readyDraftItems.length < 2}
+                data-umcode-plan-decisions-submit-batch
+                onClick={() => void handleBatchSubmit()}
+              >
+                {isBatchBusy ? "Submitting..." : `Submit ${readyDraftItems.length} answers`}
+              </Button>
+            ) : null}
+          </div>
+          {activeBatchFeedback === null ? null : (
+            <BatchFeedbackBanner feedback={activeBatchFeedback} />
+          )}
           <ul className="flex flex-col gap-2">
-            {pendingDecisions.map((decision) => (
-              <PendingDecisionCard
-                key={`${plan.planId}/${decision.decisionId}/${decision.revision}`}
-                planId={plan.planId}
-                rootThreadId={root.threadId}
-                decision={decision}
-                findingById={findingById}
-                canOperate={canOperate}
-                onMutated={onMutated}
-              />
-            ))}
+            {pendingDecisions.map((decision) => {
+              const draftKey = decisionDraftKey(plan.planId, decision.decisionId);
+              const rawDraft = decisionDrafts[draftKey];
+              const draft =
+                rawDraft !== undefined && rawDraft.revision === decision.revision
+                  ? rawDraft
+                  : emptyDecisionDraft(decision.revision);
+              const singleBusy = hasSetPrefix(
+                busySingleDecisions,
+                `${plan.planId}:${decision.decisionId}:${decision.revision}:`,
+              );
+              return (
+                <PendingDecisionCard
+                  key={`${plan.planId}/${decision.decisionId}/${decision.revision}`}
+                  planId={plan.planId}
+                  rootThreadId={root.threadId}
+                  decision={decision}
+                  findingById={findingById}
+                  canOperate={canOperate}
+                  draft={draft}
+                  batchBusy={isBatchBusy}
+                  singleBusy={singleBusy}
+                  onDraftChange={(updater) => updateDecisionDraft(plan.planId, decision, updater)}
+                  onClearDraft={() =>
+                    clearDecisionDrafts([{ key: draftKey, revision: decision.revision }])
+                  }
+                  onBusyChange={setSingleDecisionBusy}
+                  onMutated={onMutated}
+                />
+              );
+            })}
           </ul>
         </section>
-      ) : null}
+      ) : activeBatchFeedback === null ? null : (
+        <BatchFeedbackBanner feedback={activeBatchFeedback} />
+      )}
 
       {plan.review === undefined ? null : (
         <PlanReviewBar
@@ -1781,6 +2134,23 @@ export function PlanTab({
           openFindingsByNode={openFindingsByNode}
           onSelectNode={(nodeId) =>
             setSelectedNodeId((current) => (current === nodeId ? null : nodeId))
+          }
+          fullscreenAside={
+            selectedNode === null ? undefined : (
+              <div className="w-80 max-w-[40vw] p-3">
+                <NodeDetailDrawer
+                  node={selectedNode}
+                  ready={readyPlanNodeIds(planView).has(selectedNode.nodeId)}
+                  shared={plan.workspace?.mode === "shared"}
+                  ambientFiles={plan.ambientFiles ?? []}
+                  findings={selectedNodeFindings}
+                  gateIssues={selectedNodeGateIssues}
+                  nodeById={nodeById}
+                  openThread={openThread}
+                  onClose={() => setSelectedNodeId(null)}
+                />
+              </div>
+            )
           }
         />
       )}

@@ -10,6 +10,7 @@ import {
   computeGateDelta,
   createGateBudget,
   gateDeltaAllowsWrite,
+  incompletePrerequisitesForNode,
   isWholeRepoPattern,
   matchesOwnedPattern,
   normalizeRepoPath,
@@ -254,6 +255,39 @@ describe("planGate Gate-1 validator", () => {
       [2, 2],
     ]);
     expect(collisions.some((c) => c.key === "file_collision|a|c")).toBe(false);
+  });
+
+  it("skips file_collision when either node in an unordered pair is done while keeping non-done collisions", () => {
+    const doneVsActive = validatePlanGate1([
+      makeNode("a-done", { status: "done", ownedFiles: ["src/shared.ts"] }),
+      makeNode("b-pending", { status: "pending", ownedFiles: ["src/shared.ts"] }),
+      makeNode("c-done", { status: "done", ownedFiles: ["src/shared.ts"] }),
+    ]);
+    expect(doneVsActive.valid).toBe(true);
+    expect(doneVsActive.errors.filter((e) => e.code === "file_collision")).toEqual([]);
+
+    const doneVsRunning = validatePlanGate1([
+      makeNode("a-done", { status: "done", ownedFiles: ["src/shared.ts"] }),
+      makeNode("b-running", { status: "running", ownedFiles: ["src/shared.ts"] }),
+    ]);
+    expect(doneVsRunning.valid).toBe(true);
+
+    const activePairs = validatePlanGate1([
+      makeNode("n-pending", { status: "pending", ownedFiles: ["src/shared.ts"] }),
+      makeNode("n-running", { status: "running", ownedFiles: ["src/shared.ts"] }),
+      makeNode("n-blocked", { status: "blocked", ownedFiles: ["src/shared.ts"] }),
+      makeNode("n-failed", { status: "failed", ownedFiles: ["src/shared.ts"] }),
+      makeNode("n-done", { status: "done", ownedFiles: ["src/shared.ts"] }),
+    ]);
+    const keys = activePairs.errors.filter((e) => e.code === "file_collision").map((e) => e.key);
+    expect(keys).toEqual([
+      "file_collision|n-blocked|n-failed",
+      "file_collision|n-blocked|n-pending",
+      "file_collision|n-blocked|n-running",
+      "file_collision|n-failed|n-pending",
+      "file_collision|n-failed|n-running",
+      "file_collision|n-pending|n-running",
+    ]);
   });
 
   it("handles interface rules and producer-pair monotonicity (3->2 repairs, 2->3 regresses)", () => {
@@ -518,6 +552,48 @@ describe("planGate budget, performance, and readySet", () => {
     expect(closed.dpCellsUsed).toBe(0);
     expect(closed.ready).toEqual(["next-b"]);
     expect(closed.withheld).toEqual([{ nodeId: "next-a", runningNodeId: "run" }]);
+  });
+
+  it("gates downstream nodes on transitive prerequisites behind resolved decision nodes", () => {
+    const runningGraph: GateNodeInput[] = [
+      makeNode("sl-perf", { status: "running", ownedFiles: ["src/perf.ts"], sortKey: 1 }),
+      makeNode("d1", {
+        kind: "decision",
+        status: "done",
+        dependsOn: ["sl-perf"],
+        sortKey: 2,
+      }),
+      makeNode("d2", {
+        kind: "decision",
+        status: "done",
+        dependsOn: ["d1"],
+        sortKey: 3,
+      }),
+      makeNode("release", {
+        status: "pending",
+        ownedFiles: ["src/release.ts"],
+        dependsOn: ["d2"],
+        sortKey: 4,
+      }),
+    ];
+    const gateWhileRunning = validatePlanGate1(runningGraph, []);
+    expect(gateWhileRunning.valid).toBe(true);
+    expect(incompletePrerequisitesForNode(runningGraph, [], "release")).toEqual(["sl-perf"]);
+    expect(readySet(runningGraph, [], gateWhileRunning).ready).toEqual([]);
+
+    const doneGraph = runningGraph.map((node) =>
+      node.nodeId === "sl-perf" ? { ...node, status: "done" as const } : node,
+    );
+    const gateWhenDone = validatePlanGate1(doneGraph, []);
+    expect(incompletePrerequisitesForNode(doneGraph, [], "release")).toEqual([]);
+    expect(readySet(doneGraph, [], gateWhenDone).ready).toEqual(["release"]);
+
+    const cyclicDecisions: GateNodeInput[] = [
+      makeNode("c1", { kind: "decision", status: "done", dependsOn: ["c2"] }),
+      makeNode("c2", { kind: "decision", status: "done", dependsOn: ["c1"] }),
+      makeNode("after-cycle", { status: "pending", dependsOn: ["c1"] }),
+    ];
+    expect(incompletePrerequisitesForNode(cyclicDecisions, [], "after-cycle")).toEqual([]);
   });
 
   it("tracks standalone segMinLen budget exhaustion cleanly", () => {

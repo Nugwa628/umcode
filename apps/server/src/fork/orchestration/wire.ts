@@ -71,6 +71,7 @@ export type PutAChatBindingResponse = typeof PutAChatBindingResponse.Type;
 
 export const TODO_OPEN_LIMIT = 200;
 const TODO_CHECKLIST_LIMIT = 20;
+export const TODO_CHECKLIST_TEXT_LIMIT = 200;
 export const TODO_JOURNAL_LIMIT = 5;
 export const TODO_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
@@ -236,6 +237,10 @@ export type FlagDismissResponse = typeof FlagDismissResponse.Type;
 
 const todoText = (max: number) => TrimmedNonEmptyString.check(Schema.isMaxLength(max));
 
+const todoChecklistText = Schema.String.check(Schema.isMaxLength(TODO_CHECKLIST_TEXT_LIMIT)).pipe(
+  Schema.decodeTo(TrimmedNonEmptyString.check(Schema.isMaxLength(TODO_CHECKLIST_TEXT_LIMIT))),
+);
+
 export const TodosToolInput = Schema.Struct({
   action: Schema.Literals(["list", "upsert", "status", "front", "assign", "log"]),
   id: Schema.optionalKey(TodoId),
@@ -246,7 +251,7 @@ export const TodosToolInput = Schema.Struct({
     Schema.Array(
       Schema.Struct({
         id: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(48))),
-        text: todoText(200),
+        text: todoChecklistText,
         done: Schema.Boolean,
       }),
     ).check(Schema.isMaxLength(TODO_CHECKLIST_LIMIT)),
@@ -279,7 +284,7 @@ export const TodoOpenCount = Schema.Struct({
 export type TodoOpenCount = typeof TodoOpenCount.Type;
 
 export const TodosToolResult = Schema.Struct({
-  items: Schema.Array(TodoItem),
+  items: Schema.optionalKey(Schema.Array(TodoItem)),
   open: TodoOpenCount,
   changed: Schema.optionalKey(TodoItem),
 });
@@ -575,11 +580,21 @@ export const CooldownView = Schema.Struct({
 });
 export type CooldownView = typeof CooldownView.Type;
 
+export const SharedRepoGuideline = Schema.Struct({
+  bytes: Schema.Int,
+  fingerprint: Schema.NullOr(Schema.String),
+});
+export type SharedRepoGuideline = typeof SharedRepoGuideline.Type;
+
 export const RootRoles = Schema.Struct({
   roles: Schema.Array(RoleConfigView),
   routes: Schema.Record(Schema.String, RoleRoute),
   cooldowns: Schema.Array(CooldownView),
-  shared: Schema.Struct({ global: SharedGuideline, root: SharedGuideline }),
+  shared: Schema.Struct({
+    global: SharedGuideline,
+    root: SharedGuideline,
+    repo: Schema.optionalKey(SharedRepoGuideline),
+  }),
 });
 export type RootRoles = typeof RootRoles.Type;
 

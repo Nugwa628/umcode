@@ -202,7 +202,7 @@ export const computeHolds = Effect.fn("OrchHolds.compute")(function* (rootThread
       title: truncateTitle(decision.question, 200),
       detail:
         decision.prerequisitesPending > 0
-          ? `${decision.decisionId} (${decision.prerequisitesPending} prerequisite${decision.prerequisitesPending === 1 ? "" : "s"} pending)`
+          ? `${decision.decisionId} awaiting owner answer (${decision.prerequisitesPending} prerequisite${decision.prerequisitesPending === 1 ? "" : "s"} pending)`
           : `${decision.decisionId} awaiting owner answer`,
       threadId: tid(rootThreadId),
       planDecisionId: decision.decisionId,

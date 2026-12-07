@@ -556,6 +556,27 @@ describe("readyPlanNodeIds", () => {
     const plan = makePlan([makeNode("a", 0)], [makeEdge("ghost", "a")]);
     expect([...readyPlanNodeIds(plan)]).toEqual(["a"]);
   });
+
+  it("keeps nodes behind resolved decisions unready until upstream prerequisites finish", () => {
+    const runningPlan = makePlan(
+      [
+        withStatus(makeNode("sl-perf", 0), "running"),
+        withStatus(makeNode("d1", 1, "decision"), "done"),
+        withStatus(makeNode("d2", 2, "decision"), "done"),
+        makeNode("release", 3),
+      ],
+      [makeEdge("sl-perf", "d1"), makeEdge("d1", "d2"), makeEdge("d2", "release")],
+    );
+    expect([...readyPlanNodeIds(runningPlan)]).toEqual([]);
+
+    const donePlan = makePlan(
+      runningPlan.nodes.map((node) =>
+        node.nodeId === "sl-perf" ? withStatus(node, "done") : node,
+      ),
+      runningPlan.edges,
+    );
+    expect([...readyPlanNodeIds(donePlan)]).toEqual(["release"]);
+  });
 });
 
 describe("planCompletion and card chips", () => {

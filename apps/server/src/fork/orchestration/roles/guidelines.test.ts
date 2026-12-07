@@ -35,7 +35,12 @@ const row = (layer: "global" | "root", slug: string, text: string): RoleGuidelin
 });
 
 const repo = (slug: string, text: string | null, status = "ok" as RepoSection["status"]) =>
-  ({ slug, path: `.umcode/roles/${slug}.md`, status, text }) satisfies RepoSection;
+  ({
+    slug,
+    path: `.umcode/roles/${slug === "*" ? "_all" : slug}.md`,
+    status,
+    text,
+  }) satisfies RepoSection;
 
 const tester = { slug: "tester", base: "implementer" };
 
@@ -50,15 +55,26 @@ describe("renderRoleGuidelines", () => {
     row("root", "implementer", "R-base"),
     row("root", "tester", "R-role"),
   ];
-  const files = [repo("implementer", "F-base"), repo("tester", "F-role")];
+  const files = [repo("*", "F-all"), repo("implementer", "F-base"), repo("tester", "F-role")];
 
-  it("orders eight sections repo, global, root and inherits the base at every layer", () => {
+  it("orders nine sections repo, global, root and inherits the base at every layer", () => {
     const out = renderRoleGuidelines({ role: tester, rows, repo: files });
-    const order = ["F-base", "F-role", "G-all", "G-base", "G-role", "R-all", "R-base", "R-role"];
+    const order = [
+      "F-all",
+      "F-base",
+      "F-role",
+      "G-all",
+      "G-base",
+      "G-role",
+      "R-all",
+      "R-base",
+      "R-role",
+    ];
     const positions = order.map((marker) => out.text.indexOf(marker));
     expect(positions).toEqual(positions.toSorted((a, b) => a - b));
     expect(order.every((marker) => out.text.includes(marker))).toBe(true);
     expect(out.sections.map((section) => `${section.layer}:${section.applies}`)).toEqual([
+      "repo:*",
       "repo:implementer",
       "repo:tester",
       "global:*",
@@ -70,6 +86,7 @@ describe("renderRoleGuidelines", () => {
     ]);
     expect(out.sections.filter((section) => section.inherited)).toHaveLength(3);
     expect(out.summary.sources).toEqual(["repo", "global", "root"]);
+    expect(out.text).toContain('<section source="repo" path=".umcode/roles/_all.md">');
     expect(out.text).toContain(
       '<section source="repo" path=".umcode/roles/implementer.md" inherited="implementer">',
     );
@@ -84,6 +101,7 @@ describe("renderRoleGuidelines", () => {
       repo: files,
     });
     expect(out.sections.map((section) => `${section.layer}:${section.applies}`)).toEqual([
+      "repo:*",
       "repo:tester",
       "global:*",
       "global:tester",
@@ -97,12 +115,15 @@ describe("renderRoleGuidelines", () => {
     const out = renderRoleGuidelines({
       role: { slug: "*", base: null },
       rows,
-      repo: [],
+      repo: [repo("*", "F-all")],
     });
     expect(out.sections.map((section) => `${section.layer}:${section.applies}`)).toEqual([
+      "repo:*",
       "global:*",
       "root:*",
     ]);
+    expect(out.text).toContain('<section source="repo" path=".umcode/roles/_all.md">');
+    expect(out.text).toContain("F-all");
     expect(out.text).toContain('role="*"');
   });
 
@@ -532,6 +553,33 @@ describe("readRepoGuideline", () => {
       }),
     ),
   );
+
+  it.effect("reads .umcode/roles/_all.md for wildcard * with the same safety guards", () =>
+    withCheckout(({ rolesDir, outside, write, read }) =>
+      Effect.gen(function* () {
+        expect(yield* read("*")).toEqual({
+          slug: "*",
+          path: ".umcode/roles/_all.md",
+          status: "missing",
+          text: null,
+        });
+        expect((yield* read("_all")).status).toBe("outside_root");
+        write("_all.md", "\uFEFF  Shared repo rule.\n");
+        expect(yield* read("*")).toEqual({
+          slug: "*",
+          path: ".umcode/roles/_all.md",
+          status: "ok",
+          text: "Shared repo rule.",
+        });
+        write("_all.md", "a".repeat(8193));
+        expect(yield* read("*")).toMatchObject({ status: "too_large", text: null });
+        NodeFS.rmSync(NodePath.join(rolesDir, "_all.md"));
+        NodeFS.writeFileSync(NodePath.join(outside, "secret.md"), "secret");
+        NodeFS.symlinkSync(NodePath.join(outside, "secret.md"), NodePath.join(rolesDir, "_all.md"));
+        expect(yield* read("*")).toMatchObject({ status: "symlink", text: null });
+      }),
+    ),
+  );
 });
 
 describe("guideline context", () => {
@@ -569,8 +617,9 @@ describe("guideline context", () => {
           role: { slug: "tester", base: "implementer" },
         });
         expect(out.sections.filter((section) => section.layer === "repo")).toEqual([
-          expect.objectContaining({ status: "remote" }),
-          expect.objectContaining({ status: "remote" }),
+          expect.objectContaining({ applies: "*", status: "remote" }),
+          expect.objectContaining({ applies: "implementer", status: "remote" }),
+          expect.objectContaining({ applies: "tester", status: "remote" }),
         ]);
         expect(out.delivery.skipped).toEqual([{ source: "repo", status: "remote" }]);
       }),
@@ -592,6 +641,7 @@ describe("guideline context", () => {
         expect(out.shared).toEqual({
           global: { bytes: 3, revision: 1 },
           root: { bytes: 5, revision: 2 },
+          repo: { bytes: 0, fingerprint: "no_checkout" },
         });
         const summary = out.bySlug.get("tester")!;
         expect(summary.sources).toEqual(["global", "root"]);
@@ -635,7 +685,7 @@ describe("guideline context", () => {
         });
         expect(preview.slug).toBe("tester");
         expect(preview.checkoutRoot).toBeNull();
-        expect(preview.sections).toHaveLength(8);
+        expect(preview.sections).toHaveLength(9);
         expect(preview.rendered).toContain("Write tests first.");
         expect(preview.bytes).toBe(size(preview.rendered));
         expect(preview.approxTokens).toBe(Math.ceil(preview.bytes / 4));
@@ -675,11 +725,25 @@ describe("guideline context", () => {
         const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "guidelines-ctx-"));
         try {
           NodeFS.mkdirSync(NodePath.join(root, ".umcode", "roles"), { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(root, ".umcode", "roles", "_all.md"), "Shared repo");
           NodeFS.writeFileSync(NodePath.join(root, ".umcode", "roles", "tester.md"), "Repo rule");
           const context = yield* guidelineContext({ root: null, cwd: root });
+          expect(context.shared.repo.bytes).toBe(11);
+          expect(context.shared.repo.fingerprint).toEqual(expect.any(String));
+          const allOut = yield* context.render({ slug: "*", base: null });
+          expect(allOut.text).toContain("Shared repo");
+          expect(allOut.summary.sources).toEqual(["repo"]);
           const out = yield* context.render({ slug: "tester", base: null });
+          expect(out.text).toContain("Shared repo");
           expect(out.text).toContain("Repo rule");
+          expect(out.text.indexOf("Shared repo")).toBeLessThan(out.text.indexOf("Repo rule"));
           expect(out.summary.sources).toEqual(["repo"]);
+
+          // Same-length edit of _all.md changes the shared repo fingerprint so UI previews refresh.
+          NodeFS.writeFileSync(NodePath.join(root, ".umcode", "roles", "_all.md"), "Shared EDIT");
+          const updated = yield* guidelineContext({ root: null, cwd: root });
+          expect(updated.shared.repo.bytes).toBe(11);
+          expect(updated.shared.repo.fingerprint).not.toBe(context.shared.repo.fingerprint);
         } finally {
           NodeFS.rmSync(root, { recursive: true, force: true });
         }

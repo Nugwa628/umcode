@@ -5,7 +5,9 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   CommandId,
+  EnvironmentId,
   ProjectId,
+  ProviderInstanceId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -37,6 +39,7 @@ import {
   getPlanBrief,
   getPlanReady,
   initPlan,
+  launchPlanNode,
   planDelegateNamespace,
   removePlanNode,
   resetPlanRuntimeForTests,
@@ -207,7 +210,7 @@ describe("plan engine", () => {
       expect(Exit.isFailure(activeFail)).toBe(true);
       if (Exit.isFailure(activeFail)) {
         expect(String(activeFail.cause)).toContain(
-          "is still running; cancel it with t3_orch_cancel first.",
+          "is still running; cancel it with task_cancel first.",
         );
       }
 
@@ -397,20 +400,7 @@ describe("plan engine", () => {
           expect(stalePlan.status).toBe(409);
           expect(stalePlan.body.error).toBe("stale");
 
-          // Conflict: prerequisite prep is not done.
-          const prereqConflict = yield* postJson(
-            client,
-            `/api/fork/orchestration/threads/${ROOT}/plans/${planId}/decisions/${dec.decision.decisionId}/resolve`,
-            {
-              expectedRevision: dec.decision.revision,
-              answer: { kind: "option", optionId: "opt-a" },
-              deferLinkedFindings: true,
-            },
-          );
-          expect(prereqConflict.status).toBe(409);
-          expect(prereqConflict.body.reason).toBe("prerequisites");
-
-          // Complete prep.
+          // Complete prep before resolving so resolving unlocks `after`.
           yield* updatePlanNode({
             rootThreadId: ROOT,
             planId,
@@ -820,6 +810,8 @@ describe("plan engine", () => {
           nodeId: decNodeId,
           title: worstCtrl(PLAN_LIMITS.maxNodeTitle),
           question: worstCtrl(PLAN_LIMITS.maxDecisionQuestion),
+          context: worstCtrl(PLAN_LIMITS.maxDecisionContext),
+          supersedesDecisionId: d > 0 ? `D${d}` : null,
           options: Array.from({ length: PLAN_LIMITS.maxDecisionOptions }, (_, o) => ({
             id: `o${o}${"x".repeat(PLAN_LIMITS.maxDecisionOptionId - 2)}`,
             label: worstBmp(PLAN_LIMITS.maxDecisionOptionLabel),
@@ -3308,4 +3300,922 @@ describe("plan review gate on manual bind", () => {
       expect(bound.node.status).toBe("running");
     }).pipe(Effect.provide(env(world)));
   });
+
+  it.effect(
+    "guards decision_add against self-running dependsOn, warns on incomplete prereqs, and gates downstream nodes behind early-resolved decisions",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).working(LEAD).idle(CHILD);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* member(LEAD, ROOT, ROOT, { taskId: "task-lead" });
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Early Decision Plan",
+          nodes: [
+            { nodeId: "sl-perf", title: "Perf", kind: "review" },
+            { nodeId: "done-node", title: "Done", kind: "review", status: "done" },
+            { nodeId: "release", title: "Release", kind: "review" },
+          ],
+        });
+        const planId = init.plan!.planId;
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "sl-perf",
+          status: "running",
+          threadId: LEAD,
+        });
+
+        const selfDepMsg = yield* flipMessage(
+          addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: LEAD,
+            canGate: false,
+            planId,
+            question: "Should we tag?",
+            dependsOn: ["sl-perf"],
+          }),
+        );
+        expect(selfDepMsg).toContain('Cannot list your own running node "sl-perf" in dependsOn');
+
+        const warned = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          question: "Tag v0.1.3?",
+          dependsOn: ["sl-perf"],
+          gates: ["release"],
+        });
+        expect(warned.warning).toContain("sl-perf (running)");
+        expect(warned.warning).toContain("resolve this decision immediately");
+        expect(warned.warning).toContain("downstream nodes gated by this decision will still wait");
+
+        const noWarning = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: LEAD,
+          canGate: false,
+          planId,
+          question: "After done node?",
+          dependsOn: ["done-node"],
+        });
+        expect(noWarning.warning).toBeUndefined();
+
+        yield* store.plans.resolveDecision(planId, warned.decision.decisionId, {
+          answer: "Tag v0.1.3",
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "owner",
+        });
+        expect((yield* getPlanReady(ROOT, planId)).ready.map((n) => n.nodeId)).toEqual([]);
+
+        // Chained decision D2 depending on resolved D1 still warns about unfinished sl-perf.
+        const chainedWarned = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: false,
+          planId,
+          question: "Post release notes?",
+          dependsOn: [warned.decision.nodeId],
+        });
+        expect(chainedWarned.warning).toContain("sl-perf (running)");
+
+        const directBlocked = yield* flipMessage(
+          updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "release", status: "done" }),
+        );
+        expect(directBlocked).toContain('Node "release" is waiting on prerequisites: sl-perf.');
+
+        // A single plan_update_node call that removes the resolved decision gate and marks the
+        // node done evaluates prerequisites against the post-edit graph and succeeds.
+        yield* addPlanNode({
+          rootThreadId: ROOT,
+          planId,
+          node: {
+            nodeId: "ungated-done",
+            title: "Ungated Done",
+            kind: "review",
+            dependsOn: [warned.decision.nodeId],
+          },
+        });
+        const unblockedAfterEdit = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "ungated-done",
+          dependsOn: [],
+          status: "done",
+        });
+        expect(unblockedAfterEdit.node.status).toBe("done");
+
+        const launchBlocked = yield* flipMessage(
+          launchPlanNode({
+            scope: {
+              environmentId: EnvironmentId.make("environment:test"),
+              requestNamespace: "ns-test",
+              thread: {
+                threadId: ThreadId.make(ROOT),
+                providerSessionId: "ns-test",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"]),
+              issuedAt: 1,
+            },
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "release",
+            planId,
+            task: "Ship release",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD, taskId: "task-child", raw: {} }),
+          }),
+        );
+        expect(launchBlocked).toContain(
+          'Node "release" is waiting on dependencies: sl-perf (running).',
+        );
+
+        world.idle(LEAD);
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "sl-perf",
+          status: "done",
+        });
+        expect((yield* getPlanReady(ROOT, planId)).ready.map((n) => n.nodeId)).toEqual(["release"]);
+        expect(
+          (yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "release", status: "done" }))
+            .node.status,
+        ).toBe("done");
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "covers friction batch: runtime decision guard, done-node file collisions, 64-interface cap, review findings, and ended-thread running -> blocked",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).working(CHILD);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+
+        // Runtime guard still rejects kind: "decision" on initPlan and addPlanNode.
+        const initDecision = yield* flipMessage(
+          initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Bad",
+            nodes: [{ nodeId: "d1", title: "D1", kind: "decision" }],
+          }),
+        );
+        expect(initDecision).toContain("Use decision_add to create decision nodes.");
+
+        // plan_init allows unordered file overlap when one node starts done, and accepts 64 produces/consumes.
+        const ifaces64 = Array.from({ length: 64 }, (_, i) => `Iface_${i}`);
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Friction Plan",
+          nodes: [
+            {
+              nodeId: "done-lane",
+              title: "Done Lane",
+              kind: "lane",
+              status: "done",
+              notes: "adopted commit",
+              ownedFiles: ["src/shared.ts"],
+              produces: ifaces64,
+            },
+            {
+              nodeId: "next-lane",
+              title: "Next Lane",
+              kind: "lane",
+              ownedFiles: ["src/shared.ts"],
+              dependsOn: [],
+            },
+            {
+              nodeId: "consumer",
+              title: "Consumer",
+              kind: "build",
+              dependsOn: ["done-lane"],
+              consumes: ifaces64,
+            },
+            {
+              nodeId: "rev",
+              title: "Review",
+              kind: "review",
+              dependsOn: ["done-lane"],
+            },
+          ],
+        });
+        const planId = view.plan!.planId;
+        expect(view.gate.valid).toBe(true);
+
+        const addDecision = yield* flipMessage(
+          addPlanNode({
+            rootThreadId: ROOT,
+            planId,
+            node: { nodeId: "d2", title: "D2", kind: "decision" },
+          }),
+        );
+        expect(addDecision).toContain("Use decision_add to create decision nodes.");
+
+        const over64 = yield* flipMessage(
+          addPlanNode({
+            rootThreadId: ROOT,
+            planId,
+            node: {
+              nodeId: "too-many-ifaces",
+              title: "Too Many",
+              kind: "seam",
+              produces: Array.from({ length: 65 }, (_, i) => `Extra_${i}`),
+            },
+          }),
+        );
+        expect(over64).toContain("exceeds 64 interfaces");
+
+        // Adding a new pending node overlapping an already-done node passes Gate-1.
+        const added = yield* addPlanNode({
+          rootThreadId: ROOT,
+          planId,
+          node: {
+            nodeId: "followup-lane",
+            title: "Followup",
+            kind: "lane",
+            dependsOn: ["next-lane"],
+            ownedFiles: ["src/shared.ts"],
+          },
+        });
+        expect(added.view.gate.valid).toBe(true);
+
+        // Attaching finding to done node suggests reopening OR attaching to the review node.
+        const doneFindingErr = yield* flipMessage(
+          addPlanFinding({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            planId,
+            source: "review",
+            severity: "P1",
+            summary: "Regression found",
+            nodeId: "done-lane",
+          }),
+        );
+        expect(doneFindingErr).toContain(
+          "reopen the node first or attach the finding to the review node",
+        );
+
+        // Attaching finding to a non-done review node succeeds and blocks marking the review done until closed.
+        const revFinding = yield* addPlanFinding({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          planId,
+          source: "review",
+          severity: "P0",
+          summary: "BLOCK: missing test",
+          nodeId: "rev",
+          note: "Long review note ".repeat(20),
+        });
+        expect(revFinding.finding.nodeId).toBe("rev");
+
+        // Bind review node to actively running CHILD: running -> blocked is refused with RUNNING_TO_BLOCKED_MSG.
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "running",
+          threadId: CHILD,
+        });
+        const activeBlockErr = yield* flipMessage(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev",
+            status: "blocked",
+            notes: "BLOCK finding F1",
+          }),
+        );
+        expect(activeBlockErr).toContain(
+          "A running node cannot be blocked. Cancel its thread and mark it failed, then block it.",
+        );
+
+        // Once bound thread has finished, running -> blocked succeeds, closes attempts, and clears planThreads.
+        world.idle(CHILD);
+        const blankNoteErr = yield* flipMessage(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev",
+            status: "blocked",
+            notes: "   ",
+          }),
+        );
+        expect(blankNoteErr).toContain('Transitioning a node to "blocked" requires notes.');
+
+        const blocked = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "blocked",
+          notes: "Blocked on F1",
+        });
+        expect(blocked.node.status).toBe("blocked");
+        expect(blocked.node.finishedAt).not.toBeNull();
+        expect(yield* store.plans.findRunningNodeByThread(CHILD)).toBeNull();
+        const attempts = yield* store.plans.listAttempts(planId, "rev");
+        expect(attempts).toHaveLength(1);
+        expect(attempts[0]?.endedAt).not.toBeNull();
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "allows failed -> running direct rebind on the same live resumed thread without dropping plan approval",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).working(CHILD).working(CHILD2);
+      return Effect.gen(function* () {
+        yield* member(CHILD, ROOT, ROOT);
+        yield* member(CHILD2, ROOT, ROOT);
+        const store = yield* OrchStore;
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Failed direct rebind",
+          nodes: [
+            { nodeId: "work", title: "Work", kind: "build" },
+            { nodeId: "rev", title: "Review", kind: "review", reviewSlot: "code" },
+          ],
+        });
+        const planId = init.plan!.planId;
+        yield* approvePlanForTest(ROOT, planId);
+        const before = (yield* store.plans.get(planId))!;
+
+        // Bind both nodes, idle them, mark failed, then resume the same threads (running) and rebind directly.
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "work",
+          status: "running",
+          threadId: CHILD,
+        });
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "running",
+          threadId: CHILD2,
+        });
+        world.idle(CHILD).idle(CHILD2);
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "work",
+          status: "failed",
+          notes: "round 1 failed",
+        });
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "failed",
+          notes: "review round 1 failed",
+        });
+
+        // Threads are actively running again (e.g. after t3_orch_send) and rebind directly without quiescence.
+        world.working(CHILD).working(CHILD2);
+        const reboundWork = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "work",
+          status: "running",
+          threadId: CHILD,
+          notes: "round 2 resumed",
+        });
+        expect(reboundWork.node.status).toBe("running");
+        expect(reboundWork.node.threadId).toBe(CHILD);
+        expect(reboundWork.node.notes).toBe("round 2 resumed");
+        expect(reboundWork.node.launchCount).toBe(2);
+
+        const reboundRev = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "running",
+          threadId: CHILD2,
+          notes: "review round 2 resumed",
+        });
+        expect(reboundRev.node.status).toBe("running");
+        expect(reboundRev.node.threadId).toBe(CHILD2);
+        expect(reboundRev.node.notes).toBe("review round 2 resumed");
+
+        const after = (yield* store.plans.get(planId))!;
+        expect(after.reviewState).toBe("owner_approved");
+        expect(after.structuralRevision).toBe(before.structuralRevision);
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "requires prior thread quiescence when failed -> running rebinds to a different thread",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD).working(CHILD2);
+      return Effect.gen(function* () {
+        yield* member(CHILD, ROOT, ROOT);
+        yield* member(CHILD2, ROOT, ROOT);
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Failed cross-thread rebind",
+          nodes: [{ nodeId: "rev", title: "Review", kind: "review" }],
+        });
+        const planId = init.plan!.planId;
+
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "running",
+          threadId: CHILD,
+        });
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "failed",
+          notes: "stale reviewer",
+        });
+
+        // Prior thread CHILD is still live -> rebinding to CHILD2 is rejected.
+        world.working(CHILD);
+        const busyErr = yield* flipMessage(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev",
+            status: "running",
+            threadId: CHILD2,
+            notes: "handoff",
+          }),
+        );
+        expect(busyErr).toContain("is still running; cancel it with task_cancel first.");
+
+        // Once prior thread CHILD is quiescent, rebinding to live CHILD2 succeeds.
+        world.idle(CHILD);
+        const rebound = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "running",
+          threadId: CHILD2,
+          notes: "handoff to child2",
+        });
+        expect(rebound.node.status).toBe("running");
+        expect(rebound.node.threadId).toBe(CHILD2);
+        expect(rebound.node.notes).toBe("handoff to child2");
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "failed -> running enforces prereqs, file overlap, plan approval, thread-in-use, and reviewSlot conflicts",
+    () => {
+      resetPlanRuntimeForTests();
+      const PROJECT_ID = ProjectId.make("project:failed-rebind");
+      const world = new Phase3World().idle(ROOT).idle(CHILD).idle(CHILD2);
+      return Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const { repoDir, wtDir, baseSha } = yield* makeTempGitWorktree;
+        const wtDir2 = path.join(path.dirname(wtDir), "lane-wt-2");
+        yield* git(repoDir, ["worktree", "add", "-b", "lane-2-branch", wtDir2, "main"]);
+
+        world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
+        world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: wtDir } as never);
+        world.idle(CHILD2, { projectId: PROJECT_ID, worktreePath: wtDir2 } as never);
+        const projectLayer = Layer.mock(ProjectService.ProjectService)({
+          getById: () => Effect.succeedSome({ id: PROJECT_ID, workspaceRoot: repoDir } as never),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* member(CHILD, ROOT, ROOT);
+          yield* member(CHILD2, ROOT, ROOT);
+
+          const init = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Failed rebind guards",
+            nodes: [
+              { nodeId: "prereq", title: "Prereq", kind: "build" },
+              { nodeId: "dep", title: "Dependent", kind: "build", dependsOn: ["prereq"] },
+              { nodeId: "lane1", title: "Lane 1", kind: "lane", ownedFiles: ["src/a.ts"] },
+              { nodeId: "lane2", title: "Lane 2", kind: "lane", ownedFiles: ["src/b.ts"] },
+              { nodeId: "r1", title: "Rev 1", kind: "review", reviewSlot: "slot-a" },
+              { nodeId: "r2", title: "Rev 2", kind: "review", reviewSlot: "slot-a" },
+            ],
+          });
+          const planId = init.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
+
+          // 1. Move dep to failed, then reopen prereq -> failed -> running on dep rejected for prereq.
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "prereq", status: "done" });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "dep",
+            status: "running",
+            threadId: CHILD,
+          });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "dep",
+            status: "failed",
+            notes: "err",
+          });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "prereq",
+            status: "pending",
+          });
+          const prereqErr = yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "dep",
+              status: "running",
+              threadId: CHILD,
+            }),
+          );
+          expect(prereqErr).toContain('Node "dep" is not ready to start.');
+
+          // 2. Prereq done again, but reopening prereq dropped plan approval -> work node requires plan_approve.
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "prereq", status: "done" });
+          const unapprovedErr = yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "dep",
+              status: "running",
+              threadId: CHILD,
+            }),
+          );
+          expect(unapprovedErr).toContain("is not approved.");
+
+          yield* approvePlanForTest(ROOT, planId);
+
+          // 3. Thread-in-use conflict: CHILD is bound to running r1 -> dep cannot bind CHILD.
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "r1",
+            status: "running",
+            threadId: CHILD,
+          });
+          const threadInUseErr = yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "dep",
+              status: "running",
+              threadId: CHILD,
+            }),
+          );
+          expect(threadInUseErr).toContain("is already bound to running node");
+
+          // 4. Duplicate reviewSlot conflict: r2 failed -> running while r1 holds slot-a.
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r1", status: "done" });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "r2",
+            status: "running",
+            threadId: CHILD2,
+          });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "r2",
+            status: "failed",
+            notes: "r2 fail",
+          });
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r1", status: "pending" });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "r1",
+            status: "running",
+            threadId: CHILD,
+          });
+          const slotErr = yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "r2",
+              status: "running",
+              threadId: CHILD2,
+            }),
+          );
+          expect(slotErr).toContain('Review slot "slot-a" is already busy on running node "r1"');
+
+          // 4b. Clearing reviewSlot: null together with pending -> running must NOT trip the stale slot conflict.
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r2", status: "pending" });
+          const clearedSlot = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "r2",
+            reviewSlot: null,
+            status: "running",
+            threadId: CHILD2,
+          });
+          expect(clearedSlot.node.status).toBe("running");
+          expect(clearedSlot.node.reviewSlot).toBeNull();
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r2", status: "done" });
+
+          // 5. expectedRevision staleness and MAX_LAUNCH_COUNT on failed -> running.
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r1", status: "done" });
+          yield* approvePlanForTest(ROOT, planId);
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane1",
+            status: "running",
+            threadId: CHILD,
+            baseRef: baseSha,
+          });
+          const failedLane1 = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane1",
+            status: "failed",
+            notes: "lane1 failed",
+          });
+          const staleErr = yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane1",
+              expectedRevision: failedLane1.node.revision - 1,
+              status: "running",
+              threadId: CHILD,
+              baseRef: baseSha,
+            }),
+          );
+          expect(staleErr).toContain("Node changed since you read it.");
+
+          // Hit MAX_LAUNCH_COUNT (20) on lane1 -> failed -> running must refuse.
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane1",
+            status: "running",
+            threadId: CHILD,
+            baseRef: baseSha,
+          });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane1",
+            status: "failed",
+            notes: "fail 2",
+          });
+          for (let attempt = 3; attempt <= 20; attempt += 1) {
+            yield* updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane1",
+              status: "running",
+              threadId: CHILD,
+              baseRef: baseSha,
+            });
+            yield* updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane1",
+              status: "failed",
+              notes: `fail ${attempt}`,
+            });
+          }
+          const maxLaunchErr = yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane1",
+              status: "running",
+              threadId: CHILD,
+              baseRef: baseSha,
+            }),
+          );
+          expect(maxLaunchErr).toContain('Node "lane1" is not ready to start.');
+        }).pipe(Effect.provide(Layer.mergeAll(env(world), projectLayer)));
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "validates addPlanDecision context and supersedesDecisionId, and enforces spec lifecycle rules",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return Effect.gen(function* () {
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child-spec" });
+        const store = yield* OrchStore;
+
+        // initPlan rejects oversize spec.
+        const initOverflow = yield* flipMessage(
+          initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Spec Overflow",
+            nodes: [
+              {
+                nodeId: "n1",
+                title: "N1",
+                kind: "build",
+                spec: "s".repeat(PLAN_LIMITS.maxNodeSpecStored + 1),
+              },
+            ],
+          }),
+        );
+        expect(initOverflow).toContain(String(PLAN_LIMITS.maxNodeSpecStored));
+
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Spec And Decisions",
+          nodes: [
+            { nodeId: "a", title: "Node A", kind: "build", spec: "  Build A carefully  " },
+            { nodeId: "b", title: "Node B", kind: "build", spec: "   " },
+          ],
+        });
+        const planId = init.plan!.planId;
+        expect((yield* store.plans.getNode(planId, "a"))?.spec).toBe("Build A carefully");
+        expect((yield* store.plans.getNode(planId, "b"))?.spec).toBeNull();
+
+        // addPlanNode trims spec, treats blank as null, and rejects overflow.
+        expect(
+          yield* flipMessage(
+            addPlanNode({
+              rootThreadId: ROOT,
+              planId,
+              node: {
+                nodeId: "bad-spec",
+                title: "Bad",
+                kind: "build",
+                spec: "x".repeat(PLAN_LIMITS.maxNodeSpecStored + 1),
+              },
+            }),
+          ),
+        ).toContain(String(PLAN_LIMITS.maxNodeSpecStored));
+
+        yield* addPlanNode({
+          rootThreadId: ROOT,
+          planId,
+          node: { nodeId: "c", title: "Node C", kind: "build", spec: "  Do C  " },
+        });
+        expect((yield* store.plans.getNode(planId, "c"))?.spec).toBe("Do C");
+
+        // Decision context trim/blank/overflow and supersedesDecisionId validation.
+        const ctxOverflow = yield* flipMessage(
+          addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            canGate: true,
+            planId,
+            question: "Q1?",
+            context: "c".repeat(PLAN_LIMITS.maxDecisionContext + 1),
+          }),
+        );
+        expect(ctxOverflow).toContain(String(PLAN_LIMITS.maxDecisionContext));
+
+        const missingSup = yield* flipMessage(
+          addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            canGate: true,
+            planId,
+            question: "Q1?",
+            supersedesDecisionId: "D99",
+          }),
+        );
+        expect(missingSup).toContain("D99");
+
+        const d1 = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          question: "  " + "q".repeat(PLAN_LIMITS.maxDecisionQuestion) + "  ",
+          context: "   ",
+        });
+        expect(d1.decision.question).toBe("q".repeat(PLAN_LIMITS.maxDecisionQuestion));
+        expect(d1.decision.context).toBeNull();
+        expect(d1.decision.supersedesDecisionId).toBeNull();
+
+        const d2 = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          question: "Follow-up?",
+          context: "  Refines D1 with extra detail  ",
+          supersedesDecisionId: d1.decision.decisionId,
+        });
+        expect(d2.decision.context).toBe("Refines D1 with extra detail");
+        expect(d2.decision.supersedesDecisionId).toBe(d1.decision.decisionId);
+
+        // Spec is disallowed on decision nodes.
+        expect(
+          yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: d1.node.nodeId,
+              spec: "not allowed",
+            }),
+          ),
+        ).toContain("Decision node topology fields cannot be modified");
+
+        // updatePlanNode trims spec, clears on blank/null, rejects overflow.
+        expect(
+          yield* flipMessage(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "b",
+              spec: "z".repeat(PLAN_LIMITS.maxNodeSpecStored + 1),
+            }),
+          ),
+        ).toContain(String(PLAN_LIMITS.maxNodeSpecStored));
+
+        yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "  Spec B  " });
+        expect((yield* store.plans.getNode(planId, "b"))?.spec).toBe("Spec B");
+        yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", spec: "   " });
+        expect((yield* store.plans.getNode(planId, "b"))?.spec).toBeNull();
+
+        // Approve, bind to running: editing spec while running is disallowed.
+        yield* approvePlanForTest(ROOT, planId);
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "a",
+          status: "running",
+          threadId: CHILD,
+        });
+        expect(
+          yield* flipMessage(
+            updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", spec: "cannot edit" }),
+          ),
+        ).toContain('while node "a" is running');
+
+        // Fail and retry preserves spec alongside runtime notes; brief renders both sections.
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "a",
+          status: "failed",
+          notes: "unit test failed in foo.test.ts",
+        });
+        expect(yield* store.plans.getNode(planId, "a")).toMatchObject({
+          status: "failed",
+          spec: "Build A carefully",
+          notes: "unit test failed in foo.test.ts",
+        });
+        yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", status: "pending" });
+        expect(yield* store.plans.getNode(planId, "a")).toMatchObject({
+          status: "pending",
+          spec: "Build A carefully",
+          notes: "unit test failed in foo.test.ts",
+          launchCount: 1,
+        });
+        const retryBrief = yield* getPlanBrief(ROOT, "a", planId);
+        expect(retryBrief.brief).toContain("### spec\nBuild A carefully");
+        expect(retryBrief.brief).toContain(
+          "### notes (last outcome)\nunit test failed in foo.test.ts",
+        );
+
+        // Spec is disallowed while done.
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "c",
+          status: "done",
+          notes: "completed directly",
+        });
+        expect(
+          yield* flipMessage(
+            updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "c", spec: "too late" }),
+          ),
+        ).toContain('while node "c" is done');
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
 });
