@@ -1509,6 +1509,7 @@ export interface PlanNodePatchInput {
   readonly spec?: string | null | undefined;
   readonly sortKey?: number | undefined;
   readonly reviewSlot?: string | null | undefined;
+  readonly amendAttemptId?: string | undefined;
   readonly expectedStatus?: PlanNodeStatus | undefined;
   readonly expectedAttemptId?: string | null | undefined;
   readonly expectedEpoch?: number | undefined;
@@ -1528,6 +1529,7 @@ export interface PlanNodeClaimInput {
   readonly baseTree?: string | null | undefined;
   readonly notes?: string | null | undefined;
   readonly allowFromFailed?: boolean | undefined;
+  readonly allowFromBlocked?: boolean | undefined;
 }
 
 export interface PlanNodeBindInput {
@@ -2795,6 +2797,16 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             allowEmpty: current.allowEmpty,
             sortKey: current.sortKey,
           });
+        const amendsRunningOwned =
+          current.status === "running" &&
+          patch.ownedFiles !== undefined &&
+          encodeJson(next.ownedFiles) !== encodeJson(current.ownedFiles);
+        if (amendsRunningOwned && patch.amendAttemptId === undefined) {
+          return yield* Effect.die(
+            new Error("updateNode: amendAttemptId is required to change ownedFiles while running."),
+          );
+        }
+        const amendAttemptId = amendsRunningOwned ? patch.amendAttemptId : undefined;
         const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
             title = ${patch.title ?? current.title},
             allow_empty = ${(patch.allowEmpty ?? current.allowEmpty) ? 1 : 0},
@@ -2815,6 +2827,15 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
           RETURNING *`;
         if (rows[0] === undefined) return null;
+        if (amendAttemptId !== undefined) {
+          // T-A1 keeps attempts append-only, so the amended ownedFiles open a new window instead.
+          yield* closeAttemptsSql(planId, nodeId, at);
+          yield* sql`INSERT INTO fork_orch_plan_attempts (
+              plan_id, node_id, launch_attempt_id, owned_json, started_at, ended_at
+            ) VALUES (
+              ${planId}, ${nodeId}, ${amendAttemptId}, ${rows[0].owned_json}, ${at}, NULL
+            )`;
+        }
         yield* structural ? markStructuralSql(planId, at) : bumpPlanSql(planId, at);
         return toNode(rows[0]);
       }),
@@ -2950,7 +2971,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             revision = revision + 1,
             updated_at = ${at}
           WHERE plan_id = ${planId} AND node_id = ${nodeId}
-            AND (status = 'pending' OR (${input.allowFromFailed ? 1 : 0} = 1 AND status = 'failed'))
+            AND (
+              status = 'pending'
+              OR (${input.allowFromFailed ? 1 : 0} = 1 AND status = 'failed')
+              OR (${input.allowFromBlocked ? 1 : 0} = 1 AND status = 'blocked')
+            )
             AND NOT EXISTS (
               WITH RECURSIVE prereq(node_id) AS (
                 SELECT e.depends_on

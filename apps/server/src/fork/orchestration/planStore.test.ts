@@ -2589,10 +2589,29 @@ it.effect("records immutable attempt windows and closes them on every exit from 
         startedAt: first!.claimedAt,
         endedAt: null,
       });
-      yield* store.plans.updateNode("plan_att", "lane", { ownedFiles: ["src/changed.ts"] });
-      expect((yield* store.plans.listAttempts("plan_att", "lane"))[0]?.ownedFiles).toEqual([
-        "src/a.ts",
+      const missingAmend = yield* Effect.exit(
+        store.plans.updateNode("plan_att", "lane", { ownedFiles: ["src/changed.ts"] }),
+      );
+      expect(missingAmend._tag).toBe("Failure");
+      expect((yield* store.plans.getNode("plan_att", "lane"))?.ownedFiles).toEqual(["src/a.ts"]);
+
+      yield* store.plans.updateNode("plan_att", "lane", {
+        ownedFiles: ["src/changed.ts"],
+        amendAttemptId: "la_1a",
+      });
+      expect((yield* store.plans.getNode("plan_att", "lane"))?.launchAttemptId).toBe("la_1");
+      const amended = yield* store.plans.listAttempts("plan_att", "lane");
+      expect(
+        amended.map((a) => [a.launchAttemptId, a.ownedFiles, a.endedAt === null] as const),
+      ).toEqual([
+        ["la_1", ["src/a.ts"], false],
+        ["la_1a", ["src/changed.ts"], true],
       ]);
+      yield* store.plans.updateNode("plan_att", "lane", {
+        ownedFiles: ["src/changed.ts"],
+        amendAttemptId: "la_unused",
+      });
+      expect(yield* store.plans.listAttempts("plan_att", "lane")).toHaveLength(2);
 
       const reset = yield* store.plans.transitionNodeToPending("plan_att", "lane");
       expect(reset).toMatchObject({
@@ -2605,9 +2624,10 @@ it.effect("records immutable attempt windows and closes them on every exit from 
       const attempts = yield* store.plans.listAttempts("plan_att", "lane");
       expect(attempts.map((a) => [a.launchAttemptId, a.endedAt === null])).toEqual([
         ["la_1", false],
+        ["la_1a", false],
         ["la_2", true],
       ]);
-      expect(attempts[1]?.ownedFiles).toEqual(["src/changed.ts"]);
+      expect(attempts[2]?.ownedFiles).toEqual(["src/changed.ts"]);
 
       yield* store.plans.claimNode("plan_att", "other", claimInput("la_o"));
       yield* store.plans.transitionNodeStatus("plan_att", "other", {
@@ -2627,6 +2647,7 @@ it.effect("records immutable attempt windows and closes them on every exit from 
       expect([...byNode]).toEqual(
         expect.arrayContaining([
           ["lane/la_1", true],
+          ["lane/la_1a", true],
           ["lane/la_2", false],
           ["other/la_o", true],
           ["fo/la_fo", true],
@@ -2639,6 +2660,7 @@ it.effect("records immutable attempt windows and closes them on every exit from 
         rows.map((row) => row.launchAttemptId).toSorted();
       expect(ids(yield* store.plans.listOverlappingAttempts("plan_att", everything))).toEqual([
         "la_1",
+        "la_1a",
         "la_2",
         "la_fo",
         "la_o",

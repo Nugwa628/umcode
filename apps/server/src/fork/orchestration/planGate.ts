@@ -743,7 +743,7 @@ export const patternsOverlap = (
   return pathMinLen(patA.segments, patB.segments, budget, memo) <= PATH_MAX_LENGTH;
 };
 
-const orderedPairKey = (a: string, b: string): string =>
+export const orderedPairKey = (a: string, b: string): string =>
   compareUtf8(a, b) <= 0 ? `${a}\0${b}` : `${b}\0${a}`;
 
 export const toGateView = (result: GateValidationResult): GateView => ({

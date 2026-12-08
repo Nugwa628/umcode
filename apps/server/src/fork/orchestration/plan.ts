@@ -36,6 +36,7 @@ import {
   compareUtf8,
   computeGateDelta,
   incompletePrerequisitesForNode,
+  orderedPairKey,
   parseOwnedPattern,
   readySet,
   validatePlanGate1,
@@ -610,6 +611,9 @@ const checkGraphLimits = (
   }
   return Effect.void;
 };
+
+const rebindHint = (nodeId: string, workspacePath: string | null): string =>
+  `Re-bind its child thread with plan_update_node { nodeId: "${nodeId}", status: "running", threadId${workspacePath === null ? ", baseRef" : ""} }`;
 
 const enforceGateWrite = (
   before: GateValidationResult,
@@ -2043,10 +2047,9 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
   let explicitBasePin: { readonly baseCommitSha: string; readonly launchAttemptId: string } | null =
     null;
 
-  if (
-    args.status === "running" &&
-    (prelim.node.status === "pending" || prelim.node.status === "failed")
-  ) {
+  const reboundFromInactive = prelim.node.status === "failed" || prelim.node.status === "blocked";
+
+  if (args.status === "running" && (prelim.node.status === "pending" || reboundFromInactive)) {
     if (prelim.node.kind === "decision") return yield* failForbidden(DECISION_ONLY_OWNER);
     if (args.threadId === undefined) {
       return yield* failInvalid('Manual bind to "running" requires threadId.');
@@ -2077,14 +2080,27 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           `workspace_invalid: ${linkOf(args.threadId)} works in ${checkout ?? "no checkout"}, not the plan workspace ${workspace.path}.`,
         );
       }
-      manualBindInfo = {
-        threadId: args.threadId,
-        taskId: member.taskId,
-        worktreePath: workspace.path,
-        baseCommitSha: yield* resolveHeadAt(workspace.path),
-        baseSource: "prepared",
-        baseTree: yield* takeBaseTree(workspace.path),
-      };
+      manualBindInfo =
+        reboundFromInactive &&
+        args.threadId === prelim.node.threadId &&
+        prelim.node.worktreePath === workspace.path &&
+        prelim.node.baseTree !== null
+          ? {
+              threadId: args.threadId,
+              taskId: member.taskId,
+              worktreePath: workspace.path,
+              baseCommitSha: prelim.node.baseCommitSha,
+              baseSource: prelim.node.baseSource ?? "prepared",
+              baseTree: prelim.node.baseTree,
+            }
+          : {
+              threadId: args.threadId,
+              taskId: member.taskId,
+              worktreePath: workspace.path,
+              baseCommitSha: yield* resolveHeadAt(workspace.path),
+              baseSource: "prepared",
+              baseTree: yield* takeBaseTree(workspace.path),
+            };
     } else if (effectiveOwnedFiles.length > 0) {
       if (shell.worktreePath === null) {
         return yield* failInvalid("File-owning nodes require an isolated worktree checkout.");
@@ -2106,18 +2122,27 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           "File-owning nodes require an isolated worktree distinct from root, project, and other running lanes.",
         );
       }
-      if (args.baseRef === undefined) {
+      const { baseCommitSha: pinnedSha, baseSource: pinnedSource } = prelim.node;
+      const keepPinnedBase =
+        args.baseRef === undefined &&
+        reboundFromInactive &&
+        args.threadId === prelim.node.threadId &&
+        prelim.node.worktreePath === iso.realPath &&
+        pinnedSha !== null &&
+        (pinnedSource === "prepared" || pinnedSource === "manual");
+      const baseRefToResolve = args.baseRef ?? (keepPinnedBase ? pinnedSha : undefined);
+      if (baseRefToResolve === undefined) {
         return yield* failInvalid(
           "Manual bind of a file-owning node requires an explicit baseRef ancestor of HEAD.",
         );
       }
-      const resolved = yield* resolveBaseRefWithServices(iso.realPath, args.baseRef);
+      const resolved = yield* resolveBaseRefWithServices(iso.realPath, baseRefToResolve);
       manualBindInfo = {
         threadId: args.threadId,
         taskId: member.taskId,
         worktreePath: iso.realPath,
         baseCommitSha: resolved.baseCommitSha,
-        baseSource: "manual",
+        baseSource: keepPinnedBase ? pinnedSource : "manual",
         baseTree: null,
       };
     } else {
@@ -2155,9 +2180,9 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
 
   const leavingRunning =
     prelim.node.status === "running" && args.status !== undefined && args.status !== "running";
-  const retryingFailed = prelim.node.status === "failed" && args.status === "pending";
-  const rebindingFailedToOther =
-    prelim.node.status === "failed" &&
+  const retryingInactive = reboundFromInactive && args.status === "pending";
+  const rebindingInactiveToOther =
+    reboundFromInactive &&
     args.status === "running" &&
     manualBindInfo !== null &&
     prelim.node.threadId !== null &&
@@ -2231,21 +2256,22 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
     } else if (prelim.node.threadId !== null) {
       yield* requireQuiescent(prelim.node.threadId);
     }
-  } else if ((retryingFailed || rebindingFailedToOther) && prelim.node.threadId !== null) {
+  } else if ((retryingInactive || rebindingInactiveToOther) && prelim.node.threadId !== null) {
     yield* requireQuiescent(prelim.node.threadId);
   }
 
   const manualAttemptId = manualBindInfo !== null ? yield* newAttemptId : null;
+  const amendAttemptId = normalizedOwned !== undefined ? yield* newAttemptId : null;
   const lockThreadIds = [
     args.rootThreadId,
-    ...(leavingRunning || retryingFailed || rebindingFailedToOther
+    ...(leavingRunning || retryingInactive || rebindingInactiveToOther
       ? checkedThreadId !== null
         ? [checkedThreadId]
         : []
       : []),
     ...(manualBindInfo !== null ? [manualBindInfo.threadId] : []),
   ];
-  const needsThreadLocks = leavingRunning || retryingFailed || manualBindInfo !== null;
+  const needsThreadLocks = leavingRunning || retryingInactive || manualBindInfo !== null;
 
   const commitSqlLocked = store.withPlanLock(
     args.rootThreadId,
@@ -2271,7 +2297,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             node.status !== checkedStatus ||
             node.launchAttemptId !== checkedAttemptId ||
             node.dispatchEpoch !== checkedEpoch ||
-            ((leavingRunning || retryingFailed || rebindingFailedToOther) &&
+            ((leavingRunning || retryingInactive || rebindingInactiveToOther) &&
               node.threadId !== checkedThreadId)
           ) {
             return yield* failStale("Node execution state changed since preflight check.", {
@@ -2317,16 +2343,18 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             if (manualBindInfo.worktreePath === null) {
               return yield* failInvalid("File-owning nodes require an isolated worktree checkout.");
             }
-            const runningConflict = snap.nodes.some(
-              (other) =>
-                other.nodeId !== node.nodeId &&
-                other.status === "running" &&
-                other.worktreePath === manualBindInfo.worktreePath,
-            );
-            if (runningConflict) {
-              return yield* failInvalid(
-                "File-owning nodes require an isolated worktree distinct from root, project, and other running lanes.",
+            if (plan.workspacePath === null) {
+              const runningConflict = snap.nodes.some(
+                (other) =>
+                  other.nodeId !== node.nodeId &&
+                  other.status === "running" &&
+                  other.worktreePath === manualBindInfo.worktreePath,
               );
+              if (runningConflict) {
+                return yield* failInvalid(
+                  "File-owning nodes require an isolated worktree distinct from root, project, and other running lanes.",
+                );
+              }
             }
           }
         }
@@ -2366,10 +2394,39 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           args.spec !== undefined ||
           args.sortKey !== undefined;
 
-        if (topologyChanged && (node.status === "running" || node.status === "done")) {
+        const amendingRunningOwned =
+          node.status === "running" &&
+          normalizedOwned !== undefined &&
+          args.status === undefined &&
+          args.title === undefined &&
+          normalizedDeps === undefined &&
+          normalizedProduces === undefined &&
+          normalizedConsumes === undefined &&
+          args.allowEmpty === undefined &&
+          args.spec === undefined &&
+          args.sortKey === undefined;
+
+        if (
+          topologyChanged &&
+          (node.status === "done" || (node.status === "running" && !amendingRunningOwned))
+        ) {
           return yield* failInvalid(
-            `Topology fields cannot be edited while node "${node.nodeId}" is ${node.status}.`,
+            node.status === "running" && normalizedOwned !== undefined
+              ? `ownedFiles of running node "${node.nodeId}" can only be edited on their own, without other fields or a status change.`
+              : `Topology fields cannot be edited while node "${node.nodeId}" is ${node.status}.`,
           );
+        }
+        if (amendingRunningOwned) {
+          if (node.ownedFiles.length === 0 || normalizedOwned.length === 0) {
+            return yield* failInvalid(
+              `Running node "${node.nodeId}" cannot switch between file-owning and fileless; reset it to pending first.`,
+            );
+          }
+          if (node.launchAttemptId !== null && inFlightLaunches.has(node.launchAttemptId)) {
+            return yield* failInvalid(
+              `Launch ${node.launchAttemptId} is still in flight; wait for it to settle.`,
+            );
+          }
         }
 
         if (normalizedDeps !== undefined) {
@@ -2430,6 +2487,20 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             toGateFindings(snap.findings),
             { ambientFiles: snap.plan.ambientFiles },
           );
+          if (amendingRunningOwned) {
+            const runningConflict = nextNodes.find(
+              (other) =>
+                other.nodeId !== node.nodeId &&
+                other.status === "running" &&
+                other.ownedFiles.length > 0 &&
+                afterGate.pairOverlaps.get(orderedPairKey(node.nodeId, other.nodeId)) === true,
+            );
+            if (runningConflict !== undefined) {
+              return yield* failInvalid(
+                `ownedFiles overlap with running node "${runningConflict.nodeId}"; running lanes cannot share files.`,
+              );
+            }
+          }
           yield* enforceGateWrite(beforeGate, afterGate);
         }
 
@@ -2453,6 +2524,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
 
         if (hasPatch) {
           const patched = yield* store.plans.updateNode(plan.planId, node.nodeId, {
+            ...(amendAttemptId === null ? {} : { amendAttemptId }),
             ...(args.title === undefined ? {} : { title: args.title }),
             ...(args.allowEmpty === undefined ? {} : { allowEmpty: args.allowEmpty }),
             ...(normalizedOwned === undefined ? {} : { ownedFiles: normalizedOwned }),
@@ -2500,7 +2572,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           const from = node.status;
           const to = args.status;
 
-          if ((from === "pending" || from === "failed") && to === "running") {
+          if ((from === "pending" || from === "failed" || from === "blocked") && to === "running") {
             if (manualBindInfo === null || manualAttemptId === null) {
               return yield* failInvalid("Manual bind metadata missing.");
             }
@@ -2516,7 +2588,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               );
             }
             const readyNodes =
-              from === "failed"
+              from === "failed" || from === "blocked"
                 ? gNodes.map((n) =>
                     n.nodeId === node.nodeId ? { ...n, status: "pending" as const } : n,
                   )
@@ -2576,7 +2648,9 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               baseSource: manualBindInfo.baseSource,
               baseTree: manualBindInfo.baseTree,
               ...(from === "failed" ? { allowFromFailed: true } : {}),
-              ...(args.notes !== undefined && (from === "failed" || node.kind === "review")
+              ...(from === "blocked" ? { allowFromBlocked: true } : {}),
+              ...(args.notes !== undefined &&
+              (from === "failed" || from === "blocked" || node.kind === "review")
                 ? { notes: args.notes }
                 : {}),
             });
@@ -2584,6 +2658,9 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               return yield* failStale("Node execution state changed during manual bind.", {
                 currentRevision: node.revision,
               });
+            }
+            if (rebindingInactiveToOther && checkedThreadId !== null) {
+              planThreads.delete(checkedThreadId);
             }
             planThreads.set(manualBindInfo.threadId, args.rootThreadId);
           } else if (from === "running" && to === "done") {
@@ -2648,7 +2725,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               const attempts = yield* store.plans.listAttempts(plan.planId, node.nodeId);
               if (node.launchCount > 0 || attempts.length > 0) {
                 return yield* failInvalid(
-                  `"${node.nodeId}" owns files and has launch history; it can only be marked done through plan_verify_lane with markDone: true.`,
+                  `"${node.nodeId}" owns files and has launch history; it can only be marked done through plan_verify_lane with markDone: true. ${rebindHint(node.nodeId, plan.workspacePath)} and then run plan_verify_lane.`,
                 );
               }
               if (
@@ -2793,7 +2870,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
   );
 
   const commitUnderChildLock =
-    leavingRunning || retryingFailed
+    leavingRunning || retryingInactive
       ? withChildCommandLock(
           checkedThreadId,
           Effect.gen(function* () {
@@ -2805,11 +2882,11 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
         )
       : manualBindInfo !== null
         ? withSortedChildCommandLocks(
-            rebindingFailedToOther
+            rebindingInactiveToOther
               ? [checkedThreadId, manualBindInfo.threadId]
               : [manualBindInfo.threadId],
             Effect.gen(function* () {
-              if (rebindingFailedToOther && checkedThreadId !== null) {
+              if (rebindingInactiveToOther && checkedThreadId !== null) {
                 yield* requireQuiescent(checkedThreadId);
               }
               const liveShellResult = yield* threads
@@ -4081,8 +4158,16 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
   let current = yield* readVerifySnapshot(args.planId);
 
   if (current.node.status !== "running") {
+    const rebindable =
+      current.node.status === "pending" ||
+      current.node.status === "failed" ||
+      current.node.status === "blocked";
     return yield* failInvalid(
-      `Node "${current.node.nodeId}" must be running to verify (current status: ${current.node.status}).`,
+      `Node "${current.node.nodeId}" must be running to verify (current status: ${current.node.status}).${
+        rebindable
+          ? ` ${rebindHint(current.node.nodeId, current.plan.workspacePath)} first, then re-run plan_verify_lane.`
+          : ""
+      }`,
     );
   }
   if (current.node.ownedFiles.length === 0) {

@@ -4219,3 +4219,399 @@ describe("plan review gate on manual bind", () => {
     },
   );
 });
+
+describe("running ownedFiles amendment, inactive re-bind and recovery hints", () => {
+  const PROJECT_ID = ProjectId.make("project:amend");
+  const flipMessage = <A, R>(effect: Effect.Effect<A, { readonly message: string }, R>) =>
+    Effect.map(Effect.flip(effect), (error) => error.message);
+
+  const withRepo = <A, E, R>(
+    world: Phase3World,
+    body: (repo: {
+      readonly repoDir: string;
+      readonly wtDir: string;
+      readonly baseSha: string;
+    }) => Effect.Effect<A, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      const repo = yield* makeTempGitWorktree;
+      world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repo.repoDir } as never);
+      world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: repo.wtDir } as never);
+      const projectLayer = Layer.mock(ProjectService.ProjectService)({
+        getById: () => Effect.succeedSome({ id: PROJECT_ID, workspaceRoot: repo.repoDir } as never),
+      });
+      return yield* Effect.gen(function* () {
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        return yield* body(repo);
+      }).pipe(Effect.provide(Layer.mergeAll(env(world), projectLayer)));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+        ),
+      ),
+    );
+
+  const claimLane = (
+    planId: string,
+    nodeId: string,
+    bind?: {
+      readonly wtDir: string;
+      readonly baseSha: string;
+      readonly source: "prepared" | "manual";
+    },
+  ) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      return yield* store.plans.claimNode(planId, nodeId, {
+        launchAttemptId: `la_${nodeId}_1`,
+        dispatchCommandId: `cmd-${nodeId}-1`,
+        clientRequestAlias: null,
+        claimRootHead: bind?.baseSha ?? null,
+        ...(bind === undefined
+          ? {}
+          : {
+              threadId: CHILD,
+              taskId: "task-child",
+              worktreePath: bind.wtDir,
+              baseCommitSha: bind.baseSha,
+              baseSource: bind.source,
+            }),
+      });
+    });
+
+  const commitFile = (wtDir: string, relPath: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* fs.makeDirectory(path.dirname(path.join(wtDir, relPath)), { recursive: true });
+      yield* fs.writeFileString(path.join(wtDir, relPath), `export const v = "${relPath}";\n`);
+      yield* git(wtDir, ["add", relPath]);
+      yield* git(wtDir, ["commit", "-m", `add ${relPath}`]);
+    });
+
+  it.effect("amends ownedFiles on a running worktree lane and verifies the added file", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT).idle(CHILD);
+    return withRepo(world, ({ wtDir, baseSha }) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Amend Plan",
+          nodes: [
+            { nodeId: "lane-1", title: "Lane 1", kind: "lane", ownedFiles: ["src/a.ts"] },
+            { nodeId: "lane-2", title: "Lane 2", kind: "lane", ownedFiles: ["lib/**"] },
+            { nodeId: "free", title: "Free", kind: "build" },
+          ],
+        });
+        const planId = view.plan!.planId;
+        yield* claimLane(planId, "lane-1", { wtDir, baseSha, source: "prepared" });
+        yield* claimLane(planId, "lane-2");
+        yield* claimLane(planId, "free");
+        const update = (nodeId: string, over: Record<string, unknown>) =>
+          updatePlanNode({ rootThreadId: ROOT, planId, nodeId, ...over });
+
+        for (const over of [{ spec: "new spec" }, { title: "Renamed" }, { dependsOn: ["free"] }]) {
+          expect(yield* flipMessage(update("lane-1", over))).toContain(
+            'Topology fields cannot be edited while node "lane-1" is running',
+          );
+        }
+        expect(
+          yield* flipMessage(
+            update("lane-1", { ownedFiles: ["src/a.ts", "src/b.ts"], title: "X" }),
+          ),
+        ).toContain("can only be edited on their own");
+        expect(
+          yield* flipMessage(
+            update("lane-1", { ownedFiles: ["src/a.ts", "src/b.ts"], status: "running" }),
+          ),
+        ).toContain("can only be edited on their own");
+        expect(yield* flipMessage(update("lane-1", { ownedFiles: [] }))).toContain(
+          "cannot switch between file-owning and fileless",
+        );
+        expect(yield* flipMessage(update("free", { ownedFiles: ["src/z.ts"] }))).toContain(
+          "cannot switch between file-owning and fileless",
+        );
+        expect(
+          yield* flipMessage(update("lane-1", { ownedFiles: ["src/a.ts", "lib/x.ts"] })),
+        ).toContain('running node "lane-2"');
+        expect((yield* store.plans.getNode(planId, "lane-1"))?.ownedFiles).toEqual(["src/a.ts"]);
+        expect(yield* store.plans.listAttempts(planId, "lane-1")).toHaveLength(1);
+
+        yield* commitFile(wtDir, "src/a.ts");
+        yield* commitFile(wtDir, "src/extra.ts");
+        const refused = yield* verifyPlanLane({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          planId,
+          nodeId: "lane-1",
+          markDone: true,
+        });
+        expect(refused.verify.ok).toBe(false);
+        expect((yield* store.plans.getNode(planId, "lane-1"))?.status).toBe("running");
+
+        const amended = yield* update("lane-1", { ownedFiles: ["src/a.ts", "src/extra.ts"] });
+        expect(amended.node.ownedFiles).toEqual(["src/a.ts", "src/extra.ts"]);
+        const row = (yield* store.plans.getNode(planId, "lane-1"))!;
+        expect(row.launchAttemptId).toBe("la_lane-1_1");
+        const attempts = yield* store.plans.listAttempts(planId, "lane-1");
+        expect(attempts).toHaveLength(2);
+        const closed = attempts.find((a) => a.launchAttemptId === "la_lane-1_1")!;
+        const open = attempts.find((a) => a.launchAttemptId !== "la_lane-1_1")!;
+        expect(closed).toMatchObject({ ownedFiles: ["src/a.ts"] });
+        expect(closed.endedAt).not.toBeNull();
+        expect(open).toMatchObject({
+          ownedFiles: ["src/a.ts", "src/extra.ts"],
+          endedAt: null,
+        });
+
+        const done = yield* verifyPlanLane({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          planId,
+          nodeId: "lane-1",
+          markDone: true,
+        });
+        expect(done.verify.ok).toBe(true);
+        expect(done.verify.done).toBe(true);
+        expect((yield* store.plans.getNode(planId, "lane-1"))?.status).toBe("done");
+        expect(
+          (yield* store.plans.listAttempts(planId, "lane-1")).every((a) => a.endedAt !== null),
+        ).toBe(true);
+      }),
+    );
+  });
+
+  it.effect.each([
+    { inactive: "blocked", source: "prepared" },
+    { inactive: "blocked", source: "manual" },
+    { inactive: "failed", source: "prepared" },
+    { inactive: "failed", source: "manual" },
+  ] as const)(
+    "re-binds a $inactive worktree lane to the same thread keeping its $source base",
+    ({ inactive, source }) => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return withRepo(world, ({ wtDir, baseSha }) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Rebind Plan",
+            nodes: [{ nodeId: "lane-1", title: "Lane 1", kind: "lane", ownedFiles: ["src/**"] }],
+          });
+          const planId = view.plan!.planId;
+          yield* claimLane(planId, "lane-1", { wtDir, baseSha, source });
+          yield* commitFile(wtDir, "src/index.ts");
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-1",
+            status: inactive,
+            notes: "paused",
+          });
+          yield* approvePlanForTest(ROOT, planId);
+
+          const message = yield* flipMessage(
+            verifyPlanLane({ rootThreadId: ROOT, callerId: ROOT, planId, nodeId: "lane-1" }),
+          );
+          expect(message).toContain(`current status: ${inactive}`);
+          expect(message).toContain(
+            'Re-bind its child thread with plan_update_node { nodeId: "lane-1", status: "running", threadId, baseRef } first, then re-run plan_verify_lane.',
+          );
+
+          const rebound = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-1",
+            status: "running",
+            threadId: CHILD,
+          });
+          expect(rebound.node).toMatchObject({
+            status: "running",
+            baseSource: source,
+            baseCommitSha: baseSha,
+          });
+          expect((yield* store.plans.getNode(planId, "lane-1"))?.launchCount).toBe(2);
+
+          const done = yield* verifyPlanLane({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            planId,
+            nodeId: "lane-1",
+            markDone: true,
+          });
+          expect(done.verify.ok).toBe(true);
+          expect(done.verify.done).toBe(true);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "re-binds a blocked lane to another thread only once the old thread is quiescent",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return withRepo(world, ({ wtDir, baseSha }) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          world.idle(CHILD2, { projectId: PROJECT_ID, worktreePath: wtDir } as never);
+          yield* member(CHILD2, ROOT, ROOT, { taskId: "task-child-2" });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Cross Thread Plan",
+            nodes: [{ nodeId: "lane-1", title: "Lane 1", kind: "lane", ownedFiles: ["src/**"] }],
+          });
+          const planId = view.plan!.planId;
+          yield* claimLane(planId, "lane-1", { wtDir, baseSha, source: "prepared" });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-1",
+            status: "blocked",
+            notes: "paused",
+          });
+          yield* approvePlanForTest(ROOT, planId);
+          const rebind = (over: Record<string, unknown>) =>
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane-1",
+              status: "running",
+              threadId: CHILD2,
+              ...over,
+            });
+
+          expect(yield* flipMessage(rebind({}))).toContain("explicit baseRef");
+          world.working(CHILD, { projectId: PROJECT_ID, worktreePath: wtDir } as never);
+          expect(yield* flipMessage(rebind({ baseRef: baseSha }))).toContain(
+            "is still running; cancel it with task_cancel first.",
+          );
+          expect((yield* store.plans.getNode(planId, "lane-1"))?.status).toBe("blocked");
+
+          world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: wtDir } as never);
+          const rebound = yield* rebind({ baseRef: baseSha, notes: "resumed" });
+          expect(rebound.node).toMatchObject({ status: "running", baseSource: "manual" });
+          expect(yield* store.plans.getNode(planId, "lane-1")).toMatchObject({
+            threadId: CHILD2,
+            notes: "resumed",
+          });
+          expect(yield* store.plans.findRunningNodeByThread(CHILD)).toBeNull();
+          expect((yield* store.plans.findRunningNodeByThread(CHILD2))?.nodeId).toBe("lane-1");
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "requires the old thread to be quiescent before a blocked node resets to pending",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return withRepo(world, ({ wtDir, baseSha, repoDir }) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Quiesce Plan",
+            nodes: [{ nodeId: "lane-1", title: "Lane 1", kind: "lane", ownedFiles: ["src/**"] }],
+          });
+          const planId = view.plan!.planId;
+          yield* claimLane(planId, "lane-1", { wtDir, baseSha, source: "prepared" });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-1",
+            status: "blocked",
+            notes: "paused",
+          });
+          world.working(CHILD, { projectId: PROJECT_ID, worktreePath: wtDir } as never);
+          const toPending = {
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-1",
+            status: "pending",
+          } as const;
+          expect(yield* flipMessage(updatePlanNode(toPending))).toContain(
+            "is still running; cancel it with task_cancel first.",
+          );
+          expect((yield* store.plans.getNode(planId, "lane-1"))?.status).toBe("blocked");
+
+          world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: wtDir } as never);
+          yield* updatePlanNode(toPending);
+          expect(yield* store.plans.getNode(planId, "lane-1")).toMatchObject({
+            status: "pending",
+            threadId: null,
+            baseCommitSha: null,
+          });
+          expect(repoDir).not.toBe(wtDir);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "tells the caller how to re-bind when a launched file-owning node cannot be verified or adopted",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Hint Plan",
+          nodes: [{ nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/lane.ts"] }],
+        });
+        const planId = view.plan!.planId;
+        const verify = () =>
+          flipMessage(
+            verifyPlanLane({ rootThreadId: ROOT, callerId: ROOT, planId, nodeId: "lane" }),
+          );
+        const hint =
+          'Re-bind its child thread with plan_update_node { nodeId: "lane", status: "running", threadId, baseRef }';
+
+        expect(yield* verify()).toContain(`${hint} first, then re-run plan_verify_lane.`);
+
+        yield* claimLane(planId, "lane");
+        yield* store.plans.transitionNodeToPending(planId, "lane");
+        const adopt = yield* flipMessage(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane",
+            status: "done",
+            notes: "ok",
+          }),
+        );
+        expect(adopt).toContain(
+          "can only be marked done through plan_verify_lane with markDone: true.",
+        );
+        expect(adopt).toContain(`${hint} and then run plan_verify_lane.`);
+
+        for (const status of ["blocked", "failed"] as const) {
+          yield* store.plans.claimNode(planId, "lane", {
+            launchAttemptId: `la_${status}`,
+            dispatchCommandId: `cmd-${status}`,
+            clientRequestAlias: null,
+            claimRootHead: null,
+            allowFromFailed: true,
+            allowFromBlocked: true,
+          });
+          yield* store.plans.transitionNodeStatus(planId, "lane", { status, notes: "stopped" });
+          const message = yield* verify();
+          expect(message).toContain(`current status: ${status}`);
+          expect(message).toContain(`${hint} first, then re-run plan_verify_lane.`);
+        }
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+});
