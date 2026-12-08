@@ -943,6 +943,7 @@ describe("roles view", () => {
       await using _m = screen;
       expect(implementerChip()?.getAttribute("data-umcode-effort")).toBe("default");
       expect(implementerChip()?.textContent).toBe("Default · High");
+      expect(implementerChip()?.querySelector("[data-composer-effort-glyph]")).not.toBeNull();
     });
 
     it("saves the level picked from the chip's menu", async () => {
@@ -983,6 +984,7 @@ describe("roles view", () => {
       )!;
       const chip = inherited.querySelector<HTMLElement>("[data-umcode-effort]");
       expect(chip?.textContent).toBe("Default · High");
+      expect(chip?.querySelector("[data-composer-effort-glyph]")).not.toBeNull();
       expect(chip?.tagName).toBe("SPAN");
       expect(inherited.querySelector("button")).toBeNull();
     });

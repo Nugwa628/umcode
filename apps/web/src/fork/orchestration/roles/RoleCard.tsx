@@ -150,20 +150,19 @@ function EffortChip({
   const defaultEffort = defaultEffortOf(descriptor);
   const defaultText = defaultEffort === null ? "Default" : `Default · ${defaultEffort.label}`;
   const content =
-    effort === null ? (
+    effort !== null ? (
+      <EffortLevel descriptor={descriptor} value={effort.value} label={effort.label} />
+    ) : defaultEffort === null ? (
       defaultText
     ) : (
-      <EffortLevel descriptor={descriptor} value={effort.value} label={effort.label} />
+      <EffortLevel descriptor={descriptor} value={defaultEffort.value} label={defaultText} />
     );
   const marker = effort?.value ?? DEFAULT_EFFORT;
   if (onSelect === null) {
     return (
       <span
         data-umcode-effort={marker}
-        className={cn(
-          "inline-flex h-5 shrink-0 items-center gap-1.5 rounded-sm border px-1.5 text-2xs",
-          effort === null ? "border-transparent text-muted-foreground" : "text-foreground/80",
-        )}
+        className="inline-flex h-5 shrink-0 items-center gap-1.5 rounded-sm border px-1.5 text-2xs text-foreground/80"
       >
         {content}
       </span>
@@ -174,7 +173,7 @@ function EffortChip({
       <MenuTrigger
         data-umcode-effort={marker}
         aria-label={`Reasoning effort for ${rowLabel(index)} ${modelName}`}
-        render={<Button variant={effort === null ? "ghost-muted" : "outline"} size="micro" />}
+        render={<Button variant="outline" size="micro" />}
       >
         {content}
       </MenuTrigger>
