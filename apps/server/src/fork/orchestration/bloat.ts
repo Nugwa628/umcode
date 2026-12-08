@@ -13,14 +13,17 @@ const CTX_PREFIX = "bloat_ctx:";
 export const num = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
+const BLOAT_EXEMPT_UPSTREAM_ROLES: ReadonlySet<string> = new Set(["research", "design", "review"]);
+
 export const isLeafWorker = (
   member: MemberRow,
   mode: ModeRow,
   rolesBySlug: ReadonlyMap<string, RoleRow>,
 ): boolean => {
+  const role = member.roleSlug === null ? undefined : rolesBySlug.get(member.roleSlug);
+  if (role !== undefined && BLOAT_EXEMPT_UPSTREAM_ROLES.has(role.upstreamRole)) return false;
   if (member.kind === "script_worker") return true;
   if (member.depth >= mode.maxDepth) return true;
-  const role = member.roleSlug === null ? undefined : rolesBySlug.get(member.roleSlug);
   return role === undefined ? !mode.unassignedCanDelegate : !role.canDelegate;
 };
 

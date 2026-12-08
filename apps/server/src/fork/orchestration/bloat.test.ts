@@ -517,12 +517,112 @@ it("formats metrics and leaf eligibility without any store", () => {
   expect(isLeafWorker(worker, mode, new Map())).toBe(true);
 });
 
+const EXEMPT_ROLES = ["researcher", "speccer", "reviewer", "spec-reviewer"] as const;
+
+const customRole = (slug: string, upstreamRole: string) => ({
+  slug,
+  label: slug,
+  kind: "custom" as const,
+  glyph: "bot",
+  tint: "slate",
+  inheritsFrom: null,
+  upstreamRole,
+  chainJson: "[]",
+  maxConcurrent: null,
+  poolName: null,
+  canDelegate: false,
+  batchCompletions: false,
+});
+
+it("research, design and review upstream roles are never leaf workers, even at max depth", () => {
+  const mode = { maxDepth: 3, unassignedCanDelegate: false } as never;
+  const roles = new Map(
+    (["research", "design", "review", "implementation"] as const).map(
+      (upstreamRole) => [`up-${upstreamRole}`, { upstreamRole, canDelegate: false }] as const,
+    ),
+  ) as never;
+  for (const depth of [1, 3, 4]) {
+    for (const roleSlug of ["up-research", "up-design", "up-review"]) {
+      expect(isLeafWorker({ kind: "subagent", depth, roleSlug } as never, mode, roles)).toBe(false);
+      expect(isLeafWorker({ kind: "script_worker", depth, roleSlug } as never, mode, roles)).toBe(
+        false,
+      );
+    }
+    expect(
+      isLeafWorker(
+        { kind: "subagent", depth, roleSlug: "up-implementation" } as never,
+        mode,
+        roles,
+      ),
+    ).toBe(true);
+  }
+});
+
+const EXEMPT_AT_DEPTH = EXEMPT_ROLES.flatMap((roleSlug) =>
+  [1, 3].map((depth) => ({ roleSlug, depth })),
+);
+
+it.effect.each(EXEMPT_AT_DEPTH)(
+  "an exempt role raises no bloat flag past both thresholds: %o",
+  ({ roleSlug, depth }) => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      yield* setup({ ...identity(roleSlug), depth });
+      observe(world, { tokens: BLOAT_TOKENS + 50_000, items: BLOAT_ITEMS + 100 });
+      yield* quietPass();
+      yield* quietPass();
+      expect(yield* latest).toBeNull();
+      expect(yield* baseline).toBeNull();
+      expect(world.sent).toEqual([]);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect.each(["research", "design", "review"])(
+  "a custom role with upstreamRole %s at max depth raises no bloat flag",
+  (upstreamRole) => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* setup({ ...identity("custom-exempt"), depth: 3 });
+      yield* store.putRole(customRole("custom-exempt", upstreamRole), 0);
+      observe(world, { tokens: BLOAT_TOKENS + 50_000, items: BLOAT_ITEMS + 100 });
+      yield* quietPass();
+      expect(yield* latest).toBeNull();
+      expect(world.sent).toEqual([]);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect.each(["researcher", "speccer"])(
+  "a pre-existing worker_bloat flag on a %s is cleared by the next pass",
+  (roleSlug) => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* setup(identity(roleSlug));
+      yield* store.todos.raiseFlag({
+        threadId: WORKER,
+        kind: KIND,
+        episode: "b1",
+        detail: { context: "ctx-1", tokens: 450_000, items: 250 },
+      });
+      expect(yield* openBloat).toHaveLength(1);
+      observe(world, { tokens: 450_000, items: 250 });
+      yield* quietPass();
+      expect(yield* openBloat).toEqual([]);
+      expect(yield* latest).toMatchObject({ episode: "b1", detail: { recovered: true } });
+      expect((yield* latest)?.clearedAt).not.toBeNull();
+    }).pipe(provide(world));
+  },
+);
+
 it.effect(
-  "a persistent reviewer finishing round 1 at 380k tokens and 160 items does not false-alarm in round 2",
+  "a resumed implementer finishing round 1 at 380k tokens and 160 items does not false-alarm in round 2",
   () => {
     const world = new Phase3World().idle(ROOT).idle(WORKER);
     return Effect.gen(function* () {
-      yield* setup(identity("reviewer"));
+      yield* setup(identity("implementer"));
       observe(world, { tokens: 380_000, items: 160, idle: true });
       yield* quietPass();
       expect(yield* baseline).toEqual({
@@ -561,11 +661,11 @@ it.effect(
 );
 
 it.effect(
-  "a persistent reviewer whose round 2 genuinely runs heavy raises with the current-run delta",
+  "a resumed implementer whose round 2 genuinely runs heavy raises with the current-run delta",
   () => {
     const world = new Phase3World().idle(ROOT).working(WORKER);
     return Effect.gen(function* () {
-      yield* setup(identity("reviewer"));
+      yield* setup(identity("implementer"));
       // Round 1 bloats and raises b1.
       observe(world, { runId: "run-1", tokens: 410_000, items: 210 });
       yield* quietPass();
@@ -619,22 +719,22 @@ it.effect(
 );
 
 it.effect(
-  "four persistent reviewers starting new rounds simultaneously produce zero wakeups",
+  "four resumed implementers starting new rounds simultaneously produce zero wakeups",
   () => {
-    const reviewers = ["thread:rev-1", "thread:rev-2", "thread:rev-3", "thread:rev-4"] as const;
+    const workers = ["thread:impl-1", "thread:impl-2", "thread:impl-3", "thread:impl-4"] as const;
     const world = new Phase3World().idle(ROOT);
     return Effect.gen(function* () {
       resetWatchdogForTests();
       resetLiveRolesForTests();
-      for (const [idx, threadId] of reviewers.entries()) {
+      for (const [idx, threadId] of workers.entries()) {
         yield* member(threadId, ROOT, ROOT, {
-          taskId: `task-rev-${idx + 1}`,
-          ...identity("reviewer"),
+          taskId: `task-impl-${idx + 1}`,
+          ...identity("implementer"),
         });
         noteActivity(threadId, 1);
         observe(world, {
           threadId,
-          context: `ctx-rev-${idx + 1}`,
+          context: `ctx-impl-${idx + 1}`,
           tokens: 347_000 + idx * 25_000,
           items: 160 + idx * 15,
           idle: true,
@@ -643,10 +743,10 @@ it.effect(
       yield* quietPass();
       expect(bloatNotes(world)).toEqual([]);
 
-      for (const [idx, threadId] of reviewers.entries()) {
+      for (const [idx, threadId] of workers.entries()) {
         observe(world, {
           threadId,
-          context: `ctx-rev-${idx + 1}`,
+          context: `ctx-impl-${idx + 1}`,
           runId: `run-13-${idx + 1}`,
           tokens: 347_000 + idx * 25_000 + 28_000,
           items: 160 + idx * 15 + 18,
@@ -692,7 +792,7 @@ it.effect(
 it.effect("mid-run compaction lowers baseTokens so subsequent +400k growth still fires", () => {
   const world = new Phase3World().idle(ROOT).idle(WORKER);
   return Effect.gen(function* () {
-    yield* setup(identity("reviewer"));
+    yield* setup(identity("implementer"));
     observe(world, { tokens: 380_000, items: 160, idle: true });
     yield* quietPass();
     observe(world, { runId: "run-2", tokens: 60_000, items: 165 });
@@ -715,12 +815,12 @@ it.effect("mid-run compaction lowers baseTokens so subsequent +400k growth still
 });
 
 it.effect(
-  "a pre-existing persistent reviewer first seen active in round 13 or with legacy bloat_ctx does not false-alarm",
+  "a pre-existing resumed implementer first seen active in round 13 or with legacy bloat_ctx does not false-alarm",
   () => {
     const world = new Phase3World().idle(ROOT).working(WORKER);
     return Effect.gen(function* () {
       const store = yield* OrchStore;
-      yield* setup(identity("reviewer"));
+      yield* setup(identity("implementer"));
       world.run(WORKER, { id: "run-12", ordinal: 12, status: "completed" });
       world.run(WORKER, {
         id: "run-13",
@@ -776,7 +876,7 @@ it.effect(
   () => {
     const world = new Phase3World().idle(ROOT).working(WORKER);
     return Effect.gen(function* () {
-      yield* setup(identity("reviewer"));
+      yield* setup(identity("implementer"));
       world.run(WORKER, {
         id: "run-1",
         ordinal: 1,
@@ -871,7 +971,7 @@ it.effect(
   () => {
     const world = new Phase3World().idle(ROOT).idle(WORKER);
     return Effect.gen(function* () {
-      yield* setup(identity("reviewer"));
+      yield* setup(identity("implementer"));
       observe(world, { items: 160, tokens: null, idle: true });
       yield* quietPass();
       expect(yield* baseline).toEqual({
@@ -913,7 +1013,7 @@ it.effect(
   () => {
     const world = new Phase3World().idle(ROOT).working(WORKER);
     return Effect.gen(function* () {
-      yield* setup(identity("reviewer"));
+      yield* setup(identity("implementer"));
       world.run(WORKER, { id: "run-1", ordinal: 1, status: "completed" });
       world.run(WORKER, {
         id: "run-2",
@@ -1000,7 +1100,7 @@ it.effect(
     ).pipe(Layer.provide(baseLayer));
 
     return Effect.gen(function* () {
-      yield* setup(identity("reviewer"));
+      yield* setup(identity("implementer"));
       // Historical provider turns exist on the thread, but activeProviderThreadId is null.
       observe(world, { runId: "run-1", context: null, items: 10 });
       world.providerTurns.set(WORKER, [
