@@ -227,6 +227,10 @@ interface AntigravityProviderOptions {
   readonly rememberRuntimeModes?: (modes: ReadonlyArray<RuntimeMode>) => Effect.Effect<void>;
   /** Last saved values, because the health check does not run a PATH agy and observes neither. */
   readonly rememberedMetadata?: Pick<ServerProvider, "version" | "slashCommands">;
+  /** The saved catalog lost every model's thinking levels, so the next live session must re-probe. */
+  readonly initialCatalogNeedsRefresh?: boolean;
+  /** Runs without blocking when a live session shows levels the catalog lost; the driver single-flights it. */
+  readonly onCatalogNeedsRefresh?: Effect.Effect<void>;
 }
 
 const RUNTIME_MODES_WITHOUT_AUTO = [
@@ -295,6 +299,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const workspaceCommands = new Map<string, ServerProvider["slashCommands"]>();
   const thinkingLevels = new Map<string, ThinkingConfig | null>();
   let defaultModelSlug: string | undefined;
+  let catalogNeedsRefresh = options.initialCatalogNeedsRefresh === true;
   const observeThinkingLevels = (
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined,
     authoritative: boolean,
@@ -491,10 +496,11 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const onSessionStarted = Effect.fn("AntigravityProvider.onSessionStarted")(function* (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     cwd?: string,
-    session?: { readonly resumed?: boolean },
+    session?: { readonly resumed?: boolean; readonly fromCatalogProbe?: boolean },
   ) {
     if (!settings.enabled) return;
     const authoritative = session?.resumed !== true;
+    if (session?.fromCatalogProbe === true) catalogNeedsRefresh = false;
     if (authoritative) {
       const modelSlug = sessionModelSlug(started.sessionSetupResult);
       if (modelSlug) defaultModelSlug = modelSlug;
@@ -555,6 +561,14 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     });
     yield* rememberRuntimeModes(previousModes, supportedRuntimeModes);
     if (!before.draft.usageLimits || before.draft.usageLimits.unavailable) yield* refreshUsage();
+    if (
+      catalogNeedsRefresh &&
+      session?.fromCatalogProbe !== true &&
+      options.onCatalogNeedsRefresh !== undefined &&
+      antigravityThinkingConfig(started.sessionSetupResult.configOptions) !== undefined
+    ) {
+      yield* options.onCatalogNeedsRefresh;
+    }
   });
 
   const onConfigOptionsUpdated = Effect.fn("AntigravityProvider.onConfigOptionsUpdated")(function* (
@@ -652,6 +666,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     workspaceCommands.clear();
     thinkingLevels.clear();
     defaultModelSlug = undefined;
+    catalogNeedsRefresh = true;
   });
 
   const snapshotForCwd = Effect.fn("AntigravityProvider.snapshotForCwd")(function* (

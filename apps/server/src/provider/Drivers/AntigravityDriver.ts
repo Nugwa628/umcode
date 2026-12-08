@@ -28,6 +28,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FiberHandle from "effect/FiberHandle";
 import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -272,6 +273,16 @@ export const AntigravityDriver: ProviderDriver<
       cachedStatus.auth.type === auth.authMethod
         ? { version: cachedStatus.version, slashCommands: cachedStatus.slashCommands }
         : undefined;
+    // A saved catalog whose models all lost their thinking levels would stay that way: resumed sessions never restore them.
+    const initialCatalogNeedsRefresh =
+      rememberedMetadata !== undefined &&
+      cachedStatus !== undefined &&
+      cachedStatus.models.length > 0 &&
+      cachedStatus.models.every(
+        (model) => (model.capabilities?.optionDescriptors?.length ?? 0) === 0,
+      );
+    const catalogRefresh = yield* FiberHandle.make();
+    let triggerCatalogRefresh: () => Effect.Effect<void> = () => Effect.void;
     for (const directory of [
       directories.runtimeTemp,
       path.join(profileDirectory, "antigravity-acp", "tmp"),
@@ -642,7 +653,7 @@ export const AntigravityDriver: ProviderDriver<
         "getEvents" | "drainEvents" | "setModel"
       >,
     ) {
-      yield* provider.onSessionStarted(started);
+      yield* provider.onSessionStarted(started, undefined, { fromCatalogProbe: true });
       yield* authFlow.onSignedInElsewhere;
       yield* Stream.runForEach(runtime.getEvents(), (event) => {
         if (event._tag === "EventStreamBarrier") {
@@ -674,7 +685,9 @@ export const AntigravityDriver: ProviderDriver<
         Effect.suspend(() => provider.onSignedIn).pipe(
           Effect.andThen(publishCatalog(started, runtime)),
         ),
-      onSignedOut: Effect.suspend(() => provider.onSignedOut),
+      onSignedOut: FiberHandle.clear(catalogRefresh).pipe(
+        Effect.andThen(Effect.suspend(() => provider.onSignedOut)),
+      ),
       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
       codeLogin,
     });
@@ -803,6 +816,8 @@ export const AntigravityDriver: ProviderDriver<
           Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
         ),
       ...(rememberedMetadata ? { rememberedMetadata } : {}),
+      initialCatalogNeedsRefresh,
+      onCatalogNeedsRefresh: Effect.suspend(() => triggerCatalogRefresh()),
       supportsTextGeneration: isAntigravityTextGenerationAvailable(profileDirectory).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -915,6 +930,10 @@ export const AntigravityDriver: ProviderDriver<
             }),
       ),
     );
+    triggerCatalogRefresh = () =>
+      FiberHandle.run(catalogRefresh, refreshModels().pipe(Effect.ignoreCause({ log: true })), {
+        onlyIfMissing: true,
+      }).pipe(Effect.asVoid);
 
     return {
       instanceId,
