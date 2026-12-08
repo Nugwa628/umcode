@@ -1026,6 +1026,7 @@ function PlanDagGraph({
                 `${node.title} (${node.nodeId})`,
                 `${NODE_KIND_LABEL[node.kind]} · ${statusLabel}`,
                 ...(node.reviewSlot ? [`slot ${node.reviewSlot}`] : []),
+                ...(node.exclusiveResource ? [`resource ${node.exclusiveResource}`] : []),
                 ...(openCount > 0 ? [`${openCount} open findings`] : []),
               ].join("\n");
               return (
@@ -1220,6 +1221,11 @@ function PlanTreeList({
                     slot {node.reviewSlot}
                   </Badge>
                 ) : null}
+                {node.exclusiveResource ? (
+                  <Badge size="sm" variant="outline" data-umcode-node-resource={node.nodeId}>
+                    resource {node.exclusiveResource}
+                  </Badge>
+                ) : null}
                 {row.isCycleRef ? (
                   <Badge size="sm" variant="warning">
                     ↻ cycle
@@ -1303,6 +1309,11 @@ function NodeDetailDrawer({
             {node.reviewSlot ? (
               <Badge size="sm" variant="outline" data-umcode-drawer-slot>
                 slot {node.reviewSlot}
+              </Badge>
+            ) : null}
+            {node.exclusiveResource ? (
+              <Badge size="sm" variant="outline" data-umcode-drawer-resource>
+                resource {node.exclusiveResource}
               </Badge>
             ) : null}
           </div>

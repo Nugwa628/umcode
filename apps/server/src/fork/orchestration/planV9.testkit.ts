@@ -1,7 +1,12 @@
 import * as Effect from "effect/Effect";
 
 import { ownerSetPlanReview } from "./planReview.ts";
-import { PLAN_MIGRATION, PLAN_NODES_V15_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
+import {
+  PLAN_DECISIONS_V16_MIGRATION,
+  PLAN_MIGRATION,
+  PLAN_NODES_V15_MIGRATION,
+  PLAN_V2_MIGRATION,
+} from "./planStore.ts";
 import { GUIDELINES_V1, GUIDELINES_V18 } from "./roles/shippedDefaults.ts";
 import { OrchStore } from "./store.ts";
 
@@ -109,7 +114,24 @@ export const V15_TO_V14_STATEMENTS: ReadonlyArray<string> = [
 
 const sqlText = (value: string) => `'${value.replaceAll("'", "''")}'`;
 
+const V16_TN8_TRIGGER =
+  PLAN_DECISIONS_V16_MIGRATION.find((statement) =>
+    statement.startsWith("CREATE TRIGGER fork_orch_plan_nodes_tn8 "),
+  ) ?? "missing fork_orch_plan_nodes_tn8";
+
+export const V19_TO_V18_STATEMENTS: ReadonlyArray<string> = [
+  "DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn18_ins",
+  "DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn18_upd",
+  "DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn8",
+  "DROP INDEX IF EXISTS fork_orch_plan_nodes_running_resource",
+  "ALTER TABLE fork_orch_plan_nodes DROP COLUMN exclusive_resource",
+  V16_TN8_TRIGGER,
+  "PRAGMA user_version = 18",
+];
+
+/** Spreads `V19_TO_V18_STATEMENTS` first so a fresh latest file lands at v17. */
 export const V18_TO_V17_STATEMENTS: ReadonlyArray<string> = [
+  ...V19_TO_V18_STATEMENTS,
   "ALTER TABLE fork_orch_roles DROP COLUMN owned_by",
   "UPDATE fork_orch_roles SET label = 'Mechanical Implementer', tint = 'lime', revision = revision - 1 WHERE slug = 'mechanical-implementer' AND kind = 'preset'",
   "UPDATE fork_orch_roles SET label = 'Fan-out Orchestrator', revision = revision - 1 WHERE slug = 'fanout-orchestrator' AND kind = 'preset'",

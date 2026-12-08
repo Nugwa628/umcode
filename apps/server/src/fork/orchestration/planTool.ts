@@ -19,6 +19,7 @@ import {
   getPlanTree,
   getPlanValidate,
   initPlan,
+  mutatePlan,
   removePlanNode,
   updatePlanFinding,
   updatePlanNode,
@@ -64,9 +65,32 @@ const REVIEWER_ONLY_TEXT =
 
 const isReadAction = (input: PlanToolInput): boolean => READ_ACTIONS.has(input.action);
 
+const PLAN_MUTATE_DISALLOWED_FIELDS = [
+  "nodeId",
+  "title",
+  "kind",
+  "status",
+  "dependsOn",
+  "gates",
+  "ownedFiles",
+  "produces",
+  "consumes",
+  "allowEmpty",
+  "artifactPath",
+  "notes",
+  "spec",
+  "sortKey",
+  "reviewSlot",
+  "exclusiveResource",
+  "threadId",
+  "baseRef",
+  "attestedSha",
+  "nodes",
+] as const satisfies ReadonlyArray<keyof PlanToolInput>;
+
 const PlanTool = Tool.make("t3_orch_plan", {
   description:
-    'The orchestration plan for this tree: a DAG of nodes (seam, lane, build, review, decision) with owned files, interfaces, findings and owner decisions. Read: plan_tree (live tree, open-front counts and review state), plan_full (every node with its stored fields, paged by cursor), plan_ready, plan_validate (Gate-1), plan_brief, plan_coverage, plan_decisions. Coordinator only: plan_init, plan_add_node, plan_update_node, plan_remove_node, plan_policy, plan_verify_lane (marks file-owning nodes done), finding_update. Put reviewed plan instructions in spec (notes is the runtime log). Review gate: t3_orch_delegate a "spec-reviewer", plan_request_review {threadId} assigns it, then t3_orch_send it the assignment; work-node launches need an approved plan (review nodes are never gated), and a structural edit makes the plan unreviewed again. The owner can also approve in the Plan tab. The assigned spec-reviewer reads with plan_full and records plan_approve or plan_reject {planId, reviewRevision, reviewGeneration, note} using the values from its plan_full result. Anyone: finding_add (on work or review nodes). Root and depth-1 leads: decision_add (optional context and supersedesDecisionId). Only the owner resolves decisions or defers findings, in the Ops dock. Launch a ready node with t3_orch_delegate planNodeId. Workspace: plan_init `workspace:{mode:"shared",path}` runs every lane in one existing checkout instead of a worktree each; verify then diffs content snapshots, ignores gitignored files, and reports siblings\' concurrent edits as foreign (informational, non-blocking: launch all disjoint ready lanes in parallel; only strays fail verify). `ambientFiles` (shared only) are globs such as lockfiles that any lane may touch. Direct completion: plan_init nodes may start `status:"done"`, and plan_update_node moves pending to done once prerequisites are done and no findings are open; file-owning nodes need notes and no launch history (adopted work), `attestedSha` names a commit that exists in the workspace. `reviewSlot` on a review node names one persistent reviewer that later review nodes of the slot reuse; one running node per slot.',
+    'The orchestration plan for this tree: a DAG of nodes (seam, lane, build, review, decision) with owned files, interfaces, findings and owner decisions. Read: plan_tree (live tree, open-front counts and review state), plan_full (every node with its stored fields, paged by cursor), plan_ready, plan_validate (Gate-1), plan_brief, plan_coverage, plan_decisions. Coordinator only: plan_init, plan_add_node, plan_update_node, plan_remove_node, plan_mutate, plan_policy, plan_verify_lane (marks file-owning nodes done), finding_update. plan_mutate {expectedRevision: planRevision, ops:[{op:"add",node}|{op:"update",nodeId,…}|{op:"remove",nodeId}]} applies ordered shape edits atomically (later ops may reference nodes earlier ops add); status changes stay in plan_update_node, whose expectedRevision is the node revision. Put reviewed plan instructions in spec (notes is the runtime log). Review gate: t3_orch_delegate a "spec-reviewer", plan_request_review {threadId} assigns it, then t3_orch_send it the assignment; work-node launches need an approved plan (review nodes are never gated), and a structural edit makes the plan unreviewed again. The owner can also approve in the Plan tab. The assigned spec-reviewer reads with plan_full and records plan_approve or plan_reject {planId, reviewRevision, reviewGeneration, note} using the values from its plan_full result. Anyone: finding_add (on work or review nodes). Root and depth-1 leads: decision_add (optional context and supersedesDecisionId). Only the owner resolves decisions or defers findings, in the Ops dock. Launch a ready node with t3_orch_delegate planNodeId. Workspace: plan_init `workspace:{mode:"shared",path}` runs every lane in one existing checkout instead of a worktree each; verify then diffs content snapshots, ignores gitignored files, and reports siblings\' concurrent edits as foreign (informational, non-blocking: launch all disjoint ready lanes in parallel; only strays fail verify). `ambientFiles` (shared only) are globs such as lockfiles that any lane may touch. Direct completion: plan_init nodes may start `status:"done"`, and plan_update_node moves pending to done once prerequisites are done and no findings are open; file-owning nodes need notes and no launch history (adopted work), `attestedSha` names a commit that exists in the workspace. `reviewSlot` on a review node names one persistent reviewer that later review nodes of the slot reuse; one running node per slot. `exclusiveResource` (e.g. "gpu") on any non-decision node: at most one running node of the plan holds it; plan_ready lists held nodes.',
   parameters: PlanToolInput,
   success: PlanToolResult,
   failure: OrchestratorMcpFailure,
@@ -185,6 +209,9 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
       if (input.reviewSlot === null) {
         return yield* invalid("plan_add_node reviewSlot cannot be null.");
       }
+      if (input.exclusiveResource === null) {
+        return yield* invalid("plan_add_node exclusiveResource cannot be null.");
+      }
       const added = yield* addPlanNode({
         rootThreadId,
         planId: input.planId,
@@ -203,6 +230,9 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
           ...(input.spec === undefined ? {} : { spec: input.spec }),
           ...(input.sortKey === undefined ? {} : { sortKey: input.sortKey }),
           ...(input.reviewSlot === undefined ? {} : { reviewSlot: input.reviewSlot }),
+          ...(input.exclusiveResource === undefined
+            ? {}
+            : { exclusiveResource: input.exclusiveResource }),
         },
       });
       return {
@@ -247,6 +277,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         baseRef: input.baseRef,
         attestedSha: input.attestedSha,
         reviewSlot: input.reviewSlot,
+        exclusiveResource: input.exclusiveResource,
       });
       return {
         action: "plan_update_node",
@@ -274,6 +305,38 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         removedNodeId: removed.removedNodeId,
         gate: removed.view.gate,
         counts: removed.view.counts,
+      } satisfies PlanToolResult;
+    }
+
+    case "plan_mutate": {
+      yield* requireRoot(callerKind, input.action);
+      const extraFields = PLAN_MUTATE_DISALLOWED_FIELDS.filter(
+        (field) => input[field] !== undefined,
+      );
+      if (extraFields.length > 0) {
+        return yield* invalid(
+          `plan_mutate takes ops instead of top-level node fields (${extraFields.join(", ")}).`,
+        );
+      }
+      const ops = yield* needs(input.ops, "plan_mutate requires ops.");
+      const expectedRevision = yield* needs(
+        input.expectedRevision,
+        "plan_mutate requires expectedRevision (planRevision).",
+      );
+      const mutated = yield* mutatePlan({
+        rootThreadId,
+        planId: input.planId,
+        expectedRevision,
+        ops,
+      });
+      return {
+        action: "plan_mutate",
+        planId: mutated.planId,
+        planRevision: mutated.planRevision,
+        nodes: mutated.nodes,
+        removedNodeIds: mutated.removedNodeIds,
+        gate: mutated.view.gate,
+        counts: mutated.view.counts,
       } satisfies PlanToolResult;
     }
 
@@ -363,6 +426,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         planId: res.planId,
         ...(res.planRevision === undefined ? {} : { planRevision: res.planRevision }),
         ready: res.ready,
+        held: res.held,
         gate: res.view.gate,
         counts: res.view.counts,
       } satisfies PlanToolResult;

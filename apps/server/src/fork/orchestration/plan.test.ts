@@ -1,5 +1,6 @@
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
@@ -24,6 +25,8 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
+import * as SqlClient from "effect/sql/SqlClient";
+import { isSqlError } from "effect/sql/SqlError";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
@@ -38,8 +41,10 @@ import {
   addPlanNode,
   getPlanBrief,
   getPlanReady,
+  getPlanTree,
   initPlan,
   launchPlanNode,
+  mutatePlan,
   planDelegateNamespace,
   removePlanNode,
   resetPlanRuntimeForTests,
@@ -54,7 +59,7 @@ import { runRawGit } from "./planVerify.ts";
 import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView, type Policy } from "./planWire.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
 import { approvePlanForTest } from "./planV9.testkit.ts";
-import { OrchStore } from "./store.ts";
+import { layerFromSql, OrchStore, OrchStoreError } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
 
 const ROOT = "thread:plan-root";
@@ -2667,7 +2672,10 @@ describe("plan caps and ownership globs", () => {
       ) => initPlan({ rootThreadId: ROOT, callerId: ROOT, title: "Caps", replace, nodes });
 
       yield* expectInvalid(init(capPlanNodes({ nodes: PLAN_LIMITS.maxNodes + 1 })), "250 nodes");
-      yield* expectInvalid(init(capPlanNodes({ fanNodes: 1, fanDeps: 65 })), "64 dependencies");
+      yield* expectInvalid(
+        init(capPlanNodes({ fanNodes: 1, fanDeps: 65 })),
+        "dependsOn exceeds 64 items",
+      );
       yield* expectInvalid(init(capPlanNodes({ ownedPerOwner: 129 })), "128 patterns per node");
       yield* expectInvalid(
         init(
@@ -3917,7 +3925,9 @@ describe("plan review gate on manual bind", () => {
               threadId: CHILD2,
             }),
           );
-          expect(slotErr).toContain('Review slot "slot-a" is already busy on running node "r1"');
+          expect(slotErr).toContain(
+            'Node "r2" waits on review slot "slot-a" held by running node "r1"',
+          );
 
           // 4b. Clearing reviewSlot: null together with pending -> running must NOT trip the stale slot conflict.
           yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "r2", status: "pending" });
@@ -4612,6 +4622,480 @@ describe("running ownedFiles amendment, inactive re-bind and recovery hints", ()
           expect(message).toContain(`${hint} first, then re-run plan_verify_lane.`);
         }
       }).pipe(Effect.provide(env(world)));
+    },
+  );
+});
+
+describe("plan_mutate atomic batching", () => {
+  const testEnv = (world: Phase3World) => Layer.mergeAll(world.layer, layerWithRoots([ROOT]));
+
+  it.effect(
+    "Test 8: 6-op structural batch bumps planRevision and structuralRevision by 1 and invalidates approval once",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Batch Plan",
+          nodes: [
+            { nodeId: "base", title: "Base", kind: "seam" },
+            { nodeId: "keep", title: "Keep", kind: "lane", notes: "v0" },
+            { nodeId: "drop", title: "Drop", kind: "lane", dependsOn: ["base"] },
+            { nodeId: "gate", title: "Gate", kind: "build", dependsOn: ["drop"] },
+          ],
+        });
+        const planId = init.plan!.planId;
+        yield* approvePlanForTest(ROOT, planId);
+
+        const beforeNonStruct = (yield* store.plans.get(planId))!;
+        const nonStruct = yield* mutatePlan({
+          rootThreadId: ROOT,
+          planId,
+          expectedRevision: beforeNonStruct.revision,
+          ops: [
+            { op: "update", nodeId: "keep", notes: "note-1" },
+            { op: "update", nodeId: "gate", notes: "note-2" },
+          ],
+        });
+        const afterNonStruct = (yield* store.plans.get(planId))!;
+        expect(nonStruct.planRevision).toBe(beforeNonStruct.revision + 1);
+        expect(afterNonStruct.structuralRevision).toBe(beforeNonStruct.structuralRevision);
+        expect(afterNonStruct.reviewState).toBe("owner_approved");
+        expect(afterNonStruct.reviewGeneration).toBe(beforeNonStruct.reviewGeneration);
+        expect(nonStruct.nodes.map((n) => n.nodeId)).toEqual(["keep", "gate"]);
+        expect(nonStruct.removedNodeIds).toEqual([]);
+
+        const beforeStruct = afterNonStruct;
+        const mutated = yield* mutatePlan({
+          rootThreadId: ROOT,
+          planId,
+          expectedRevision: beforeStruct.revision,
+          ops: [
+            {
+              op: "add",
+              node: {
+                nodeId: "p1",
+                title: "P1",
+                kind: "lane",
+                dependsOn: ["base"],
+                exclusiveResource: "gpu",
+              },
+            },
+            { op: "add", node: { nodeId: "p2", title: "P2", kind: "lane", dependsOn: ["p1"] } },
+            {
+              op: "add",
+              node: {
+                nodeId: "p3",
+                title: "P3",
+                kind: "review",
+                dependsOn: ["p2"],
+                reviewSlot: "rev-main",
+              },
+            },
+            {
+              op: "update",
+              nodeId: "gate",
+              title: "Gate v2",
+              dependsOn: ["p1", "p2", "p3"],
+              exclusiveResource: "gpu",
+            },
+            { op: "remove", nodeId: "drop" },
+            { op: "update", nodeId: "keep", title: "Keep v2", notes: "v1" },
+          ],
+        });
+        const afterStruct = (yield* store.plans.get(planId))!;
+        expect(mutated.planRevision).toBe(beforeStruct.revision + 1);
+        expect(afterStruct.revision).toBe(beforeStruct.revision + 1);
+        expect(afterStruct.structuralRevision).toBe(beforeStruct.structuralRevision + 1);
+        expect(afterStruct.reviewState).toBe("unreviewed");
+        expect(afterStruct.reviewReason).toBe("changed");
+        expect(afterStruct.reviewGeneration).toBe(beforeStruct.reviewGeneration + 1);
+        expect(mutated.nodes.map((n) => n.nodeId)).toEqual(["p1", "p2", "p3", "gate", "keep"]);
+        expect(mutated.removedNodeIds).toEqual(["drop"]);
+        expect(mutated.nodes.find((n) => n.nodeId === "p1")?.exclusiveResource).toBe("gpu");
+        expect(mutated.nodes.find((n) => n.nodeId === "p3")?.reviewSlot).toBe("rev-main");
+        expect(mutated.nodes.find((n) => n.nodeId === "gate")?.exclusiveResource).toBe("gpu");
+        const snap = (yield* store.plans.getSnapshot(planId))!;
+        expect(snap.nodes.some((n) => n.nodeId === "drop")).toBe(false);
+        expect(
+          snap.edges
+            .filter((e) => e.nodeId === "gate")
+            .map((e) => e.dependsOn)
+            .toSorted(),
+        ).toEqual(["p1", "p2", "p3"]);
+      }).pipe(Effect.provide(testEnv(world)));
+    },
+  );
+
+  it.effect(
+    "Test 9 & 10: op 5 of 6 failure, batch cycle failure, and stale expectedRevision roll back completely",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Rollback Plan",
+          nodes: [
+            { nodeId: "a", title: "A", kind: "seam" },
+            { nodeId: "b", title: "B", kind: "lane", dependsOn: ["a"] },
+            { nodeId: "gate", title: "Gate", kind: "build", dependsOn: ["b"] },
+          ],
+        });
+        const planId = init.plan!.planId;
+        const beforeSnap = (yield* store.plans.getSnapshot(planId))!;
+
+        const opFail = yield* Effect.flip(
+          mutatePlan({
+            rootThreadId: ROOT,
+            planId,
+            expectedRevision: beforeSnap.plan.revision,
+            ops: [
+              { op: "add", node: { nodeId: "n1", title: "N1", kind: "lane", dependsOn: ["a"] } },
+              { op: "add", node: { nodeId: "n2", title: "N2", kind: "lane", dependsOn: ["n1"] } },
+              { op: "update", nodeId: "gate", title: "Gate temp" },
+              { op: "add", node: { nodeId: "n3", title: "N3", kind: "build" } },
+              { op: "remove", nodeId: "b" },
+              { op: "update", nodeId: "a", notes: "never reached" },
+            ],
+          }),
+        );
+        expect(opFail._tag).toBe("PlanInvalid");
+        expect(opFail.message).toMatch(/^ops\[4\] remove "b": /);
+        expect(yield* store.plans.getSnapshot(planId)).toEqual(beforeSnap);
+
+        const batchFail = yield* Effect.flip(
+          mutatePlan({
+            rootThreadId: ROOT,
+            planId,
+            expectedRevision: beforeSnap.plan.revision,
+            ops: [
+              { op: "add", node: { nodeId: "n1", title: "N1", kind: "lane", dependsOn: ["gate"] } },
+              { op: "update", nodeId: "a", dependsOn: ["n1"] },
+            ],
+          }),
+        );
+        expect(batchFail._tag).toBe("PlanInvalid");
+        expect(batchFail.message).toMatch(/^batch: /);
+        expect(yield* store.plans.getSnapshot(planId)).toEqual(beforeSnap);
+
+        const stale = yield* Effect.flip(
+          mutatePlan({
+            rootThreadId: ROOT,
+            planId,
+            expectedRevision: beforeSnap.plan.revision + 99,
+            ops: [{ op: "update", nodeId: "a", notes: "stale" }],
+          }),
+        );
+        expect(stale._tag).toBe("PlanStale");
+        expect(yield* store.plans.getSnapshot(planId)).toEqual(beforeSnap);
+      }).pipe(Effect.provide(testEnv(world)));
+    },
+  );
+
+  it.effect(
+    "Test 11: SQL trigger abort (T-N14 via raw store poke) at op 2 rolls back with ops[2] prefix",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      const sqliteLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+      const sqlEnv = Layer.mergeAll(
+        world.layer,
+        layerWithRoots([ROOT], layerFromSql().pipe(Layer.provide(sqliteLayer))),
+        sqliteLayer,
+      );
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const sql = yield* SqlClient.SqlClient;
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Trigger Plan",
+          nodes: [
+            { nodeId: "a", title: "A", kind: "lane" },
+            { nodeId: "b", title: "B", kind: "lane" },
+            { nodeId: "c", title: "C", kind: "lane" },
+          ],
+        });
+        const planId = init.plan!.planId;
+
+        // Poke an invalid review_slot onto a lane row so T-N14 aborts op 2 inside SQLite.
+        yield* sql.unsafe("DROP TRIGGER fork_orch_plan_nodes_tn14_upd");
+        yield* sql`UPDATE fork_orch_plan_nodes SET review_slot = 'ghost' WHERE plan_id = ${planId} AND node_id = 'c'`;
+        yield* sql.unsafe(`CREATE TRIGGER fork_orch_plan_nodes_tn14_upd BEFORE UPDATE OF review_slot ON fork_orch_plan_nodes
+          WHEN NEW.review_slot IS NOT NULL AND NEW.kind <> 'review'
+          BEGIN
+            SELECT RAISE(ABORT, 'plan invariant: T-N14 review_slot is only valid on review nodes');
+          END`);
+
+        const beforeSnap = (yield* store.plans.getSnapshot(planId))!;
+        const aborted = yield* Effect.flip(
+          mutatePlan({
+            rootThreadId: ROOT,
+            planId,
+            expectedRevision: beforeSnap.plan.revision,
+            ops: [
+              { op: "add", node: { nodeId: "ephemeral", title: "Ephemeral", kind: "lane" } },
+              { op: "update", nodeId: "a", title: "Should Roll Back" },
+              { op: "update", nodeId: "c", notes: "trips T-N14" },
+            ],
+          }),
+        );
+        expect(aborted).toBeInstanceOf(OrchStoreError);
+        expect(aborted.message).toMatch(/^ops\[2\] update "c": /);
+        if (aborted._tag !== "OrchStoreError" || !isSqlError(aborted.cause)) {
+          throw new Error(`Expected OrchStoreError(SqlError), got ${aborted._tag}`);
+        }
+        expect(String(aborted.cause.reason.cause)).toContain("T-N14");
+        expect(yield* store.plans.getSnapshot(planId)).toEqual(beforeSnap);
+      }).pipe(Effect.provide(sqlEnv));
+    },
+  );
+});
+
+describe("exclusiveResource and unified exclusivity", () => {
+  const testEnv = (world: Phase3World) => Layer.mergeAll(world.layer, layerWithRoots([ROOT]));
+  const flipMessage = <A, R>(effect: Effect.Effect<A, { readonly message: string }, R>) =>
+    Effect.map(Effect.flip(effect), (error) => error.message);
+
+  const launchScope = {
+    environmentId: EnvironmentId.make("environment:test"),
+    requestNamespace: "ns-exclusive",
+    thread: {
+      threadId: ThreadId.make(ROOT),
+      providerSessionId: "ns-exclusive",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"] as const),
+    issuedAt: 1,
+  };
+
+  it.effect(
+    "withholds delegate launch, manual bind, plan_ready, counts.ready, plan_tree and renders plan_brief for exclusiveResource and reviewSlot",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD).idle(CHILD2);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        yield* member(CHILD2, ROOT, ROOT, { taskId: "task-child-2" });
+
+        const badDecision = yield* flipMessage(
+          initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Bad Decision Resource",
+            nodes: [
+              {
+                nodeId: "d1",
+                title: "D1",
+                kind: "decision",
+                exclusiveResource: "gpu",
+              },
+            ],
+          }),
+        );
+        expect(badDecision).toContain('exclusiveResource is not valid on decision nodes ("d1")');
+
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "GPU Plan",
+          nodes: [
+            { nodeId: "p4", title: "Capture 4", kind: "build", exclusiveResource: "gpu" },
+            { nodeId: "p5", title: "Capture 5", kind: "build", exclusiveResource: "gpu" },
+            { nodeId: "p6", title: "CPU Job", kind: "build", exclusiveResource: "cpu" },
+            { nodeId: "r1", title: "Review 1", kind: "review", reviewSlot: "code" },
+            { nodeId: "r2", title: "Review 2", kind: "review", reviewSlot: "code" },
+          ],
+        });
+        const planId = init.plan!.planId;
+        yield* approvePlanForTest(ROOT, planId);
+
+        const briefP5 = yield* getPlanBrief(ROOT, "p5", planId);
+        expect(briefP5.brief).toContain(
+          "Exclusive resource: gpu. No other node of this plan runs while you hold it; release it by finishing.",
+        );
+
+        let dispatched = 0;
+        const launch = (nodeId: string, childThreadId: string) =>
+          launchPlanNode({
+            scope: launchScope,
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: nodeId,
+            planId,
+            task: `Run ${nodeId}`,
+            dispatch: () => {
+              dispatched += 1;
+              return Effect.succeed({
+                childThreadId,
+                taskId: `task-${nodeId}`,
+                raw: { childThreadId },
+              });
+            },
+          });
+
+        yield* launch("p4", CHILD);
+        expect(dispatched).toBe(1);
+
+        const launchRefused = yield* flipMessage(launch("p5", CHILD2));
+        expect(launchRefused).toContain(
+          'Node "p5" waits on resource "gpu" held by running node "p4"',
+        );
+        expect(launchRefused).toContain(CHILD);
+        expect(launchRefused).toContain("finish or reset it first.");
+        expect(dispatched).toBe(1);
+        expect(yield* store.plans.getNode(planId, "p5")).toMatchObject({
+          status: "pending",
+          launchCount: 0,
+        });
+
+        const bindRefused = yield* flipMessage(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "p5",
+            status: "running",
+            threadId: CHILD2,
+          }),
+        );
+        expect(bindRefused).toContain(
+          'Node "p5" waits on resource "gpu" held by running node "p4"',
+        );
+        expect(bindRefused).toContain(CHILD);
+
+        yield* launch("r1", CHILD2);
+
+        const readyMid = yield* getPlanReady(ROOT, planId);
+        expect(readyMid.ready.map((n) => n.nodeId)).toEqual(["p6"]);
+        expect(readyMid.held).toEqual([
+          { nodeId: "p5", heldBy: "p4", reason: "resource", key: "gpu" },
+          { nodeId: "r2", heldBy: "r1", reason: "slot", key: "code" },
+        ]);
+        expect(readyMid.view.counts.ready).toBe(1);
+
+        const treeMid = yield* getPlanTree(ROOT, planId);
+        expect(treeMid.tree).toContain("[gpu]");
+        expect(treeMid.tree).toContain("waits on resource gpu (held by p4)");
+        expect(treeMid.tree).toContain("waits on slot code (held by r1)");
+
+        const runningEditErr = yield* flipMessage(
+          updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "p4", exclusiveResource: null }),
+        );
+        expect(runningEditErr).toContain("exclusiveResource can only change while");
+
+        yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "p4", status: "done" });
+        const doneEditErr = yield* flipMessage(
+          updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "p4", exclusiveResource: "other" }),
+        );
+        expect(doneEditErr).toContain("exclusiveResource can only change while");
+
+        const readyAfter = yield* getPlanReady(ROOT, planId);
+        expect(readyAfter.ready.map((n) => n.nodeId)).toEqual(["p5", "p6"]);
+        expect(readyAfter.held).toEqual([
+          { nodeId: "r2", heldBy: "r1", reason: "slot", key: "code" },
+        ]);
+
+        yield* launch("p5", CHILD);
+        expect((yield* store.plans.getNode(planId, "p5"))?.status).toBe("running");
+
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "p5",
+          status: "failed",
+          notes: "retry later",
+        });
+        const movedRes = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "p5",
+          exclusiveResource: "gpu-2",
+        });
+        expect(movedRes.node.exclusiveResource).toBe("gpu-2");
+        const clearedRes = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "p5",
+          exclusiveResource: null,
+        });
+        expect(clearedRes.node.exclusiveResource).toBeNull();
+      }).pipe(Effect.provide(testEnv(world)));
+    },
+  );
+
+  it.effect(
+    "maps a SQLite running-resource UniqueViolation at claimNode to PlanInvalid with holder text",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD).idle(CHILD2);
+      const sqliteLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+      const baseLayer = Layer.mergeAll(
+        world.layer,
+        layerWithRoots([ROOT], layerFromSql().pipe(Layer.provide(sqliteLayer))),
+        sqliteLayer,
+      );
+
+      return Effect.gen(function* () {
+        const realStore = yield* OrchStore;
+        const sql = yield* SqlClient.SqlClient;
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Race Plan",
+          nodes: [
+            { nodeId: "p4", title: "P4", kind: "build", exclusiveResource: "gpu" },
+            { nodeId: "p5", title: "P5", kind: "build", exclusiveResource: "gpu" },
+          ],
+        });
+        const planId = init.plan!.planId;
+        yield* approvePlanForTest(ROOT, planId);
+
+        let raced = false;
+        const racingStore: OrchStore["Service"] = {
+          ...realStore,
+          plans: {
+            ...realStore.plans,
+            claimNode: (targetPlanId, nodeId, input) =>
+              Effect.gen(function* () {
+                if (!raced && nodeId === "p5") {
+                  raced = true;
+                  yield* sql`UPDATE fork_orch_plan_nodes
+                    SET status = 'running', launch_attempt_id = 'la_race', launch_count = 1,
+                        claimed_at = '2026-12-08T00:00:00.000Z',
+                        dispatch_command_id = 'cmd-race', thread_id = ${CHILD}
+                    WHERE plan_id = ${targetPlanId} AND node_id = 'p4'`.pipe(Effect.orDie);
+                }
+                return yield* realStore.plans.claimNode(targetPlanId, nodeId, input);
+              }),
+          },
+        };
+
+        const err = yield* Effect.flip(
+          launchPlanNode({
+            scope: launchScope,
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "p5",
+            planId,
+            task: "Run p5",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD2, taskId: "task-p5", raw: {} }),
+          }).pipe(Effect.provideService(OrchStore, racingStore)),
+        );
+        expect(err._tag).toBe("PlanInvalid");
+        expect(err.message).toContain(
+          'Node "p5" waits on resource "gpu" held by running node "p4"',
+        );
+        expect(err.message).toContain(CHILD);
+        expect((yield* realStore.plans.getNode(planId, "p5"))?.status).toBe("pending");
+      }).pipe(Effect.provide(baseLayer));
     },
   );
 });

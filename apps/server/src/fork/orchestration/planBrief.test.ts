@@ -292,6 +292,33 @@ describe("renderPlanBrief", () => {
   });
 });
 
+describe("renderPlanBrief exclusive resource", () => {
+  const line =
+    "Exclusive resource: gpu. No other node of this plan runs while you hold it; release it by finishing.";
+  const briefOf = (overrides: Partial<PlanBriefNode>) =>
+    renderPlanBrief({
+      planId: "plan_alpha",
+      planTitle: "Plan",
+      nodeId: "p4",
+      nodes: [makeNode("p4", { status: "running", ...overrides })],
+      edges: [],
+      findings: [],
+      policy: { rules: [], builtins: [] },
+    });
+
+  it("states the exclusive resource right after the scope header", () => {
+    const brief = briefOf({ exclusiveResource: "gpu" });
+    expect(brief).toContain(line);
+    expect(brief.indexOf("## Plan Scope")).toBeLessThan(brief.indexOf(line));
+    expect(brief.indexOf(line)).toBeLessThan(brief.indexOf("### owned_files"));
+  });
+
+  it("omits the line when the node holds no resource", () => {
+    expect(briefOf({})).not.toContain("Exclusive resource");
+    expect(briefOf({ exclusiveResource: null })).not.toContain("Exclusive resource");
+  });
+});
+
 describe("renderPlanTree and renderPlanStatusLine", () => {
   it("renders smallest-sort_key tree with exact open-front counts and secondary parents", () => {
     const input: PlanTreeInput = {
@@ -337,6 +364,49 @@ describe("renderPlanTree and renderPlanStatusLine", () => {
     expect(tree).toContain("│   └── build-1 (build) [pending] Verify {also:lane-b}");
     expect(tree).toContain("│       └── dec-1 (decision) [pending] Approve {D1:pending}");
     expect(tree).toContain("└── lane-b (lane) [ready] Beta");
+  });
+
+  it("shows the exclusive resource on node lines and what a held node waits on", () => {
+    const tree = renderPlanTree({
+      planId: "plan_res",
+      title: "Resources",
+      nodes: [
+        {
+          nodeId: "p4",
+          title: "Capture",
+          kind: "lane",
+          status: "running",
+          sortKey: 1,
+          exclusiveResource: "gpu",
+        },
+        {
+          nodeId: "p5",
+          title: "Render",
+          kind: "lane",
+          status: "pending",
+          sortKey: 2,
+          exclusiveResource: "gpu",
+        },
+        { nodeId: "p6", title: "Review", kind: "review", status: "pending", sortKey: 3 },
+        { nodeId: "p7", title: "Edit", kind: "lane", status: "pending", sortKey: 4 },
+        { nodeId: "p8", title: "Plain", kind: "lane", status: "pending", sortKey: 5 },
+      ],
+      edges: [],
+      counts: makeCounts(),
+      heldBy: new Map([
+        ["p5", { heldBy: "p4", reason: "resource", key: "gpu" }],
+        ["p6", { heldBy: "p9", reason: "slot", key: "final" }],
+        ["p7", { heldBy: "p4", reason: "files" }],
+      ]),
+    });
+
+    expect(tree).toContain("p4 (lane) [running] [gpu] Capture");
+    expect(tree).toContain("p5 (lane) [pending] [gpu] Render {waits on resource gpu (held by p4)}");
+    expect(tree).toContain("p6 (review) [pending] Review {waits on slot final (held by p9)}");
+    expect(tree).toContain("p7 (lane) [pending] Edit {waits on files (held by p4)}");
+    expect(tree).toContain("p8 (lane) [pending] Plain");
+    expect(tree).not.toContain("p8 (lane) [pending] Plain {");
+    expect(tree).not.toContain("p4 (lane) [running] [gpu] Capture {");
   });
 
   it("renders cycle leaves and Unplaced (in a cycle) group cleanly", () => {

@@ -2049,6 +2049,50 @@ describe("PlanTab DAG default and v10 plan surfaces", () => {
       "verified",
     );
   });
+
+  it("shows the exclusive resource chip, tooltip and badges and keeps a held node unready", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("holder", {
+          title: "Holder",
+          status: "running",
+          exclusiveResource: "gpu",
+          sortKey: 1,
+        }),
+        node("held", { title: "Held", status: "pending", exclusiveResource: "gpu", sortKey: 2 }),
+        node("free", { title: "Free", status: "pending", sortKey: 3 }),
+      ],
+      edges: [],
+    });
+    using _stub = installStub(plan);
+    await using _screen = await mountPlan(nextThread("exclusive-resource"));
+
+    expect(
+      document.querySelector(
+        '[data-umcode-plan-dag-node="held"] [data-umcode-plan-node-chip=resource]',
+      )?.textContent,
+    ).toBe("res gpu");
+    expect(
+      document.querySelector('[data-umcode-plan-dag-node="held"] title')?.textContent,
+    ).toContain("resource gpu");
+    expect(dagStatus("held")).toBe("pending");
+    expect(dagStatus("free")).toBe("ready");
+    expect(
+      document
+        .querySelector('[data-umcode-plan-dag-node="held"]')
+        ?.getAttribute("data-umcode-plan-dag-ready"),
+    ).toBeNull();
+
+    await clickDagNode("held");
+    const drawer = document.querySelector('[data-umcode-plan-drawer="held"]')!;
+    expect(drawer.querySelector("[data-umcode-drawer-resource]")?.textContent).toBe("resource gpu");
+
+    await press("Tree");
+    expect(
+      document.querySelector('[data-umcode-plan-tree-row="held"] [data-umcode-node-resource]')
+        ?.textContent,
+    ).toBe("resource gpu");
+  });
 });
 
 const reviewOf = (over: Partial<PlanReviewView> = {}): PlanReviewView => ({

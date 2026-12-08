@@ -1497,4 +1497,202 @@ describe("t3_orch_plan edited spec-reviewer", () => {
       }).pipe(Effect.provide(baseLayer(world)));
     },
   );
+
+  it.effect(
+    "wires plan_mutate (validates top-level fields, expectedRevision, ops, root-only), exclusiveResource, and plan_ready held",
+    () => {
+      resetPlanRuntimeForTests();
+      const child2 = "thread:pt-child-2";
+      const world = new Phase3World()
+        .thread(ROOT)
+        .thread(LEAD, {
+          lineage: {
+            rootThreadId: ThreadId.make(ROOT),
+            parentThreadId: ThreadId.make(ROOT),
+            relationshipToParent: "subagent",
+          },
+        })
+        .thread(CHILD)
+        .thread(child2);
+      return Effect.gen(function* () {
+        yield* setupTree;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        yield* member(child2, ROOT, ROOT, { taskId: "task-child-2" });
+
+        expect(PlanToolkit.tools.t3_orch_plan.description).toContain("plan_mutate");
+        expect(PlanToolkit.tools.t3_orch_plan.description).toContain("exclusiveResource");
+        expect(OrchRolesToolkit.tools.t3_orch_delegate.description).toContain(
+          "A node with exclusiveResource waits while another running node of the plan holds the same resource.",
+        );
+
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Mutate Tool Plan",
+          nodes: [
+            { nodeId: "base", title: "Base", kind: "seam" },
+            { nodeId: "drop", title: "Drop", kind: "lane", dependsOn: ["base"] },
+            { nodeId: "gate", title: "Gate", kind: "build", dependsOn: ["drop"] },
+          ],
+        });
+        expect(init.isFailure).toBe(false);
+        const initRes = init.result as PlanToolResult;
+        const planId = initRes.planId!;
+        const planRev = initRes.planRevision!;
+
+        const topLevelErr = yield* invokePlan(ROOT, {
+          action: "plan_mutate",
+          planId,
+          expectedRevision: planRev,
+          nodeId: "base",
+          title: "Should Fail",
+          ops: [{ op: "update", nodeId: "base", notes: "hi" }],
+        });
+        expect(topLevelErr.isFailure).toBe(true);
+        expect((topLevelErr.result as OrchestratorMcpFailure).message).toContain(
+          "top-level node fields",
+        );
+
+        const missingRev = yield* invokePlan(ROOT, {
+          action: "plan_mutate",
+          planId,
+          ops: [{ op: "update", nodeId: "base", notes: "hi" }],
+        });
+        expect(missingRev.isFailure).toBe(true);
+        expect((missingRev.result as OrchestratorMcpFailure).message).toContain(
+          "expectedRevision (planRevision)",
+        );
+
+        const missingOps = yield* invokePlan(ROOT, {
+          action: "plan_mutate",
+          planId,
+          expectedRevision: planRev,
+        });
+        expect(missingOps.isFailure).toBe(true);
+        expect((missingOps.result as OrchestratorMcpFailure).message).toContain("requires ops");
+
+        const leadRefused = yield* invokePlan(LEAD, {
+          action: "plan_mutate",
+          planId,
+          expectedRevision: planRev,
+          ops: [{ op: "update", nodeId: "base", notes: "nope" }],
+        });
+        expect(leadRefused.isFailure).toBe(true);
+        expect((leadRefused.result as OrchestratorMcpFailure).message).toContain(
+          "Only the orchestration root can run plan_mutate",
+        );
+
+        const mutated = yield* invokePlan(ROOT, {
+          action: "plan_mutate",
+          planId,
+          expectedRevision: planRev,
+          ops: [
+            {
+              op: "add",
+              node: {
+                nodeId: "p1",
+                title: "P1",
+                kind: "build",
+                dependsOn: ["base"],
+                exclusiveResource: "gpu",
+              },
+            },
+            {
+              op: "add",
+              node: {
+                nodeId: "p2",
+                title: "P2",
+                kind: "build",
+                dependsOn: ["base"],
+                exclusiveResource: "gpu",
+              },
+            },
+            { op: "update", nodeId: "gate", dependsOn: ["p1", "p2"] },
+            { op: "remove", nodeId: "drop" },
+          ],
+        });
+        expect(mutated.isFailure).toBe(false);
+        const mutRes = mutated.result as PlanToolResult;
+        expect(mutRes.planRevision).toBe(planRev + 1);
+        expect(mutRes.nodes?.map((n) => n.nodeId)).toEqual(["p1", "p2", "gate"]);
+        expect(mutRes.removedNodeIds).toEqual(["drop"]);
+        expect(mutRes.nodes?.find((n) => n.nodeId === "p1")?.exclusiveResource).toBe("gpu");
+
+        const nullAddRes = yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "bad-null",
+          title: "Bad",
+          kind: "build",
+          exclusiveResource: null,
+        });
+        expect(nullAddRes.isFailure).toBe(true);
+        expect((nullAddRes.result as OrchestratorMcpFailure).message).toContain(
+          "exclusiveResource cannot be null",
+        );
+
+        const addedRes = yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "r1",
+          title: "R1",
+          kind: "review",
+          reviewSlot: "code",
+          exclusiveResource: "gpu-aux",
+        });
+        expect(addedRes.isFailure).toBe(false);
+        expect((addedRes.result as PlanToolResult).node?.exclusiveResource).toBe("gpu-aux");
+
+        const clearedRes = yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "r1",
+          exclusiveResource: null,
+        });
+        expect(clearedRes.isFailure).toBe(false);
+        expect((clearedRes.result as PlanToolResult).node?.exclusiveResource).toBeNull();
+
+        yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "r2",
+          title: "R2",
+          kind: "review",
+          reviewSlot: "code",
+        });
+        yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "base",
+          status: "done",
+        });
+        yield* approvePlanForTest(ROOT, planId);
+        const bindP1 = yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "p1",
+          status: "running",
+          threadId: CHILD,
+        });
+        expect(bindP1.isFailure).toBe(false);
+        const bindR1 = yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "r1",
+          status: "running",
+          threadId: child2,
+        });
+        expect(bindR1.isFailure).toBe(false);
+
+        const readyCall = yield* invokePlan(ROOT, { action: "plan_ready", planId });
+        expect(readyCall.isFailure).toBe(false);
+        const readyRes = readyCall.result as PlanToolResult;
+        expect(readyRes.ready?.map((n) => n.nodeId)).toEqual([]);
+        expect(readyRes.held).toEqual([
+          { nodeId: "p2", heldBy: "p1", reason: "resource", key: "gpu" },
+          { nodeId: "r2", heldBy: "r1", reason: "slot", key: "code" },
+        ]);
+        expect(readyRes.counts?.ready).toBe(0);
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
 });

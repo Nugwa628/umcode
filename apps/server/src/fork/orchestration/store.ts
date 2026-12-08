@@ -19,6 +19,7 @@ import {
   makePlanQueries,
   PLAN_DECISION_PREREQ_MIGRATION,
   PLAN_DECISIONS_V16_MIGRATION,
+  PLAN_EXCLUSIVE_RESOURCE_MIGRATION,
   PLAN_MIGRATION,
   PLAN_NODES_V15_MIGRATION,
   PLAN_REVIEW_MIGRATION,
@@ -957,6 +958,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [16, PLAN_DECISIONS_V16_MIGRATION],
   [17, FANOUT_ROLES_MIGRATION],
   [18, FANOUT_PARTS_MIGRATION],
+  [19, PLAN_EXCLUSIVE_RESOURCE_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -2886,7 +2888,14 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     );
 
   const todos = makeTodoQueries({ sql, now, bump, query, toOutbox });
-  const plans = makePlanQueries({ sql, now, query });
+  const plans = makePlanQueries({
+    sql,
+    now,
+    query,
+    guard,
+    makeError: (message, cause) =>
+      new OrchStoreError({ message, ...(cause === undefined ? {} : { cause }) }),
+  });
   const abandonPendingPlanDecisionOutbox: OrchStore["Service"]["abandonPendingPlanDecisionOutbox"] =
     (planId, reason, decisionId) => plans.abandonDecisionOutbox(planId, reason, decisionId);
 

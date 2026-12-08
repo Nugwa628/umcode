@@ -166,17 +166,17 @@ const proxyLine = (policy?: AgentPolicy) => {
   return prompt.slice(start, prompt.indexOf("\n", start));
 };
 
-// sha256 and byte length of each section on main (5803e48ca5) plus the Umcode plain-Markdown thread link rule, without and with nativeSubagents.
+// sha256 and byte length of each section on main (5803e48ca5) plus the Umcode thread link, process-lifetime and `threadId` wording, without and with nativeSubagents.
 const MAIN_SECTIONS: Array<[number, string]> = [
-  [1197, "44b89045ef7b3a961f05077ef3764896e264d56cea607e4cd21bbd23e4d5302e"],
-  [1801, "3e47d509c80af9614bd25b850ebab8c3f1af2d58e8f1763bb1618f204a8e59ce"],
+  [1226, "805b2ab1e9f83c47e79359fcdeef7c83ecef33254314019ef5fe08a7d52d39ba"],
+  [2153, "3052f7a853e9a99592836a47b312595338f625da80919d53a76ebb445794a6ac"],
   [867, "ac7bb65afd9126b9de59b27c3cf4643f702f3b0cbe65b99af149014fe6ec7597"],
 ];
 const MAIN_NATIVE_FIRST: [number, string] = [
-  1508,
-  "30987e5b81dd7b078848180c7e80c439a03c6ef7eb03c12410fcc6142a28b478",
+  1537,
+  "9c045da56d3d607613fa3e0f09f51f0487884c212358be51f15947bf5b371a61",
 ];
-const MAIN_FULL = "2455c54995d0d4e873e527f802ed8ef048881430c79017dd72ad13125979a2c5";
+const MAIN_FULL = "9c34ab38f225ee27a607c81dcd51ca3af3a58b4e0afa6b20db42d34aaaa64626";
 const MAIN_PROXY =
   "Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.";
 
@@ -224,6 +224,21 @@ describe("T3 orchestration instructions by agent policy", () => {
   it("tells every tier to paste thread links as plain Markdown, never in backticks", () => {
     for (const policy of [undefined, ...Object.values(TIERS), FANOUT]) {
       assert.include(textOf(policy), "never wrap it in backticks");
+    }
+  });
+
+  it("tells every tier a server restart stops its processes and not to escape with systemd-run", () => {
+    const planReviewer = makeAgentPolicy({ ...policyFor("worker", 1), planReviewer: true });
+    for (const policy of [undefined, ...Object.values(TIERS), FANOUT, planReviewer]) {
+      const sections = sectionsOf(policy).filter((section) =>
+        section.includes("A T3 Code server restart or update stops every process you started"),
+      );
+      assert.lengthOf(sections, 1);
+      assert.include(
+        sections[0],
+        "Never escape that with systemd-run, tmux, screen or a user service: the process leaks and runs in the desktop session. Make long runs resumable (write progress and output to files) and restart them after a resume.",
+      );
+      assert.isBelow(bytes(sections[0]!), 4000);
     }
   });
 
@@ -334,7 +349,7 @@ describe("T3 orchestration instructions by agent policy", () => {
       "Native subagent and Workflow tools are off",
       "Message your own agents only with `t3_orch_send`: prefer your direct children",
       "`t3_thread_send` is only for threads outside your tree",
-      "with `t3_orch_send` on its `childThreadId`",
+      "with `t3_orch_send` `threadId` set to the delegate result's `childThreadId`",
       "`freshReview` with a `reason`",
       "`task_cancel`",
       "end your turn while delegates run",
@@ -374,7 +389,7 @@ describe("T3 orchestration instructions by agent policy", () => {
         "Never hand a whole feature to one implementer",
         "`t3_orch_delegate`",
         "Message your own agents only with `t3_orch_send`, preferably your direct children",
-        "with `t3_orch_send` on its `childThreadId`",
+        "with `t3_orch_send` `threadId` set to the delegate result's `childThreadId`",
         "`t3_orch_question answer`",
         "`t3_orch_question escalate`",
         "`t3_orch_ask_parent`",

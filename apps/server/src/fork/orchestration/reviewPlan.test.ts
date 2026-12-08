@@ -837,7 +837,9 @@ describe("review slots and cross-node reviewer reuse", () => {
         const failure = yield* Effect.flip(
           launchNode("rv-b", recorder(seen, FRESH, "task-fresh"), over),
         );
-        expect(failure.message).toContain("slot rev-a is busy on node rv-a");
+        expect(failure.message).toContain(
+          'Node "rv-b" waits on review slot "rev-a" held by running node "rv-a"',
+        );
         expect(failure.message).toContain(REV);
       }
       expect(seen).toHaveLength(1);

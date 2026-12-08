@@ -1,5 +1,6 @@
 import { NODE_HEIGHT, NODE_WIDTH } from "../workflows/flow";
 import {
+  findExclusiveHolder,
   PLAN_LIMITS,
   type PlanNodeId,
   type PlanNodeKind,
@@ -77,15 +78,11 @@ export function planNodeTone(
   }
 }
 
-/** Pending, non-decision nodes whose direct and decision-transitive prerequisites are done, whose review slot is free and that have launches left. */
+/** Pending, non-decision nodes whose direct and decision-transitive prerequisites are done, whose review slot and exclusive resource are free and that have launches left. */
 export function readyPlanNodeIds(plan: PlanView): ReadonlySet<PlanNodeId> {
   const nodeById = new Map<PlanNodeId, PlanNodeView>();
   const depsById = new Map<PlanNodeId, Array<PlanNodeId>>();
-  const busySlots = new Set<string>();
-  for (const node of plan.nodes) {
-    nodeById.set(node.nodeId, node);
-    if (node.status === "running" && node.reviewSlot != null) busySlots.add(node.reviewSlot);
-  }
+  for (const node of plan.nodes) nodeById.set(node.nodeId, node);
   for (const edge of plan.edges) {
     if (!nodeById.has(edge.dependsOn)) continue;
     const list = depsById.get(edge.nodeId);
@@ -115,9 +112,7 @@ export function readyPlanNodeIds(plan: PlanView): ReadonlySet<PlanNodeId> {
     if (node.status !== "pending" || node.kind === "decision") continue;
     if (hasIncompletePrereq(node.nodeId)) continue;
     if (node.launchCount >= PLAN_LIMITS.maxLaunchesPerNode) continue;
-    if (node.kind === "review" && node.reviewSlot != null && busySlots.has(node.reviewSlot)) {
-      continue;
-    }
+    if (findExclusiveHolder(plan.nodes, node) !== null) continue;
     ready.add(node.nodeId);
   }
   return ready;
@@ -146,7 +141,7 @@ export function planStatusLabel(node: PlanNodeView, ready: boolean): string {
 }
 
 export interface PlanCardChip {
-  readonly key: "findings" | "slot" | "files";
+  readonly key: "findings" | "slot" | "resource" | "files";
   readonly text: string;
   readonly width: number;
 }
@@ -171,6 +166,13 @@ export function planCardChips(
   if (node.reviewSlot !== undefined && node.reviewSlot !== null) {
     const slot = node.reviewSlot.length > 10 ? `${node.reviewSlot.slice(0, 9)}…` : node.reviewSlot;
     candidates.push({ key: "slot", text: `slot ${slot}` });
+  }
+  if (node.exclusiveResource) {
+    const resource =
+      node.exclusiveResource.length > 10
+        ? `${node.exclusiveResource.slice(0, 9)}…`
+        : node.exclusiveResource;
+    candidates.push({ key: "resource", text: `res ${resource}` });
   }
   if (node.ownedFiles.length > 0)
     candidates.push({ key: "files", text: `${node.ownedFiles.length}f` });

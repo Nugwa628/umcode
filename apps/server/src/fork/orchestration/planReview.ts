@@ -271,6 +271,7 @@ const fullNodesOf = (snap: PlanSnapshot) => {
     doneVia: node.doneVia,
     attestedSha: node.attestedSha,
     reviewSlot: node.reviewSlot,
+    exclusiveResource: node.exclusiveResource,
     sortKey: node.sortKey,
   }));
 };

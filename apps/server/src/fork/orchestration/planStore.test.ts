@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { SqlError } from "effect/sql/SqlError";
 
 import { delegateRequestKey } from "./admission.ts";
 import {
@@ -17,9 +18,10 @@ import {
   V14_TO_V13_STATEMENTS,
   V15_TO_V14_STATEMENTS,
   V17_TO_V16_STATEMENTS,
+  V19_TO_V18_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { planDelegateNamespace } from "./plan.ts";
-import { parsePlanBatchDecisions } from "./planStore.ts";
+import { parsePlanBatchDecisions, type ShapeWrite } from "./planStore.ts";
 import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
 import {
   KNOWN_VERSION,
@@ -3642,5 +3644,409 @@ it.effect(
       expect(yield* store.getOutbox(otherPlanBatch.commandId)).toMatchObject({
         state: "pending",
       });
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "migrates a populated v18 file to v19 adding exclusive_resource, IX-resource, T-N18, and updated T-N8",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* store.putMode("root-v19-act", { enabled: true, source: "owner" }, null);
+        yield* store.putMode("root-v19-arch", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_v19_act",
+          rootThreadId: "root-v19-act",
+          title: "Active v18 Plan",
+          createdBy: "root-v19-act",
+          nodes: [
+            { nodeId: "n-pend", title: "Pending", kind: "lane" },
+            { nodeId: "n-done", title: "Done", kind: "build" },
+          ],
+        });
+        yield* store.plans.transitionNodeStatus("plan_v19_act", "n-done", {
+          status: "done",
+          doneVia: "direct",
+        });
+        yield* store.plans.addDecision("plan_v19_act", {
+          nodeId: "dec-1",
+          title: "Decision 1",
+          question: "Proceed?",
+          createdBy: "root-v19-act",
+        });
+        yield* store.plans.init({
+          planId: "plan_v19_arch",
+          rootThreadId: "root-v19-arch",
+          title: "Archived v18 Plan",
+          createdBy: "root-v19-arch",
+          nodes: [{ nodeId: "a-pend", title: "Archived Pending", kind: "build" }],
+        });
+        yield* store.plans.archive("plan_v19_arch", "owner_archive");
+      }).pipe(Effect.provide(layerFile(filename)));
+
+      const v18Db = new NodeSqlite.DatabaseSync(filename);
+      try {
+        v18Db.exec("PRAGMA foreign_keys = OFF;");
+        for (const statement of V19_TO_V18_STATEMENTS) v18Db.exec(statement);
+        v18Db.exec("PRAGMA foreign_keys = ON;");
+        expect(
+          (v18Db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+        ).toBe(18);
+        const cols = (
+          v18Db.prepare("PRAGMA table_info(fork_orch_plan_nodes)").all() as Array<{ name: string }>
+        ).map((col) => col.name);
+        expect(cols).not.toContain("exclusive_resource");
+      } finally {
+        v18Db.close();
+      }
+
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const pend = yield* store.plans.getNode("plan_v19_act", "n-pend");
+        expect(pend?.exclusiveResource).toBeNull();
+        const updated = yield* store.plans.updateNode("plan_v19_act", "n-pend", {
+          exclusiveResource: "gpu-0",
+        });
+        expect(updated?.exclusiveResource).toBe("gpu-0");
+        const view = yield* store.plans.getPlanView("root-v19-act");
+        const decoded = yield* decodePlanView(view);
+        expect(decoded.nodes.find((n) => n.nodeId === "n-pend")?.exclusiveResource).toBe("gpu-0");
+        expect(decoded.nodes.find((n) => n.nodeId === "n-done")?.exclusiveResource).toBeNull();
+      }).pipe(Effect.provide(layerFile(filename)));
+
+      const postDb = new NodeSqlite.DatabaseSync(filename);
+      try {
+        postDb.exec("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;");
+        expect(
+          (postDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+        ).toBe(KNOWN_VERSION);
+        expect(postDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expectSqlFailure(
+          postDb,
+          nodeSql("plan_v19_act", "n-done", "exclusive_resource = 'gpu-0'"),
+          "T-N8",
+        );
+        expectSqlFailure(
+          postDb,
+          nodeSql("plan_v19_act", "dec-1", "exclusive_resource = 'gpu-0'"),
+          "T-N18",
+        );
+        expectSqlFailure(
+          postDb,
+          nodeSql("plan_v19_arch", "a-pend", "exclusive_resource = 'gpu-0'"),
+          "T-C1",
+        );
+      } finally {
+        postDb.close();
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "enforces exclusive_resource CHECK, per-plan running uniqueness, T-N18 on decisions, T-N8 on done nodes, and structural revision bumps",
+  () =>
+    withRawFile((_filename, store, db) =>
+      Effect.gen(function* () {
+        yield* store.putMode("root-res-a", { enabled: true, source: "owner" }, null);
+        yield* store.putMode("root-res-b", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_res_a",
+          rootThreadId: "root-res-a",
+          title: "Resources A",
+          createdBy: "root-res-a",
+          nodes: [
+            { nodeId: "n-seam", title: "Seam", kind: "seam", exclusiveResource: "gpu" },
+            { nodeId: "n-lane", title: "Lane", kind: "lane", exclusiveResource: "gpu" },
+            { nodeId: "n-build", title: "Build", kind: "build", exclusiveResource: "db" },
+            {
+              nodeId: "n-rev",
+              title: "Review",
+              kind: "review",
+              reviewSlot: "rev-a",
+              exclusiveResource: "gpu",
+            },
+          ],
+        });
+        yield* store.plans.init({
+          planId: "plan_res_b",
+          rootThreadId: "root-res-b",
+          title: "Resources B",
+          createdBy: "root-res-b",
+          nodes: [{ nodeId: "b-lane", title: "Other GPU", kind: "lane", exclusiveResource: "gpu" }],
+        });
+        yield* store.plans.addDecision("plan_res_a", {
+          nodeId: "dec-res",
+          title: "Dec",
+          question: "Ship?",
+          createdBy: "root-res-a",
+        });
+
+        expect((yield* store.plans.getNode("plan_res_a", "n-seam"))?.exclusiveResource).toBe("gpu");
+        expect((yield* store.plans.getNode("plan_res_a", "n-rev"))?.exclusiveResource).toBe("gpu");
+
+        // CHECK rejects empty, uppercase, spaces, and >48 chars.
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-build", "exclusive_resource = ''"),
+          "CHECK constraint",
+        );
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-build", "exclusive_resource = 'GPU'"),
+          "CHECK constraint",
+        );
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-build", "exclusive_resource = 'gpu 1'"),
+          "CHECK constraint",
+        );
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-build", `exclusive_resource = '${"r".repeat(49)}'`),
+          "CHECK constraint",
+        );
+
+        // T-N18 rejects exclusive_resource on decision nodes (insert and update).
+        expectSqlFailure(
+          db,
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, exclusive_resource, sort_key, revision, created_at, updated_at)
+          VALUES ('plan_res_a', 'dec-bad', 'Bad', 'decision', 'pending', 'gpu', 9, 1, 'x', 'x')`,
+          "T-N18",
+        );
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "dec-res", "exclusive_resource = 'gpu'"),
+          "T-N18",
+        );
+        const badDecAdd = yield* Effect.flip(
+          store.plans.addNode("plan_res_a", {
+            nodeId: "dec-bad-2",
+            title: "Bad 2",
+            kind: "decision",
+            exclusiveResource: "gpu",
+          }),
+        );
+        expect(badDecAdd._tag).toBe("OrchStoreError");
+        const badDecUpd = yield* Effect.flip(
+          store.plans.updateNode("plan_res_a", "dec-res", { exclusiveResource: "gpu" }),
+        );
+        expect(badDecUpd._tag).toBe("OrchStoreError");
+
+        // Changing exclusiveResource via updateNode is structural.
+        const beforePatch = (yield* store.plans.get("plan_res_a"))!;
+        const patched = yield* store.plans.updateNode("plan_res_a", "n-build", {
+          exclusiveResource: "cache:1",
+        });
+        expect(patched?.exclusiveResource).toBe("cache:1");
+        const afterPatch = (yield* store.plans.get("plan_res_a"))!;
+        expect(afterPatch.structuralRevision).toBe(beforePatch.structuralRevision + 1);
+        const cleared = yield* store.plans.updateNode("plan_res_a", "n-build", {
+          exclusiveResource: null,
+        });
+        expect(cleared?.exclusiveResource).toBeNull();
+        expect((yield* store.plans.get("plan_res_a"))!.structuralRevision).toBe(
+          afterPatch.structuralRevision + 1,
+        );
+
+        // Partial unique index enforces one running holder per plan, while another plan is independent.
+        yield* store.plans.claimNode("plan_res_a", "n-seam", claimInput("la_res_1"));
+        yield* store.plans.claimNode("plan_res_b", "b-lane", claimInput("la_res_b"));
+        expectSqlFailure(
+          db,
+          rawRunning("plan_res_a", "n-lane", "la_res_2"),
+          "UNIQUE constraint failed",
+        );
+        const raced = yield* Effect.flip(
+          store.plans.claimNode("plan_res_a", "n-lane", claimInput("la_res_2")),
+        );
+        expect(raced._tag).toBe("OrchStoreError");
+
+        // Completing the holder releases the resource for the next node; T-N8 freezes exclusive_resource on done.
+        yield* store.plans.transitionNodeStatus("plan_res_a", "n-seam", {
+          status: "done",
+          doneVia: "report",
+        });
+        expectSqlFailure(db, nodeSql("plan_res_a", "n-seam", "exclusive_resource = NULL"), "T-N8");
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-seam", "exclusive_resource = 'other'"),
+          "T-N8",
+        );
+        const doneNotes = yield* store.plans.updateNode("plan_res_a", "n-seam", {
+          notes: "still editable",
+        });
+        expect(doneNotes?.exclusiveResource).toBe("gpu");
+
+        const secondClaimed = yield* store.plans.claimNode(
+          "plan_res_a",
+          "n-lane",
+          claimInput("la_res_3"),
+        );
+        expect(secondClaimed?.status).toBe("running");
+      }),
+    ),
+);
+
+it.effect(
+  "applyShape executes ordered writes atomically with a single revision bump (structural vs non-structural) and prefixes trigger errors",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-shape", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_shape",
+        rootThreadId: "root-shape",
+        title: "Shape Plan",
+        createdBy: "root-shape",
+        nodes: [
+          { nodeId: "keep", title: "Keep", kind: "lane", notes: "v0" },
+          { nodeId: "gate", title: "Gate", kind: "build" },
+          { nodeId: "drop", title: "Drop", kind: "lane" },
+        ],
+        edges: [{ nodeId: "gate", dependsOn: "drop" }],
+      });
+      yield* store.plans.addDecision("plan_shape", {
+        nodeId: "dec-s",
+        title: "Dec",
+        question: "Go?",
+        createdBy: "root-shape",
+      });
+
+      const approve = () =>
+        Effect.gen(function* () {
+          const plan = (yield* store.plans.get("plan_shape"))!;
+          yield* store.plans.transitionReview("plan_shape", {
+            from: ["unreviewed", "in_review", "approved", "owner_approved"],
+            generation: plan.reviewGeneration,
+            structuralRevision: plan.structuralRevision,
+            to: "owner_approved",
+            reason: null,
+            note: null,
+            reviewedAt: "now",
+          });
+        });
+
+      // Empty writes are a no-op.
+      const beforeEmpty = (yield* store.plans.get("plan_shape"))!;
+      yield* store.plans.applyShape("plan_shape", { writes: [], structural: false });
+      expect((yield* store.plans.get("plan_shape"))!.revision).toBe(beforeEmpty.revision);
+
+      // Non-structural batch bumps plan.revision once, keeps structuralRevision & approval intact.
+      yield* approve();
+      const beforeNonStruct = (yield* store.plans.get("plan_shape"))!;
+      const keepBefore = (yield* store.plans.getNode("plan_shape", "keep"))!;
+      const gateBefore = (yield* store.plans.getNode("plan_shape", "gate"))!;
+      yield* store.plans.applyShape("plan_shape", {
+        structural: false,
+        writes: [
+          { kind: "patchNode", nodeId: "keep", patch: { notes: "note 1" }, opIndex: 0 },
+          { kind: "patchNode", nodeId: "gate", patch: { notes: "note 2" }, opIndex: 1 },
+        ],
+      });
+      const afterNonStruct = (yield* store.plans.get("plan_shape"))!;
+      expect(afterNonStruct.revision).toBe(beforeNonStruct.revision + 1);
+      expect(afterNonStruct.structuralRevision).toBe(beforeNonStruct.structuralRevision);
+      expect(afterNonStruct.reviewState).toBe("owner_approved");
+      expect(afterNonStruct.reviewGeneration).toBe(beforeNonStruct.reviewGeneration);
+      expect(yield* store.plans.getNode("plan_shape", "keep")).toMatchObject({
+        notes: "note 1",
+        revision: keepBefore.revision + 1,
+      });
+      expect(yield* store.plans.getNode("plan_shape", "gate")).toMatchObject({
+        notes: "note 2",
+        revision: gateBefore.revision + 1,
+      });
+
+      // Structural batch of 4 writes bumps revision, structuralRevision, and reviewGeneration each by 1.
+      const beforeStruct = afterNonStruct;
+      const writes: ReadonlyArray<ShapeWrite> = [
+        {
+          kind: "insertNode",
+          input: { nodeId: "p1", title: "P1", kind: "lane", exclusiveResource: "gpu" },
+          deps: ["keep"],
+          opIndex: 0,
+          opPrefix: 'ops[0] add "p1"',
+        },
+        {
+          kind: "insertNode",
+          input: { nodeId: "p2", title: "P2", kind: "lane" },
+          deps: ["p1"],
+          opIndex: 1,
+          opPrefix: 'ops[1] add "p2"',
+        },
+        {
+          kind: "patchNode",
+          nodeId: "gate",
+          patch: { title: "Gate Updated", exclusiveResource: "gpu" },
+          deps: ["p1", "p2"],
+          opIndex: 2,
+          opPrefix: 'ops[2] update "gate"',
+        },
+        {
+          kind: "removeNode",
+          nodeId: "drop",
+          opIndex: 3,
+          opPrefix: 'ops[3] remove "drop"',
+        },
+      ];
+      yield* store.plans.applyShape("plan_shape", { writes, structural: true });
+      const afterStruct = (yield* store.plans.get("plan_shape"))!;
+      expect(afterStruct.revision).toBe(beforeStruct.revision + 1);
+      expect(afterStruct.structuralRevision).toBe(beforeStruct.structuralRevision + 1);
+      expect(afterStruct.reviewState).toBe("unreviewed");
+      expect(afterStruct.reviewGeneration).toBe(beforeStruct.reviewGeneration + 1);
+      expect(afterStruct.reviewReason).toBe("changed");
+      const snapAfter = (yield* store.plans.getSnapshot("plan_shape"))!;
+      expect(snapAfter.nodes.map((n) => n.nodeId)).toEqual(["keep", "gate", "dec-s", "p1", "p2"]);
+      expect(snapAfter.nodes.find((n) => n.nodeId === "gate")).toMatchObject({
+        title: "Gate Updated",
+        exclusiveResource: "gpu",
+        revision: gateBefore.revision + 2,
+      });
+      expect(snapAfter.edges).toEqual([
+        { planId: "plan_shape", nodeId: "gate", dependsOn: "p1" },
+        { planId: "plan_shape", nodeId: "gate", dependsOn: "p2" },
+        { planId: "plan_shape", nodeId: "p1", dependsOn: "keep" },
+        { planId: "plan_shape", nodeId: "p2", dependsOn: "p1" },
+      ]);
+
+      // Trigger abort at op 2 rolls back ops 0 and 1 and prefixes error message with opPrefix while preserving cause.
+      const beforeAbortSnap = (yield* store.plans.getSnapshot("plan_shape"))!;
+      const aborted = yield* Effect.flip(
+        store.plans.applyShape("plan_shape", {
+          structural: true,
+          writes: [
+            {
+              kind: "insertNode",
+              input: { nodeId: "ephemeral", title: "Temp", kind: "lane" },
+              deps: ["p2"],
+              opIndex: 0,
+              opPrefix: 'ops[0] add "ephemeral"',
+            },
+            {
+              kind: "patchNode",
+              nodeId: "keep",
+              patch: { title: "Should Roll Back" },
+              opIndex: 1,
+              opPrefix: 'ops[1] update "keep"',
+            },
+            {
+              kind: "patchNode",
+              nodeId: "dec-s",
+              patch: { exclusiveResource: "gpu" },
+              opIndex: 2,
+              opPrefix: 'ops[2] update "dec-s"',
+            },
+          ],
+        }),
+      );
+      expect(aborted).toBeInstanceOf(OrchStoreError);
+      expect(aborted.message).toMatch(/^ops\[2\] update "dec-s": /);
+      expect(aborted.cause).toBeInstanceOf(SqlError);
+      expect(String((aborted.cause as SqlError).reason.cause)).toContain("T-N18");
+      const afterAbortSnap = (yield* store.plans.getSnapshot("plan_shape"))!;
+      expect(afterAbortSnap).toEqual(beforeAbortSnap);
     }).pipe(Effect.provide(layerMemory)),
 );

@@ -551,7 +551,53 @@ describe("planGate budget, performance, and readySet", () => {
     const closed = readySet(nodes, edges, corruptedGate);
     expect(closed.dpCellsUsed).toBe(0);
     expect(closed.ready).toEqual(["next-b"]);
-    expect(closed.withheld).toEqual([{ nodeId: "next-a", runningNodeId: "run" }]);
+    expect(closed.withheld).toEqual([{ nodeId: "next-a", runningNodeId: "run", reason: "files" }]);
+  });
+
+  it("withholds a pending node whose exclusiveResource is held by a running node", () => {
+    const nodes: GateNodeInput[] = [
+      makeNode("p4", { status: "running", exclusiveResource: "gpu", sortKey: 1 }),
+      makeNode("p5", { exclusiveResource: "gpu", sortKey: 2 }),
+      makeNode("p6", { sortKey: 3 }),
+    ];
+    const result = readySet(nodes, [], validatePlanGate1(nodes, []));
+    expect(result.ready).toEqual(["p6"]);
+    expect(result.withheld).toEqual([
+      { nodeId: "p5", runningNodeId: "p4", reason: "resource", key: "gpu" },
+    ]);
+  });
+
+  it("withholds a pending review whose reviewSlot is held by a running review", () => {
+    const nodes: GateNodeInput[] = [
+      makeNode("r1", { kind: "review", status: "running", reviewSlot: "main", sortKey: 1 }),
+      makeNode("r2", { kind: "review", reviewSlot: "main", sortKey: 2 }),
+      makeNode("r3", { kind: "review", reviewSlot: "other", sortKey: 3 }),
+    ];
+    const result = readySet(nodes, [], validatePlanGate1(nodes, []));
+    expect(result.ready).toEqual(["r3"]);
+    expect(result.withheld).toEqual([
+      { nodeId: "r2", runningNodeId: "r1", reason: "slot", key: "main" },
+    ]);
+  });
+
+  it("keeps nodes with different exclusiveResource tokens ready together", () => {
+    const nodes: GateNodeInput[] = [
+      makeNode("a", { exclusiveResource: "gpu", sortKey: 1 }),
+      makeNode("b", { exclusiveResource: "db", sortKey: 2 }),
+    ];
+    const result = readySet(nodes, [], validatePlanGate1(nodes, []));
+    expect(result.ready).toEqual(["a", "b"]);
+    expect(result.withheld).toEqual([]);
+  });
+
+  it("releases a resource-held node once the holder is done", () => {
+    const nodes: GateNodeInput[] = [
+      makeNode("p4", { status: "done", exclusiveResource: "gpu", sortKey: 1 }),
+      makeNode("p5", { exclusiveResource: "gpu", sortKey: 2 }),
+    ];
+    const result = readySet(nodes, [], validatePlanGate1(nodes, []));
+    expect(result.ready).toEqual(["p5"]);
+    expect(result.withheld).toEqual([]);
   });
 
   it("gates downstream nodes on transitive prerequisites behind resolved decision nodes", () => {

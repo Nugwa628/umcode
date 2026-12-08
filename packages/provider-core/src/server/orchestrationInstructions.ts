@@ -12,7 +12,7 @@ const fanoutBullet = (workerPart: string): string =>
   `- You are a fan-out: send each mechanical lane to your worker part \`${workerPart}\`, \`implementer\` only for a lane that needs a per-site decision, never another fan-out. Launch the whole wave in one turn and end it: results reach you together in one wake; a child's question still wakes you at once.`;
 
 const REVIEW_ROUNDS =
-  "- Review rounds: send a re-check of the same work to the reviewer that reviewed it with `t3_orch_send` on its `childThreadId` (fixes, new head SHA, which finding each fix answers; ask it to verify each finding and review the new diff). Start a new reviewer only for a different `subject` or `freshReview` with a `reason`. Fix small review findings yourself; start no delegate for them.";
+  "- Review rounds: send a re-check of the same work to the reviewer that reviewed it with `t3_orch_send` `threadId` set to the delegate result's `childThreadId` (fixes, new head SHA, which finding each fix answers; ask it to verify each finding and review the new diff). Start a new reviewer only for a different `subject` or `freshReview` with a `reason`. Fix small review findings yourself; start no delegate for them.";
 
 const RESULTS_ARRIVE =
   "- Results arrive as notes that wake you, so end your turn while delegates run: never wait or poll (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras and start no replacement.";
@@ -63,11 +63,15 @@ const policyBullets = (policy: AgentPolicy): ReadonlyArray<string> =>
 const REQUEST_SECRET_BULLET =
   '- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p \'\' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument.';
 
+const PROCESS_LIFETIME_BULLET =
+  "- A T3 Code server restart or update stops every process you started, background jobs, nohup and setsid included, then resumes your turn. Never escape that with systemd-run, tmux, screen or a user service: the process leaks and runs in the desktop session. Make long runs resumable (write progress and output to files) and restart them after a resume.";
+
 const memberToolBullets = (policy: AgentPolicy): string =>
   [
     "- Given a thread id, `t3_thread_read` it before you answer about it.",
     "- In your reply, paste a thread's `link` verbatim as plain Markdown (never wrap it in backticks, and never write a plain title or bare id).",
     ...(policy.canAskUser ? [REQUEST_SECRET_BULLET] : []),
+    PROCESS_LIFETIME_BULLET,
     "- T3 tools may load late. Try the name once before you call it absent.",
   ].join("\n");
 
@@ -83,6 +87,7 @@ const FULL_TOOLS_SECTION = `- \`t3_thread_launch\` and \`create_threads\` make n
 - In your reply, paste a thread's \`link\` verbatim as plain Markdown (never wrap it in backticks, and never write a plain title or bare id).
 - A login, token, PIN, pairing code or sudo password only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have. Sudo: if \`sudo -n <cmd>\` needs a password, use \`delivery: "file"\` and run \`sudo -S -p '' <cmd> < "$file"\`; the password takes stdin, so give other input as a file argument. Asked only to schedule: \`schedule_task\` without running its prompt.
 - Adding or changing an MCP server for T3 Code's agents: \`t3_mcp_server_update\`, never settings.json.
+${PROCESS_LIFETIME_BULLET}
 - T3 tools may load late. Try the name once before you call it absent.`;
 
 const toolsSection = (policy: AgentPolicy | null | undefined): string =>
@@ -106,7 +111,7 @@ ${
       } Workflow only when asked.
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
 - Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`t3_thread_send\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.
-- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
+- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` with the delegate's \`childThreadId\` as \`threadId\`.
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to.`
 }`,
   toolsSection(options.agentPolicy),

@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 /** @public */
 export const PLAN_API_VERSION = 1;
@@ -73,6 +74,7 @@ export const PLAN_LIMITS = {
   maxWorkspacePath: 1024,
   maxReviewNote: 1000,
   maxPlanFullPageBytes: 1536 * 1024,
+  maxMutateOps: 64,
 } as const;
 
 /** @public */
@@ -175,6 +177,12 @@ const PLAN_REVIEW_SLOT_PATTERN = /^[a-z0-9._:-]{1,48}$/;
 export const PlanReviewSlot = Schema.String.check(Schema.isPattern(PLAN_REVIEW_SLOT_PATTERN));
 export type PlanReviewSlot = typeof PlanReviewSlot.Type;
 
+const PLAN_EXCLUSIVE_RESOURCE_PATTERN = /^[a-z0-9._:-]{1,48}$/;
+export const PlanExclusiveResource = Schema.String.check(
+  Schema.isPattern(PLAN_EXCLUSIVE_RESOURCE_PATTERN),
+);
+export type PlanExclusiveResource = typeof PlanExclusiveResource.Type;
+
 export const PlanFindingSeverity = Schema.Literals(["P0", "P1", "P2", "info"]);
 export type PlanFindingSeverity = typeof PlanFindingSeverity.Type;
 
@@ -261,6 +269,7 @@ export const PlanToolAction = Schema.Literals([
   "plan_add_node",
   "plan_update_node",
   "plan_remove_node",
+  "plan_mutate",
   "plan_policy",
   "plan_tree",
   "plan_ready",
@@ -358,8 +367,59 @@ export const NodeInput = Schema.Struct({
   status: Schema.optionalKey(Schema.Literals(["pending", "done"])),
   attestedSha: Schema.optionalKey(PlanCommitSha),
   reviewSlot: Schema.optionalKey(PlanReviewSlot),
+  exclusiveResource: Schema.optionalKey(PlanExclusiveResource),
 });
 export type NodeInput = typeof NodeInput.Type;
+
+const ShapePatchFields = {
+  title: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxNodeTitle)),
+  ),
+  dependsOn: Schema.optionalKey(
+    Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode)),
+  ),
+  ownedFiles: Schema.optionalKey(
+    Schema.Array(OwnedPattern).check(Schema.isMaxLength(PLAN_LIMITS.maxOwnedFilesPerNode)),
+  ),
+  produces: Schema.optionalKey(
+    Schema.Array(PlanInterfaceName).check(Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList)),
+  ),
+  consumes: Schema.optionalKey(
+    Schema.Array(PlanInterfaceName).check(Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList)),
+  ),
+  allowEmpty: Schema.optionalKey(Schema.Boolean),
+  artifactPath: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxArtifactPath)),
+    ),
+  ),
+  notes: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
+  ),
+  spec: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeSpecStored))),
+  ),
+  sortKey: Schema.optionalKey(Schema.Int),
+  reviewSlot: Schema.optionalKey(Schema.NullOr(PlanReviewSlot)),
+  exclusiveResource: Schema.optionalKey(Schema.NullOr(PlanExclusiveResource)),
+};
+
+export const PlanMutateOp = Schema.Union([
+  Schema.Struct({
+    op: Schema.Literal("add"),
+    node: NodeInput.mapFields(Struct.omit(["status", "attestedSha"])),
+  }),
+  Schema.Struct({
+    op: Schema.Literal("update"),
+    nodeId: PlanNodeId,
+    ...ShapePatchFields,
+  }),
+  Schema.Struct({
+    op: Schema.Literal("remove"),
+    nodeId: PlanNodeId,
+  }),
+]);
+export type PlanMutateOp = typeof PlanMutateOp.Type;
 
 export const PatternPair = Schema.Tuple([Schema.Int, Schema.Int]);
 export type PatternPair = typeof PatternPair.Type;
@@ -462,6 +522,7 @@ export const PlanNodeView = Schema.Struct({
   doneVia: Schema.optionalKey(Schema.NullOr(PlanDoneVia)),
   attestedSha: Schema.optionalKey(Schema.NullOr(PlanCommitSha)),
   reviewSlot: Schema.optionalKey(Schema.NullOr(PlanReviewSlot)),
+  exclusiveResource: Schema.optionalKey(Schema.NullOr(PlanExclusiveResource)),
   reuseThreadId: Schema.optionalKey(Schema.NullOr(PlanThreadId)),
 });
 export type PlanNodeView = typeof PlanNodeView.Type;
@@ -626,6 +687,7 @@ export const PlanFullNode = Schema.Struct({
   doneVia: Schema.NullOr(PlanDoneVia),
   attestedSha: Schema.NullOr(PlanCommitSha),
   reviewSlot: Schema.NullOr(PlanReviewSlot),
+  exclusiveResource: Schema.NullOr(PlanExclusiveResource),
   sortKey: Schema.Int,
 });
 export type PlanFullNode = typeof PlanFullNode.Type;
@@ -761,6 +823,12 @@ export const PlanToolInput = Schema.Struct({
   nodes: Schema.optionalKey(
     Schema.Array(NodeInput).check(Schema.isMaxLength(PLAN_LIMITS.maxNodes)),
   ),
+  ops: Schema.optionalKey(
+    Schema.Array(PlanMutateOp).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(PLAN_LIMITS.maxMutateOps),
+    ),
+  ),
   nodeId: Schema.optionalKey(PlanNodeId),
   kind: Schema.optionalKey(PlanCreatableNodeKind),
   status: Schema.optionalKey(Schema.Union([PlanNodeStatus, PlanFindingStatus])),
@@ -796,6 +864,7 @@ export const PlanToolInput = Schema.Struct({
   baseRef: Schema.optionalKey(PlanBaseRef),
   attestedSha: Schema.optionalKey(PlanCommitSha),
   reviewSlot: Schema.optionalKey(Schema.NullOr(PlanReviewSlot)),
+  exclusiveResource: Schema.optionalKey(Schema.NullOr(PlanExclusiveResource)),
   workspace: Schema.optionalKey(PlanWorkspace),
   ambientFiles: Schema.optionalKey(
     Schema.Array(OwnedPattern).check(Schema.isMaxLength(PLAN_LIMITS.maxAmbientFiles)),
@@ -839,9 +908,20 @@ export const PlanToolResult = Schema.Struct({
   brief: Schema.optionalKey(Schema.String),
   view: Schema.optionalKey(PlanView),
   ready: Schema.optionalKey(Schema.Array(PlanNodeView)),
+  held: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        nodeId: PlanNodeId,
+        heldBy: PlanNodeId,
+        reason: Schema.Literals(["files", "slot", "resource"]),
+        key: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  ),
   gate: Schema.optionalKey(GateView),
   counts: Schema.optionalKey(PlanCounts),
   node: Schema.optionalKey(PlanNodeView),
+  nodes: Schema.optionalKey(Schema.Array(PlanNodeView)),
   finding: Schema.optionalKey(FindingView),
   findings: Schema.optionalKey(Schema.Array(FindingView)),
   decision: Schema.optionalKey(DecisionView),
@@ -850,6 +930,7 @@ export const PlanToolResult = Schema.Struct({
   policyRevision: Schema.optionalKey(Schema.Int),
   verify: Schema.optionalKey(PlanVerifyResult),
   removedNodeId: Schema.optionalKey(PlanNodeId),
+  removedNodeIds: Schema.optionalKey(Schema.Array(PlanNodeId)),
   review: Schema.optionalKey(PlanReviewView),
   full: Schema.optionalKey(Schema.NullOr(PlanFullView)),
   nextCursor: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -1039,7 +1120,7 @@ export const computePlanViewMaxBytes = (
     256 +
     760 +
     110 +
-    limits.maxNodes * 188 +
+    limits.maxNodes * 260 +
     limits.maxThreadIdBytes +
     limits.maxViewIdBytes +
     limits.maxPlanNodeThreadIdBytesTotal +
@@ -1093,7 +1174,7 @@ export const computePlanFullPageMaxBytes = (
     limits.maxArtifactPath +
     limits.maxOwnedFilesPerNode * limits.maxPatternLength;
   const nodeStructure =
-    536 +
+    608 +
     limits.maxDependsOnPerNode * (limits.maxViewIdBytes + 4) +
     limits.maxOwnedFilesPerNode * 4 +
     2 * limits.maxInterfacesPerList * (limits.maxInterfaceName + 4);
@@ -1101,3 +1182,49 @@ export const computePlanFullPageMaxBytes = (
   const nodeBytes = nodeUnits * PLAN_VIEW_JSON_EXPANSION + nodeStructure;
   return { metaBytes, nodeBytes, total: metaBytes + nodeBytes };
 };
+
+export type PlanExclusiveHold = { readonly kind: "slot" | "resource"; readonly key: string };
+
+type ExclusiveNodeRef = {
+  readonly nodeId: string;
+  readonly kind: string;
+  readonly reviewSlot?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
+};
+
+/** @public */
+export const exclusiveHolds = (n: {
+  readonly kind: string;
+  readonly reviewSlot?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
+}): ReadonlyArray<PlanExclusiveHold> => [
+  ...(n.kind === "review" && n.reviewSlot ? [{ kind: "slot" as const, key: n.reviewSlot }] : []),
+  ...(n.exclusiveResource ? [{ kind: "resource" as const, key: n.exclusiveResource }] : []),
+];
+
+/** First running node (other than `node`) holding any of `node`'s holds. */
+export const findExclusiveHolder = <
+  N extends ExclusiveNodeRef & { readonly status?: string | undefined },
+>(
+  nodes: ReadonlyArray<N>,
+  node: ExclusiveNodeRef,
+): { readonly hold: PlanExclusiveHold; readonly holder: N } | null => {
+  const holds = exclusiveHolds(node);
+  if (holds.length === 0) return null;
+  for (const other of nodes) {
+    if (other.nodeId === node.nodeId || other.status !== "running") continue;
+    for (const hold of holds) {
+      if (
+        (hold.kind === "slot" && other.kind === "review" && other.reviewSlot === hold.key) ||
+        (hold.kind === "resource" && other.exclusiveResource === hold.key)
+      ) {
+        return { hold, holder: other };
+      }
+    }
+  }
+  return null;
+};
+
+/** @public */
+export const exclusiveHoldText = (h: PlanExclusiveHold): string =>
+  h.kind === "slot" ? `review slot "${h.key}"` : `resource "${h.key}"`;

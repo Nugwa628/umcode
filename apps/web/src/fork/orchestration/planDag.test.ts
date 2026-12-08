@@ -552,6 +552,28 @@ describe("readyPlanNodeIds", () => {
     expect([...readyPlanNodeIds(plan)].toSorted()).toEqual(["other-slot", "spent"]);
   });
 
+  it("withholds nodes whose exclusive resource is held by a running node", () => {
+    const res = (id: PlanNodeId, over: Partial<PlanNodeView> = {}): PlanNodeView => ({
+      ...makeNode(id, 0),
+      exclusiveResource: "gpu",
+      ...over,
+    });
+    const held = makePlan([
+      res("holder", { status: "running" }),
+      res("waiting"),
+      res("other", { exclusiveResource: "db" }),
+      makeNode("plain", 1),
+    ]);
+    expect([...readyPlanNodeIds(held)].toSorted()).toEqual(["other", "plain"]);
+
+    const released = makePlan([
+      res("holder", { status: "done" }),
+      res("waiting"),
+      res("other", { exclusiveResource: "db" }),
+    ]);
+    expect([...readyPlanNodeIds(released)].toSorted()).toEqual(["other", "waiting"]);
+  });
+
   it("ignores edges that reference missing nodes", () => {
     const plan = makePlan([makeNode("a", 0)], [makeEdge("ghost", "a")]);
     expect([...readyPlanNodeIds(plan)]).toEqual(["a"]);
@@ -600,6 +622,23 @@ describe("planCompletion and card chips", () => {
     expect(planStatusLabel(done({}), false)).toBe("done");
     expect(planStatusLabel(makeNode("x"), true)).toBe("ready");
     expect(planStatusLabel(makeNode("x"), false)).toBe("pending");
+  });
+
+  it("emits a truncated resource chip right after the slot chip", () => {
+    const node: PlanNodeView = {
+      ...makeNode("x", 0, "review"),
+      reviewSlot: "a",
+      exclusiveResource: "gpu",
+    };
+    expect(planCardChips(node, "done", 0).map((chip) => chip.key)).toEqual(["slot", "resource"]);
+    const long = planCardChips(
+      { ...makeNode("z"), exclusiveResource: "a-very-long-resource" },
+      "pending",
+      0,
+    );
+    expect(long.map((chip) => chip.text)).toEqual(["res a-very-lo…"]);
+    const short = planCardChips({ ...makeNode("y"), exclusiveResource: "gpu" }, "pending", 0);
+    expect(short.map((chip) => [chip.key, chip.text])).toEqual([["resource", "res gpu"]]);
   });
 
   it("keeps chips in priority order and drops those that do not fit", () => {

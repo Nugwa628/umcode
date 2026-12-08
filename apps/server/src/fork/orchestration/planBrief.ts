@@ -40,6 +40,7 @@ export interface PlanBriefNode {
   readonly spec?: string | null | undefined;
   readonly launchCount?: number | undefined;
   readonly sortKey?: number | undefined;
+  readonly exclusiveResource?: string | null | undefined;
 }
 
 export interface PlanBriefEdge {
@@ -79,6 +80,13 @@ export interface PlanTreeNode {
   readonly baseCommitSha?: string | null | undefined;
   readonly baseSource?: PlanBaseSource | null | undefined;
   readonly verifiedHeadSha?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
+}
+
+export interface PlanTreeHoldInfo {
+  readonly heldBy: string;
+  readonly reason: "files" | "slot" | "resource";
+  readonly key?: string | undefined;
 }
 
 export interface PlanTreeDecision {
@@ -98,7 +106,19 @@ export interface PlanTreeInput {
   readonly readyNodeIds?: ReadonlyArray<string> | undefined;
   readonly findings?: ReadonlyArray<PlanBriefFinding> | undefined;
   readonly decisions?: ReadonlyArray<PlanTreeDecision> | undefined;
+  readonly heldBy?: ReadonlyMap<string, PlanTreeHoldInfo> | undefined;
 }
+
+const formatHoldWait = (info: PlanTreeHoldInfo): string => {
+  switch (info.reason) {
+    case "resource":
+      return `waits on resource ${info.key} (held by ${info.heldBy})`;
+    case "slot":
+      return `waits on slot ${info.key} (held by ${info.heldBy})`;
+    case "files":
+      return `waits on files (held by ${info.heldBy})`;
+  }
+};
 
 const truncateCodeUnits = (text: string, maxChars: number): string => {
   if (text.length <= maxChars) return text;
@@ -201,6 +221,12 @@ export const renderPlanBrief = (input: PlanBriefInput): string => {
     ...(target.allowEmpty ? ["allow_empty: true"] : []),
   ].join(" | ");
   sections.push(`## Plan Scope: ${target.nodeId} (${target.title})\n${headerMeta}`);
+
+  if (target.exclusiveResource != null) {
+    sections.push(
+      `Exclusive resource: ${target.exclusiveResource}. No other node of this plan runs while you hold it; release it by finishing.`,
+    );
+  }
 
   if (input.workspace !== undefined) {
     const branch = input.workspace.branch == null ? "" : ` (branch \`${input.workspace.branch}\`)`;
@@ -434,8 +460,13 @@ export const renderPlanTree = (input: PlanTreeInput): string => {
         tags.push(`also:${extra.join(",")}`);
       }
     }
+    const hold = input.heldBy?.get(node.nodeId);
+    if (hold !== undefined) {
+      tags.push(formatHoldWait(hold));
+    }
     const tagSuffix = tags.length > 0 ? ` {${tags.join(", ")}}` : "";
-    return `${node.nodeId} (${node.kind}) [${statusLabel}] ${node.title}${tagSuffix}`;
+    const resourceLabel = node.exclusiveResource ? ` [${node.exclusiveResource}]` : "";
+    return `${node.nodeId} (${node.kind}) [${statusLabel}]${resourceLabel} ${node.title}${tagSuffix}`;
   };
 
   const c = input.counts;

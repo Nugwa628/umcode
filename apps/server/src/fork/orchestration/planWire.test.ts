@@ -16,6 +16,7 @@ import {
   PlanCommitSha,
   PlanDecisionId,
   PlanDiffHash,
+  PlanExclusiveResource,
   PlanFindingId,
   PlanFullDecision,
   PlanFullNode,
@@ -23,6 +24,7 @@ import {
   PlanHeader,
   PlanId,
   PlanInterfaceName,
+  PlanMutateOp,
   PlanNodeId,
   PlanNodeView,
   PlanReviewView,
@@ -40,6 +42,9 @@ import {
   computePlanFullPageMaxBytes,
   computePlanViewMaxBytes,
   emptyPlanView,
+  exclusiveHoldText,
+  exclusiveHolds,
+  findExclusiveHolder,
   DecisionPrerequisite,
   DecisionView,
   FindingView,
@@ -47,6 +52,7 @@ import {
   PlanCounts,
   PlanEdgeView,
   PLAN_FULL_PAGE_MAX_BYTES,
+  type PlanExclusiveHold,
   type ValidationIssue,
 } from "./planWire.ts";
 import { HoldItem, HoldKind, OpsPartialResponse, OpsSection, OrchErrorResponse } from "./wire.ts";
@@ -81,6 +87,9 @@ const decodeDecisionViewExit = Schema.decodeUnknownExit(DecisionView);
 const decodePlanFullDecisionExit = Schema.decodeUnknownExit(PlanFullDecision);
 const decodeNodeInputExit = Schema.decodeUnknownExit(NodeInput);
 const decodePlanFullNodeExit = Schema.decodeUnknownExit(PlanFullNode);
+const decodePlanExclusiveResourceExit = Schema.decodeUnknownExit(PlanExclusiveResource);
+const decodePlanMutateOpExit = Schema.decodeUnknownExit(PlanMutateOp);
+const decodePlanToolResultExit = Schema.decodeUnknownExit(PlanToolResult);
 const decodeOpsSection = Schema.decodeUnknownSync(OpsSection);
 const decodeHoldKind = Schema.decodeUnknownSync(HoldKind);
 const decodeHoldItem = Schema.decodeUnknownSync(HoldItem);
@@ -180,6 +189,7 @@ const buildWorstCasePlanView = (
       doneVia: "decision",
       attestedSha: sha64,
       reviewSlot: "s".repeat(48),
+      exclusiveResource: "r".repeat(48),
       reuseThreadId: null,
     };
   });
@@ -330,8 +340,8 @@ describe("planWire parity and §2.6 bounds", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
     expect(bound.freeTextUnits).toBe(298_880);
     expect(bound.freeTextBytes).toBe(1_793_280);
-    expect(bound.asciiStructureBytes).toBe(964_046);
-    expect(bound.totalBytes).toBe(2_757_326);
+    expect(bound.asciiStructureBytes).toBe(982_046);
+    expect(bound.totalBytes).toBe(2_775_326);
     expect(PLAN_VIEW_MAX_BYTES).toBe(4_194_304);
     expect(bound.totalBytes).toBeLessThanOrEqual(PLAN_VIEW_MAX_BYTES);
 
@@ -413,6 +423,7 @@ describe("plan review wire bounds", () => {
       doneVia: "decision" as const,
       attestedSha: "f".repeat(64),
       reviewSlot: "s".repeat(48),
+      exclusiveResource: "r".repeat(48),
       sortKey: 99999,
     };
     return {
@@ -711,10 +722,18 @@ describe("planWire schemas and shared wire extensions", () => {
   it("decodes a v9-shaped node view without the new optional keys", () => {
     const base = buildWorstCasePlanView("x");
     const legacyNodes = base.nodes.map(
-      ({ doneVia: _a, attestedSha: _b, reviewSlot: _c, reuseThreadId: _d, ...rest }) => rest,
+      ({
+        doneVia: _a,
+        attestedSha: _b,
+        reviewSlot: _c,
+        exclusiveResource: _e,
+        reuseThreadId: _d,
+        ...rest
+      }) => rest,
     );
     const view = decodePlanView({ ...base, nodes: legacyNodes });
     expect(view.nodes[0]?.doneVia).toBeUndefined();
+    expect(view.nodes[0]?.exclusiveResource).toBeUndefined();
     expect(view.nodes[0]?.reuseThreadId).toBeUndefined();
   });
 
@@ -1363,6 +1382,7 @@ describe("planWire mixed-version decode", () => {
       doneVia: null,
       attestedSha: null,
       reviewSlot: null,
+      exclusiveResource: null,
       sortKey: 0,
     };
     const fullOmitted = decodePlanFullNodeExit(baseFullNode);
@@ -1378,5 +1398,302 @@ describe("planWire mixed-version decode", () => {
     if (fullMax._tag === "Success") expect(fullMax.value.spec).toBe(sMax);
 
     expect(decodePlanFullNodeExit({ ...baseFullNode, spec: sOver })._tag).toBe("Failure");
+  });
+
+  it("validates PlanExclusiveResource, PlanMutateOp, and PlanToolResult extensions", () => {
+    expect(PLAN_LIMITS.maxMutateOps).toBe(64);
+
+    for (const valid of ["gpu", "gpu-0", "a.b_c:d-0", "r".repeat(48)]) {
+      expect(decodePlanExclusiveResourceExit(valid)._tag).toBe("Success");
+    }
+    for (const invalid of ["", "GPU", "gpu 1", "gpu/0", "r".repeat(49), null]) {
+      expect(decodePlanExclusiveResourceExit(invalid)._tag).toBe("Failure");
+    }
+
+    expect(
+      decodeNodeInputExit({
+        nodeId: "n1",
+        title: "GPU lane",
+        kind: "lane",
+        exclusiveResource: "gpu-0",
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodeNodeInputExit({
+        nodeId: "n1",
+        title: "GPU lane",
+        kind: "lane",
+        exclusiveResource: "BAD",
+      })._tag,
+    ).toBe("Failure");
+
+    expect(
+      decodePlanToolInput({
+        action: "plan_update_node",
+        nodeId: "n1",
+        exclusiveResource: "gpu",
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({
+        action: "plan_update_node",
+        nodeId: "n1",
+        exclusiveResource: null,
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({
+        action: "plan_update_node",
+        nodeId: "n1",
+        exclusiveResource: "Bad Resource",
+      })._tag,
+    ).toBe("Failure");
+
+    const addOp = decodePlanMutateOpExit({
+      op: "add",
+      node: {
+        nodeId: "p1",
+        title: "P1",
+        kind: "lane",
+        dependsOn: ["seam-1"],
+        ownedFiles: ["src/a.ts"],
+        produces: ["IfaceA"],
+        consumes: ["IfaceB"],
+        allowEmpty: false,
+        artifactPath: "out.md",
+        notes: "note",
+        spec: "spec",
+        sortKey: 3,
+        reviewSlot: "rev-a",
+        exclusiveResource: "gpu",
+      },
+    });
+    expect(addOp._tag).toBe("Success");
+    expect(
+      decodePlanMutateOpExit({
+        op: "add",
+        node: { nodeId: "d1", title: "D1", kind: "decision" },
+      })._tag,
+    ).toBe("Failure");
+
+    const addWithStripped = decodePlanMutateOpExit({
+      op: "add",
+      node: {
+        nodeId: "p1",
+        title: "P1",
+        kind: "lane",
+        status: "done",
+        attestedSha: "a".repeat(40),
+      },
+    });
+    expect(addWithStripped._tag).toBe("Success");
+    if (addWithStripped._tag === "Success" && addWithStripped.value.op === "add") {
+      expect("status" in addWithStripped.value.node).toBe(false);
+      expect("attestedSha" in addWithStripped.value.node).toBe(false);
+    }
+
+    expect(
+      decodePlanMutateOpExit({
+        op: "update",
+        nodeId: "gate",
+        title: "Gate",
+        dependsOn: ["p1", "p2"],
+        ownedFiles: ["src/g.ts"],
+        produces: ["GateOut"],
+        consumes: ["IfaceA"],
+        allowEmpty: true,
+        artifactPath: null,
+        notes: null,
+        spec: "updated spec",
+        sortKey: 5,
+        reviewSlot: null,
+        exclusiveResource: "gpu",
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanMutateOpExit({
+        op: "update",
+        nodeId: "gate",
+        exclusiveResource: null,
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanMutateOpExit({
+        op: "update",
+        nodeId: "gate",
+        exclusiveResource: "INVALID",
+      })._tag,
+    ).toBe("Failure");
+    expect(decodePlanMutateOpExit({ op: "remove", nodeId: "old-node" })._tag).toBe("Success");
+    expect(decodePlanMutateOpExit({ op: "remove", nodeId: "Bad_Id" })._tag).toBe("Failure");
+
+    const makeRemoveOps = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ op: "remove" as const, nodeId: `n${i}` }));
+    expect(
+      decodePlanToolInput({
+        action: "plan_mutate",
+        expectedRevision: 3,
+        ops: makeRemoveOps(1),
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({
+        action: "plan_mutate",
+        expectedRevision: 3,
+        ops: makeRemoveOps(PLAN_LIMITS.maxMutateOps),
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({
+        action: "plan_mutate",
+        expectedRevision: 3,
+        ops: [],
+      })._tag,
+    ).toBe("Failure");
+    expect(
+      decodePlanToolInput({
+        action: "plan_mutate",
+        expectedRevision: 3,
+        ops: makeRemoveOps(PLAN_LIMITS.maxMutateOps + 1),
+      })._tag,
+    ).toBe("Failure");
+
+    const sampleNode = buildWorstCasePlanView("x", "spread").nodes[0]!;
+    expect(
+      decodePlanToolResultExit({
+        action: "plan_mutate",
+        planId: "plan_1",
+        planRevision: 4,
+        nodes: [sampleNode],
+        removedNodeIds: ["old-1"],
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolResultExit({
+        action: "plan_ready",
+        planId: "plan_1",
+        planRevision: 4,
+        ready: [],
+        held: [
+          { nodeId: "p5", heldBy: "p4", reason: "resource", key: "gpu" },
+          { nodeId: "rv-2", heldBy: "rv-1", reason: "slot", key: "code" },
+          { nodeId: "lane-2", heldBy: "lane-1", reason: "files" },
+        ],
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolResultExit({
+        action: "plan_ready",
+        planId: "plan_1",
+        held: [{ nodeId: "p5", heldBy: "p4", reason: "unknown" }],
+      })._tag,
+    ).toBe("Failure");
+  });
+
+  it("computes exclusiveHolds, findExclusiveHolder, and exclusiveHoldText consistently", () => {
+    expect(exclusiveHolds({ kind: "lane" })).toEqual([]);
+    expect(exclusiveHolds({ kind: "lane", reviewSlot: "rev-a", exclusiveResource: null })).toEqual(
+      [],
+    );
+    expect(exclusiveHolds({ kind: "lane", reviewSlot: "rev-a", exclusiveResource: "gpu" })).toEqual(
+      [{ kind: "resource", key: "gpu" }],
+    );
+    expect(
+      exclusiveHolds({ kind: "review", reviewSlot: "rev-a", exclusiveResource: null }),
+    ).toEqual([{ kind: "slot", key: "rev-a" }]);
+    expect(
+      exclusiveHolds({ kind: "review", reviewSlot: "rev-a", exclusiveResource: "gpu" }),
+    ).toEqual([
+      { kind: "slot", key: "rev-a" },
+      { kind: "resource", key: "gpu" },
+    ]);
+
+    const slotHold: PlanExclusiveHold = { kind: "slot", key: "rev-a" };
+    const resourceHold: PlanExclusiveHold = { kind: "resource", key: "gpu" };
+    expect(exclusiveHoldText(slotHold)).toBe('review slot "rev-a"');
+    expect(exclusiveHoldText(resourceHold)).toBe('resource "gpu"');
+
+    const nodes = [
+      {
+        nodeId: "p1",
+        status: "done",
+        kind: "lane",
+        reviewSlot: null,
+        exclusiveResource: "gpu",
+      },
+      {
+        nodeId: "p2",
+        status: "running",
+        kind: "build",
+        reviewSlot: null,
+        exclusiveResource: "gpu",
+      },
+      {
+        nodeId: "p3",
+        status: "pending",
+        kind: "lane",
+        reviewSlot: null,
+        exclusiveResource: "gpu",
+      },
+      {
+        nodeId: "p4",
+        status: "pending",
+        kind: "lane",
+        reviewSlot: null,
+        exclusiveResource: "db",
+      },
+      {
+        nodeId: "rv-1",
+        status: "running",
+        kind: "review",
+        reviewSlot: "code",
+        exclusiveResource: null,
+      },
+      {
+        nodeId: "rv-2",
+        status: "pending",
+        kind: "review",
+        reviewSlot: "code",
+        exclusiveResource: "gpu",
+      },
+      {
+        nodeId: "plain",
+        status: "pending",
+        kind: "lane",
+        reviewSlot: null,
+        exclusiveResource: null,
+      },
+    ];
+
+    expect(findExclusiveHolder(nodes, nodes[6]!)).toBeNull();
+    expect(findExclusiveHolder(nodes, nodes[3]!)).toBeNull();
+    // Self is never returned as its own holder.
+    expect(findExclusiveHolder(nodes, nodes[1]!)).toBeNull();
+    expect(findExclusiveHolder(nodes, nodes[2]!)).toEqual({
+      hold: { kind: "resource", key: "gpu" },
+      holder: nodes[1],
+    });
+    // First running node in list order holding any of rv-2's holds is p2 (resource "gpu").
+    expect(findExclusiveHolder(nodes, nodes[5]!)).toEqual({
+      hold: { kind: "resource", key: "gpu" },
+      holder: nodes[1],
+    });
+    // Without p2 running, rv-2 is held by rv-1 on review slot "code".
+    expect(
+      findExclusiveHolder(
+        nodes.map((n) => (n.nodeId === "p2" ? { ...n, status: "done" } : n)),
+        nodes[5]!,
+      ),
+    ).toEqual({
+      hold: { kind: "slot", key: "code" },
+      holder: nodes[4],
+    });
+    // A non-running node holding a resource does not block another node.
+    expect(
+      findExclusiveHolder(
+        nodes.map((n) => (n.nodeId === "p2" ? { ...n, status: "failed" } : n)),
+        nodes[2]!,
+      ),
+    ).toBeNull();
   });
 });

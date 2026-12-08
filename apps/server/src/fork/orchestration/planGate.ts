@@ -1,3 +1,5 @@
+import { findExclusiveHolder } from "./planWire.ts";
+
 export const GATE_DP_BUDGET = 8_000_000;
 export const GATE_ERROR_LIMIT = 40;
 export const GATE_WARNING_LIMIT = 20;
@@ -84,6 +86,8 @@ export interface GateNodeInput {
   readonly dependsOn?: readonly string[];
   readonly launchCount?: number;
   readonly sortKey?: number;
+  readonly reviewSlot?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
 }
 
 export interface GateEdgeInput {
@@ -121,9 +125,16 @@ export interface GateDelta {
   readonly totalRemoved: number;
 }
 
+export interface WithheldNode {
+  readonly nodeId: string;
+  readonly runningNodeId: string;
+  readonly reason: "files" | "slot" | "resource";
+  readonly key?: string | undefined;
+}
+
 export interface ReadySetResult {
   readonly ready: readonly string[];
-  readonly withheld: readonly { readonly nodeId: string; readonly runningNodeId: string }[];
+  readonly withheld: readonly WithheldNode[];
   readonly dpCellsUsed: number;
 }
 
@@ -1275,13 +1286,24 @@ export const readySet = (
   );
 
   const readyNodes: GateNodeInput[] = [];
-  const withheld: { readonly nodeId: string; readonly runningNodeId: string }[] = [];
+  const withheld: WithheldNode[] = [];
 
   for (const node of nodes) {
     if ((node.status ?? "pending") !== "pending") continue;
     if (node.kind === "decision") continue;
     if ((node.launchCount ?? 0) >= MAX_LAUNCH_COUNT) continue;
     if (collectIncompletePrerequisites(node.nodeId, nodeById, depsById).length > 0) continue;
+
+    const held = findExclusiveHolder(nodes, node);
+    if (held !== null) {
+      withheld.push({
+        nodeId: node.nodeId,
+        runningNodeId: held.holder.nodeId,
+        reason: held.hold.kind,
+        key: held.hold.key,
+      });
+      continue;
+    }
 
     if (node.ownedFiles.length > 0 && runningWithFiles.length > 0) {
       let conflictWith: string | null = null;
@@ -1293,7 +1315,7 @@ export const readySet = (
         }
       }
       if (conflictWith !== null) {
-        withheld.push({ nodeId: node.nodeId, runningNodeId: conflictWith });
+        withheld.push({ nodeId: node.nodeId, runningNodeId: conflictWith, reason: "files" });
         continue;
       }
     }

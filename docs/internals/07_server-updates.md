@@ -42,3 +42,7 @@ backend.
 - Cap consecutive crash recoveries per unfinished turn so a crashing turn cannot loop forever.
 - Never auto-continue a turn that is archived, settled, snoozed, user-stopped, or waiting on a
   blocking user action (approval, question, or secret).
+- Agent processes do not survive a restart: the old CLI's group is killed on pipe EOF and the owned
+  agent slice is stopped at boot, so a resumed session never shares a worktree with its previous
+  copy. Only terminals and shared provider servers opt out (`survivesRestart`). Do not add re-attach
+  for agent children; it reintroduces unowned processes.

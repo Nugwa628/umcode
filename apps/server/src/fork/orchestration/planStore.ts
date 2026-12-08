@@ -1272,6 +1272,47 @@ export const PLAN_DECISIONS_V16_MIGRATION: ReadonlyArray<string> = [
   END`,
 ];
 
+export const PLAN_EXCLUSIVE_RESOURCE_MIGRATION: ReadonlyArray<string> = [
+  `ALTER TABLE fork_orch_plan_nodes ADD COLUMN exclusive_resource TEXT
+    CHECK (exclusive_resource IS NULL OR (length(exclusive_resource) BETWEEN 1 AND 48 AND exclusive_resource NOT GLOB '*[^a-z0-9._:-]*'))`,
+  `CREATE UNIQUE INDEX fork_orch_plan_nodes_running_resource ON fork_orch_plan_nodes (plan_id, exclusive_resource)
+    WHERE exclusive_resource IS NOT NULL AND status = 'running'`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn18_ins BEFORE INSERT ON fork_orch_plan_nodes
+  WHEN NEW.exclusive_resource IS NOT NULL AND NEW.kind = 'decision'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N18 exclusive_resource is not valid on decision nodes');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn18_upd BEFORE UPDATE OF exclusive_resource ON fork_orch_plan_nodes
+  WHEN NEW.exclusive_resource IS NOT NULL AND NEW.kind = 'decision'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N18 exclusive_resource is not valid on decision nodes');
+  END`,
+  `DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn8`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn8 BEFORE UPDATE ON fork_orch_plan_nodes
+  WHEN OLD.status = 'done' AND NEW.status = 'done' AND (
+    NEW.stamp_id IS NOT OLD.stamp_id
+    OR NEW.verified_head_sha IS NOT OLD.verified_head_sha
+    OR NEW.base_commit_sha IS NOT OLD.base_commit_sha
+    OR NEW.base_source IS NOT OLD.base_source
+    OR NEW.launch_attempt_id IS NOT OLD.launch_attempt_id
+    OR NEW.thread_id IS NOT OLD.thread_id
+    OR NEW.worktree_path IS NOT OLD.worktree_path
+    OR NEW.owned_json IS NOT OLD.owned_json
+    OR NEW.produces_json IS NOT OLD.produces_json
+    OR NEW.consumes_json IS NOT OLD.consumes_json
+    OR NEW.done_via IS NOT OLD.done_via
+    OR NEW.attested_sha IS NOT OLD.attested_sha
+    OR NEW.review_slot IS NOT OLD.review_slot
+    OR NEW.base_tree IS NOT OLD.base_tree
+    OR NEW.reuse_thread_id IS NOT OLD.reuse_thread_id
+    OR NEW.spec IS NOT OLD.spec
+    OR NEW.exclusive_resource IS NOT OLD.exclusive_resource
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N8 done node evidence and contract fields are immutable');
+  END`,
+];
+
 export type PlanDoneVia = "verify" | "report" | "direct" | "decision";
 
 export type PlanEvidenceKind = "commit" | "tree";
@@ -1352,6 +1393,7 @@ export interface PlanNodeRow {
   readonly doneVia: PlanDoneVia | null;
   readonly attestedSha: string | null;
   readonly reviewSlot: string | null;
+  readonly exclusiveResource: string | null;
   readonly reuseThreadId: string | null;
   readonly baseTree: string | null;
   readonly artifactPath: string | null;
@@ -1477,6 +1519,7 @@ export interface PlanNodeCreateInput {
   readonly spec?: string | null | undefined;
   readonly sortKey?: number | undefined;
   readonly reviewSlot?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
 }
 
 export interface PlanInitInput {
@@ -1509,10 +1552,39 @@ export interface PlanNodePatchInput {
   readonly spec?: string | null | undefined;
   readonly sortKey?: number | undefined;
   readonly reviewSlot?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
   readonly amendAttemptId?: string | undefined;
   readonly expectedStatus?: PlanNodeStatus | undefined;
   readonly expectedAttemptId?: string | null | undefined;
   readonly expectedEpoch?: number | undefined;
+}
+
+export type ShapeWrite =
+  | {
+      readonly kind: "insertNode";
+      readonly input: PlanNodeCreateInput;
+      readonly deps: ReadonlyArray<string>;
+      readonly opIndex: number;
+      readonly opPrefix?: string | undefined;
+    }
+  | {
+      readonly kind: "patchNode";
+      readonly nodeId: string;
+      readonly patch: PlanNodePatchInput;
+      readonly deps?: ReadonlyArray<string> | undefined;
+      readonly opIndex: number;
+      readonly opPrefix?: string | undefined;
+    }
+  | {
+      readonly kind: "removeNode";
+      readonly nodeId: string;
+      readonly opIndex: number;
+      readonly opPrefix?: string | undefined;
+    };
+
+export interface ShapeApplyInput {
+  readonly writes: ReadonlyArray<ShapeWrite>;
+  readonly structural: boolean;
 }
 
 export interface PlanNodeClaimInput {
@@ -1680,6 +1752,7 @@ interface PlanNodeDb {
   readonly done_via: PlanDoneVia | null;
   readonly attested_sha: string | null;
   readonly review_slot: string | null;
+  readonly exclusive_resource: string | null;
   readonly reuse_thread_id: string | null;
   readonly base_tree: string | null;
   readonly artifact_path: string | null;
@@ -1866,6 +1939,7 @@ const toNode = (row: PlanNodeDb): PlanNodeRow => ({
   doneVia: row.done_via,
   attestedSha: row.attested_sha,
   reviewSlot: row.review_slot,
+  exclusiveResource: row.exclusive_resource,
   reuseThreadId: row.reuse_thread_id,
   baseTree: row.base_tree,
   artifactPath: row.artifact_path,
@@ -2006,6 +2080,8 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
     interfacesConsumed: node.consumes,
     launchCount: node.launchCount,
     sortKey: node.sortKey,
+    reviewSlot: node.reviewSlot,
+    exclusiveResource: node.exclusiveResource,
   }));
   const gateEdges: ReadonlyArray<GateEdgeInput> = sortedEdges.map((edge) => ({
     nodeId: edge.nodeId,
@@ -2089,6 +2165,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       doneVia: node.doneVia,
       attestedSha: node.attestedSha,
       reviewSlot: node.reviewSlot,
+      exclusiveResource: node.exclusiveResource,
       ...(node.reuseThreadId !== null && node.reuseThreadId !== node.threadId
         ? { reuseThreadId: node.reuseThreadId }
         : {}),
@@ -2273,6 +2350,11 @@ interface PlanStoreDeps {
   readonly sql: SqlClient.SqlClient;
   readonly now: Effect.Effect<string>;
   readonly query: <A>(message: string, effect: Effect.Effect<A, SqlError>) => StoreResult<A>;
+  readonly guard: <A, E>(
+    message: string,
+    effect: Effect.Effect<A, E>,
+  ) => Effect.Effect<A, Exclude<E, SqlError> | OrchStoreError>;
+  readonly makeError: (message: string, cause?: unknown) => OrchStoreError;
 }
 
 export const planOutboxPrefixRange = (planId: string) => ({
@@ -2316,7 +2398,7 @@ export interface PlanReviewTransitionInput {
   readonly reviewedAt?: "now" | null | undefined;
 }
 
-export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
+export const makePlanQueries = ({ sql, now, query, guard, makeError }: PlanStoreDeps) => {
   const readPlan = (planId: string) =>
     sql<PlanDb>`SELECT * FROM fork_orch_plans WHERE plan_id = ${planId}`.pipe(
       Effect.map((rows) => (rows[0] === undefined ? null : toPlan(rows[0]))),
@@ -2470,7 +2552,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
   const insertNodeSql = (planId: string, input: PlanNodeCreateInput, sortKey: number, at: string) =>
     sql`INSERT INTO fork_orch_plan_nodes (
       plan_id, node_id, title, kind, status, allow_empty, owned_json, produces_json, consumes_json,
-      artifact_path, notes, spec, review_slot, sort_key, revision, created_at, updated_at
+      artifact_path, notes, spec, review_slot, exclusive_resource, sort_key, revision, created_at, updated_at
     ) VALUES (
       ${planId}, ${input.nodeId}, ${input.title}, ${input.kind}, 'pending',
       ${input.allowEmpty === true ? 1 : 0},
@@ -2478,7 +2560,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       ${encodeJson(input.produces ?? [])},
       ${encodeJson(input.consumes ?? [])},
       ${input.artifactPath ?? null}, ${input.notes ?? null}, ${input.spec ?? null},
-      ${input.reviewSlot ?? null},
+      ${input.reviewSlot ?? null}, ${input.exclusiveResource ?? null},
       ${sortKey}, 1, ${at}, ${at}
     )`;
 
@@ -2757,6 +2839,127 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       }),
     );
 
+  const patchNodeSql = Effect.fn("PlanStore.patchNodeSql")(function* (
+    planId: string,
+    nodeId: string,
+    patch: PlanNodePatchInput,
+    at: string,
+  ) {
+    const current = yield* readNode(planId, nodeId);
+    if (current === null) return null;
+    const expectedStatus = patch.expectedStatus ?? null;
+    const hasExpectedAttempt = patch.expectedAttemptId !== undefined;
+    const expectedAttempt = patch.expectedAttemptId ?? null;
+    const expectedEpoch = patch.expectedEpoch ?? null;
+    const next = {
+      title: patch.title ?? current.title,
+      spec: patch.spec !== undefined ? patch.spec : current.spec,
+      artifactPath: patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath,
+      reviewSlot: patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot,
+      exclusiveResource:
+        patch.exclusiveResource !== undefined ? patch.exclusiveResource : current.exclusiveResource,
+      ownedFiles: patch.ownedFiles ?? current.ownedFiles,
+      produces: patch.produces ?? current.produces,
+      consumes: patch.consumes ?? current.consumes,
+      allowEmpty: patch.allowEmpty ?? current.allowEmpty,
+      sortKey: patch.sortKey ?? current.sortKey,
+    };
+    const structural =
+      encodeJson(next) !==
+      encodeJson({
+        title: current.title,
+        spec: current.spec,
+        artifactPath: current.artifactPath,
+        reviewSlot: current.reviewSlot,
+        exclusiveResource: current.exclusiveResource,
+        ownedFiles: current.ownedFiles,
+        produces: current.produces,
+        consumes: current.consumes,
+        allowEmpty: current.allowEmpty,
+        sortKey: current.sortKey,
+      });
+    const amendsRunningOwned =
+      current.status === "running" &&
+      patch.ownedFiles !== undefined &&
+      encodeJson(next.ownedFiles) !== encodeJson(current.ownedFiles);
+    if (amendsRunningOwned && patch.amendAttemptId === undefined) {
+      return yield* Effect.die(
+        new Error("updateNode: amendAttemptId is required to change ownedFiles while running."),
+      );
+    }
+    const amendAttemptId = amendsRunningOwned ? patch.amendAttemptId : undefined;
+    const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+        title = ${next.title},
+        allow_empty = ${next.allowEmpty ? 1 : 0},
+        owned_json = ${encodeJson(next.ownedFiles)},
+        produces_json = ${encodeJson(next.produces)},
+        consumes_json = ${encodeJson(next.consumes)},
+        artifact_path = ${next.artifactPath},
+        notes = ${patch.notes !== undefined ? patch.notes : current.notes},
+        spec = ${next.spec},
+        sort_key = ${next.sortKey},
+        review_slot = ${next.reviewSlot},
+        exclusive_resource = ${next.exclusiveResource},
+        revision = revision + 1,
+        updated_at = ${at}
+      WHERE plan_id = ${planId}
+        AND node_id = ${nodeId}
+        AND (${expectedStatus} IS NULL OR status = ${expectedStatus})
+        AND (${hasExpectedAttempt ? 1 : 0} = 0 OR launch_attempt_id IS ${expectedAttempt})
+        AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
+      RETURNING *`;
+    if (rows[0] === undefined) return null;
+    if (amendAttemptId !== undefined) {
+      // T-A1 keeps attempts append-only, so the amended ownedFiles open a new window instead.
+      yield* closeAttemptsSql(planId, nodeId, at);
+      yield* sql`INSERT INTO fork_orch_plan_attempts (
+          plan_id, node_id, launch_attempt_id, owned_json, started_at, ended_at
+        ) VALUES (
+          ${planId}, ${nodeId}, ${amendAttemptId}, ${rows[0].owned_json}, ${at}, NULL
+        )`;
+    }
+    return { node: toNode(rows[0]), structural };
+  });
+
+  const removeNodeSql = Effect.fn("PlanStore.removeNodeSql")(function* (
+    planId: string,
+    nodeId: string,
+  ) {
+    const existing = yield* readNode(planId, nodeId);
+    if (existing === null) return false;
+    yield* sql`DELETE FROM fork_orch_plan_edges WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
+    const rows = yield* sql<{ readonly node_id: string }>`DELETE FROM fork_orch_plan_nodes
+      WHERE plan_id = ${planId} AND node_id = ${nodeId} RETURNING node_id`;
+    return rows.length > 0;
+  });
+
+  const replaceDepsSql = Effect.fn("PlanStore.replaceDepsSql")(function* (
+    planId: string,
+    nodeId: string,
+    dependsOn: ReadonlyArray<string>,
+  ) {
+    const existingRows = yield* sql<{ readonly depends_on: string }>`SELECT depends_on
+      FROM fork_orch_plan_edges WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
+    const existing = new Set(existingRows.map((row) => row.depends_on));
+    const desired = new Set(dependsOn);
+    let changed = false;
+    for (const dep of existing) {
+      if (!desired.has(dep)) {
+        yield* sql`DELETE FROM fork_orch_plan_edges
+          WHERE plan_id = ${planId} AND node_id = ${nodeId} AND depends_on = ${dep}`;
+        changed = true;
+      }
+    }
+    for (const dep of desired) {
+      if (!existing.has(dep)) {
+        yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
+          VALUES (${planId}, ${nodeId}, ${dep})`;
+        changed = true;
+      }
+    }
+    return changed;
+  });
+
   const updateNode = (
     planId: string,
     nodeId: string,
@@ -2765,79 +2968,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     query(
       "Could not update the plan node.",
       Effect.gen(function* () {
-        const current = yield* readNode(planId, nodeId);
-        if (current === null) return null;
         const at = yield* now;
-        const expectedStatus = patch.expectedStatus ?? null;
-        const hasExpectedAttempt = patch.expectedAttemptId !== undefined;
-        const expectedAttempt = patch.expectedAttemptId ?? null;
-        const expectedEpoch = patch.expectedEpoch ?? null;
-        const next = {
-          title: patch.title ?? current.title,
-          spec: patch.spec !== undefined ? patch.spec : current.spec,
-          artifactPath:
-            patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath,
-          reviewSlot: patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot,
-          ownedFiles: patch.ownedFiles ?? current.ownedFiles,
-          produces: patch.produces ?? current.produces,
-          consumes: patch.consumes ?? current.consumes,
-          allowEmpty: patch.allowEmpty ?? current.allowEmpty,
-          sortKey: patch.sortKey ?? current.sortKey,
-        };
-        const structural =
-          encodeJson(next) !==
-          encodeJson({
-            title: current.title,
-            spec: current.spec,
-            artifactPath: current.artifactPath,
-            reviewSlot: current.reviewSlot,
-            ownedFiles: current.ownedFiles,
-            produces: current.produces,
-            consumes: current.consumes,
-            allowEmpty: current.allowEmpty,
-            sortKey: current.sortKey,
-          });
-        const amendsRunningOwned =
-          current.status === "running" &&
-          patch.ownedFiles !== undefined &&
-          encodeJson(next.ownedFiles) !== encodeJson(current.ownedFiles);
-        if (amendsRunningOwned && patch.amendAttemptId === undefined) {
-          return yield* Effect.die(
-            new Error("updateNode: amendAttemptId is required to change ownedFiles while running."),
-          );
-        }
-        const amendAttemptId = amendsRunningOwned ? patch.amendAttemptId : undefined;
-        const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
-            title = ${patch.title ?? current.title},
-            allow_empty = ${(patch.allowEmpty ?? current.allowEmpty) ? 1 : 0},
-            owned_json = ${encodeJson(patch.ownedFiles ?? current.ownedFiles)},
-            produces_json = ${encodeJson(patch.produces ?? current.produces)},
-            consumes_json = ${encodeJson(patch.consumes ?? current.consumes)},
-            artifact_path = ${patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath},
-            notes = ${patch.notes !== undefined ? patch.notes : current.notes},
-            spec = ${patch.spec !== undefined ? patch.spec : current.spec},
-            sort_key = ${patch.sortKey ?? current.sortKey},
-            review_slot = ${patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot},
-            revision = revision + 1,
-            updated_at = ${at}
-          WHERE plan_id = ${planId}
-            AND node_id = ${nodeId}
-            AND (${expectedStatus} IS NULL OR status = ${expectedStatus})
-            AND (${hasExpectedAttempt ? 1 : 0} = 0 OR launch_attempt_id IS ${expectedAttempt})
-            AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
-          RETURNING *`;
-        if (rows[0] === undefined) return null;
-        if (amendAttemptId !== undefined) {
-          // T-A1 keeps attempts append-only, so the amended ownedFiles open a new window instead.
-          yield* closeAttemptsSql(planId, nodeId, at);
-          yield* sql`INSERT INTO fork_orch_plan_attempts (
-              plan_id, node_id, launch_attempt_id, owned_json, started_at, ended_at
-            ) VALUES (
-              ${planId}, ${nodeId}, ${amendAttemptId}, ${rows[0].owned_json}, ${at}, NULL
-            )`;
-        }
-        yield* structural ? markStructuralSql(planId, at) : bumpPlanSql(planId, at);
-        return toNode(rows[0]);
+        const updated = yield* patchNodeSql(planId, nodeId, patch, at);
+        if (updated === null) return null;
+        yield* updated.structural ? markStructuralSql(planId, at) : bumpPlanSql(planId, at);
+        return updated.node;
       }),
     );
 
@@ -2845,16 +2980,84 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     query(
       "Could not remove the plan node.",
       Effect.gen(function* () {
-        const existing = yield* readNode(planId, nodeId);
-        if (existing === null) return false;
-        yield* sql`DELETE FROM fork_orch_plan_edges WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
-        const rows = yield* sql<{ readonly node_id: string }>`DELETE FROM fork_orch_plan_nodes
-          WHERE plan_id = ${planId} AND node_id = ${nodeId} RETURNING node_id`;
-        if (rows.length === 0) return false;
+        const removed = yield* removeNodeSql(planId, nodeId);
+        if (!removed) return false;
         yield* markStructuralSql(planId, yield* now);
         return true;
       }),
     );
+
+  const applyShape = (planId: string, input: ShapeApplyInput): StoreResult<void> => {
+    if (input.writes.length === 0) return Effect.void;
+    return guard(
+      "Could not apply the plan shape update.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const at = yield* now;
+          for (const write of input.writes) {
+            const prefix = write.opPrefix;
+            const wrap = <A>(
+              baseMessage: string,
+              effect: Effect.Effect<A, SqlError>,
+            ): StoreResult<A> =>
+              query(baseMessage, effect).pipe(
+                Effect.mapError((err) =>
+                  prefix === undefined ? err : makeError(`${prefix}: ${err.message}`, err.cause),
+                ),
+              );
+            if (write.kind === "insertNode") {
+              yield* wrap(
+                "Could not add the plan node.",
+                Effect.gen(function* () {
+                  const sortKey = write.input.sortKey ?? (yield* nextNodeSortKeySql(planId));
+                  yield* insertNodeSql(planId, write.input, sortKey, at);
+                  for (const dep of new Set(write.deps)) {
+                    yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
+                      VALUES (${planId}, ${write.input.nodeId}, ${dep})`;
+                  }
+                }),
+              );
+            } else if (write.kind === "patchNode") {
+              const patched = yield* wrap(
+                "Could not update the plan node.",
+                Effect.gen(function* () {
+                  const updated = yield* patchNodeSql(planId, write.nodeId, write.patch, at);
+                  if (updated === null) return null;
+                  if (write.deps !== undefined) {
+                    yield* replaceDepsSql(planId, write.nodeId, write.deps);
+                  }
+                  return updated;
+                }),
+              );
+              if (patched === null) {
+                return yield* makeError(
+                  prefix === undefined
+                    ? `Could not update the plan node "${write.nodeId}".`
+                    : `${prefix}: Could not update the plan node "${write.nodeId}".`,
+                );
+              }
+            } else {
+              const removed = yield* wrap(
+                "Could not remove the plan node.",
+                removeNodeSql(planId, write.nodeId),
+              );
+              if (!removed) {
+                return yield* makeError(
+                  prefix === undefined
+                    ? `Could not remove the plan node "${write.nodeId}".`
+                    : `${prefix}: Could not remove the plan node "${write.nodeId}".`,
+                );
+              }
+            }
+          }
+          yield* query(
+            "Could not bump the plan revision.",
+            input.structural ? markStructuralSql(planId, at) : bumpPlanSql(planId, at),
+          );
+        }),
+      ),
+    );
+  };
 
   const transitionNodeToPending = (
     planId: string,
@@ -3135,26 +3338,9 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     query(
       "Could not update node dependencies.",
       Effect.gen(function* () {
-        const existingRows = yield* sql<{ readonly depends_on: string }>`SELECT depends_on
-          FROM fork_orch_plan_edges WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
-        const existing = new Set(existingRows.map((row) => row.depends_on));
-        const desired = new Set(dependsOn);
-        let changed = false;
-        for (const dep of existing) {
-          if (!desired.has(dep)) {
-            yield* sql`DELETE FROM fork_orch_plan_edges
-              WHERE plan_id = ${planId} AND node_id = ${nodeId} AND depends_on = ${dep}`;
-            changed = true;
-          }
+        if (yield* replaceDepsSql(planId, nodeId, dependsOn)) {
+          yield* markStructuralSql(planId, yield* now);
         }
-        for (const dep of desired) {
-          if (!existing.has(dep)) {
-            yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
-              VALUES (${planId}, ${nodeId}, ${dep})`;
-            changed = true;
-          }
-        }
-        if (changed) yield* markStructuralSql(planId, yield* now);
       }),
     );
 
@@ -3681,6 +3867,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     addNode,
     updateNode,
     removeNode,
+    applyShape,
     transitionNodeToPending,
     transitionNodeStatus,
     claimNode,
