@@ -76,6 +76,22 @@ const MISSING_SIGNATURE_ERROR = errorPayload(
 const INVALID_SIGNATURE_ERROR = errorPayload(
   'Error 400, Message: {"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0: Invalid `signature` in `thinking` block"}}, Status: INVALID_ARGUMENT, Details: []',
 );
+const SPECIFIC_INVALID_ARGUMENT_ERROR = errorPayload(
+  "Error 400, Message: Invalid value at 'contents[2].parts[0]' (data), Base64 decoding failed., Status: INVALID_ARGUMENT, Details: []",
+);
+// Antigravity 1.5 renders the same generic abort as "STATUS (code NNN): message" before the HTTP body.
+const STATUS_INVALID_ARGUMENT_ERROR = Buffer.concat([
+  Buffer.from([0x12, 0x40]),
+  Buffer.from(
+    'INVALID_ARGUMENT (code 400): Request contains an invalid argument.\u001a\u0090\u0001HTTP 400 Bad Request\n\n{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}',
+  ),
+]);
+const STATUS_SPECIFIC_INVALID_ARGUMENT_ERROR = Buffer.concat([
+  Buffer.from([0x12, 0x40]),
+  Buffer.from(
+    "INVALID_ARGUMENT (code 400): Invalid value at 'contents[2].parts[0]' (data), Base64 decoding failed.\u001aHTTP 400 Bad Request",
+  ),
+]);
 const NOT_FOUND_ERROR = errorPayload(
   "Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: []",
 );
@@ -313,6 +329,55 @@ describe("watchAntigravityPromptOutcome", () => {
             }),
             resumeWith: "continue",
           },
+        );
+      }
+      // A generic 400 after the model started answering is a transient backend abort; elsewhere it stays fatal.
+      for (const error of [INVALID_ARGUMENT_ERROR, STATUS_INVALID_ARGUMENT_ERROR]) {
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [PLANNER_RESPONSE, reply],
+            [ERROR_MESSAGE, error],
+          ]),
+          {
+            ...reusable({
+              class: "provider_error",
+              message: "Request contains an invalid argument.",
+              code: "INVALID_ARGUMENT",
+              retryable: true,
+            }),
+            resumeWith: "continue",
+          },
+        );
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [ERROR_MESSAGE, error],
+          ]),
+          reusable({
+            class: "provider_error",
+            message: "Request contains an invalid argument.",
+            code: "INVALID_ARGUMENT",
+            retryable: false,
+          }),
+        );
+      }
+      for (const error of [
+        SPECIFIC_INVALID_ARGUMENT_ERROR,
+        STATUS_SPECIFIC_INVALID_ARGUMENT_ERROR,
+      ]) {
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [PLANNER_RESPONSE, reply],
+            [ERROR_MESSAGE, error],
+          ]),
+          reusable({
+            class: "provider_error",
+            message: "Invalid value at 'contents[2].parts[0]' (data), Base64 decoding failed.",
+            code: "INVALID_ARGUMENT",
+            retryable: false,
+          }),
         );
       }
       // A 404 before the model answered is an unknown or unentitled model.
