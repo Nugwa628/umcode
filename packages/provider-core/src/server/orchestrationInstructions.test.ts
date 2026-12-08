@@ -166,17 +166,17 @@ const proxyLine = (policy?: AgentPolicy) => {
   return prompt.slice(start, prompt.indexOf("\n", start));
 };
 
-// sha256 and byte length of each section on main (5803e48ca5), without and with nativeSubagents.
+// sha256 and byte length of each section on main (5803e48ca5) plus the Umcode plain-Markdown thread link rule, without and with nativeSubagents.
 const MAIN_SECTIONS: Array<[number, string]> = [
   [1197, "44b89045ef7b3a961f05077ef3764896e264d56cea607e4cd21bbd23e4d5302e"],
-  [1752, "74c059dc589f2ae262039aad71fe9c5fa014368dad39f5202e774031248bb5e7"],
+  [1801, "3e47d509c80af9614bd25b850ebab8c3f1af2d58e8f1763bb1618f204a8e59ce"],
   [867, "ac7bb65afd9126b9de59b27c3cf4643f702f3b0cbe65b99af149014fe6ec7597"],
 ];
 const MAIN_NATIVE_FIRST: [number, string] = [
   1508,
   "30987e5b81dd7b078848180c7e80c439a03c6ef7eb03c12410fcc6142a28b478",
 ];
-const MAIN_FULL = "80def8505d5217e1606fe5ef54802df85e90a6a6d96205f1d9c7a35cd54bf1a9";
+const MAIN_FULL = "2455c54995d0d4e873e527f802ed8ef048881430c79017dd72ad13125979a2c5";
 const MAIN_PROXY =
   "Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.";
 
@@ -219,6 +219,12 @@ describe("T3 orchestration instructions by agent policy", () => {
     assert.equal(await sha256(T3_CODE_ORCHESTRATION_INSTRUCTIONS), MAIN_FULL);
     assert.equal(proxyLine(), MAIN_PROXY);
     assert.equal(proxyLine(TIERS.root), MAIN_PROXY);
+  });
+
+  it("tells every tier to paste thread links as plain Markdown, never in backticks", () => {
+    for (const policy of [undefined, ...Object.values(TIERS), FANOUT]) {
+      assert.include(textOf(policy), "never wrap it in backticks");
+    }
   });
 
   it("keeps every section of every tier under Codex's 4,000-byte entry limit", () => {

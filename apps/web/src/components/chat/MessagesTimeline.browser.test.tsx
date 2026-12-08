@@ -2490,6 +2490,34 @@ describe("MessagesTimeline agent messages", () => {
     expect(screen.text()).toContain("drops the index");
   });
 
+  it("folds Umcode watchdog notes to one clean line and expands them on click", async () => {
+    setup();
+    const note = `[Umcode watchdog] [Audit shadow passes](t3-thread://v2/env-1/thread-1) is running heavy (250k tokens · 133 items) and is still working. Stop it with task_cancel node:delegated-task:abc-123.`;
+    await using screen = await renderTimeline([
+      message(
+        note,
+        { createdBy: "agent", creationSource: "server" },
+        "message:umcode-orch:quiet:thread-1:5",
+      ),
+    ]);
+    expect(screen.text()).not.toContain("Sent by T3 Code");
+    const row = screen.button(/^Umcode watchdog/);
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(row.textContent).toContain(
+      "Audit shadow passes is running heavy (250k tokens · 133 items)",
+    );
+    expect(row.textContent).not.toContain("[Umcode watchdog]");
+    expect(row.textContent).not.toContain("t3-thread://");
+    expect(row.textContent).not.toContain("node:delegated-task");
+    expect(screen.container.querySelector("[data-user-message-body]")).toBeNull();
+
+    await click(row);
+    expect(screen.button(/^Umcode watchdog/).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.container.querySelector("[data-user-message-body]")?.textContent).toContain(
+      "is still working",
+    );
+  });
+
   it("reveals a find match inside a folded agent message", async () => {
     setup();
     const text = `${"Checked the next file.\n\n".repeat(16)}The migration drops the index.`;

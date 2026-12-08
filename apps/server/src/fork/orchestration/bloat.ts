@@ -3,14 +3,11 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
-import { linkOf } from "./context.ts";
-import { deliver } from "./outbox.ts";
 import { OrchStore, type MemberRow, type ModeRow, type RoleRow } from "./store.ts";
 import { publishTodoChange } from "./todos.ts";
-import { workerOf } from "./watchdog.ts";
 
-export const BLOAT_TOKENS = 250_000;
-export const BLOAT_ITEMS = 150;
+export const BLOAT_TOKENS = 400_000;
+export const BLOAT_ITEMS = 200;
 const CTX_PREFIX = "bloat_ctx:";
 
 export const num = (value: unknown): number | undefined =>
@@ -40,19 +37,6 @@ export const bloatMetricText = (input: {
   ]
     .filter((part) => part !== null)
     .join(" · ");
-
-export const bloatNoteText = (input: {
-  readonly link: string;
-  readonly metric: string;
-  readonly taskId: string | null;
-  readonly worker: { readonly label: string; readonly scriptRunId: string } | null;
-}): string => {
-  if (input.worker !== null) {
-    return `[Umcode watchdog] ${input.link} (worker ${input.worker.label} of script ${input.worker.scriptRunId}) is running heavy (${input.metric}). Inspect with t3_thread_read; stop the script with t3_workflow_script action=stop runId=${input.worker.scriptRunId} if it should not continue (this stops the whole script). No action is needed if this is expected.`;
-  }
-  const stop = input.taskId === null ? "" : ` with task_cancel ${input.taskId}`;
-  return `[Umcode watchdog] ${input.link} is running heavy (${input.metric}) and is still working. Consider steering it to wrap up, splitting the remaining work into a new task, or stopping it${stop}. No action is needed if this is expected.`;
-};
 
 const BaselineSchema = Schema.Struct({
   context: Schema.String,
@@ -448,7 +432,7 @@ export const evaluateBloat = Effect.fn("OrchBloat.evaluate")(function* (member: 
       const same = found !== null && found.detail.context === context ? found : null;
       const armed = same === null || same.detail.recovered === true || runChanged;
       if (over) {
-        if (!armed) return { row: null, changed: false };
+        if (!armed) return { raised: false, changed: false };
         const episode = `b${(found === null ? 0 : parseBloatSeq(found.episode)) + 1}`;
         const cleared = yield* store.todos.clearFlags({ threadId: id, kind: "worker_bloat" });
         const raised = yield* store.todos.raiseFlag({
@@ -462,25 +446,9 @@ export const evaluateBloat = Effect.fn("OrchBloat.evaluate")(function* (member: 
             message: metric,
           },
         });
-        if (!raised) return { row: null, changed: cleared.length > 0 };
-        const row = yield* store.enqueueOutbox({
-          commandId: `command:umcode-orch:worker_bloat:${id}:${episode}`,
-          messageId: `message:umcode-orch:worker_bloat:${id}:${episode}`,
-          threadId: member.parentThreadId,
-          kind: "worker_bloat",
-          dedupeKey: `worker_bloat:${id}:${episode}`,
-          text: bloatNoteText({
-            link: linkOf(id),
-            metric,
-            taskId: member.taskId,
-            worker: workerOf(member),
-          }),
-          createdBy: "agent",
-        });
-        yield* store.todos.markFlagNotified({ threadId: id, kind: "worker_bloat", episode });
-        return { row, changed: true };
+        return { raised, changed: raised || cleared.length > 0 };
       }
-      if (same === null || same.detail.recovered === true) return { row: null, changed: false };
+      if (same === null || same.detail.recovered === true) return { raised: false, changed: false };
       yield* store.todos.setFlagDetail(same, { ...same.detail, recovered: true });
       const cleared =
         same.clearedAt === null
@@ -490,13 +458,12 @@ export const evaluateBloat = Effect.fn("OrchBloat.evaluate")(function* (member: 
               episode: same.episode,
             })
           : [];
-      return { row: null, changed: cleared.length > 0 };
+      return { raised: false, changed: cleared.length > 0 };
     }),
   );
   if (outcome.changed) yield* publishTodoChange(store, id).pipe(Effect.ignore);
-  if (outcome.row !== null) yield* deliver(outcome.row).pipe(Effect.ignore);
   return {
-    raised: outcome.row !== null,
+    raised: outcome.raised,
     keepContext: context,
     deleted: false,
   } satisfies BloatResult;

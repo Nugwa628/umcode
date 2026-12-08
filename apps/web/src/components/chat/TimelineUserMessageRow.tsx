@@ -49,6 +49,7 @@ import {
 } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
+import { parseUmcodeSystemNote } from "../../fork/orchestration/systemNote";
 import { FreshSessionRow, ModelSwitchRow } from "./V2LifecycleRow";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { AttachmentImage } from "../media/AttachmentImage";
@@ -543,8 +544,13 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
     (attachment) => !isImageAttachment(attachment) && !isFileAttachment(attachment),
   );
   const userMessage = resolveUserMessagePresentation(row.message);
-  // Messages from other agents fold to one line so the user's own messages stay easy to find.
-  const folded = userMessage.attribution === "agent";
+  const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
+  const systemNote =
+    userMessage.attribution === "t3code"
+      ? parseUmcodeSystemNote({ messageId: row.message.id, text: resolvedContext.text })
+      : null;
+  // Messages from other agents and Umcode orchestration notes fold to one line so the user's own messages stay easy to find.
+  const folded = userMessage.attribution === "agent" || systemNote !== null;
   const [expanded, setExpanded] = useState(false);
   const revealFoldRef = findRevealRef(() => setExpanded(true));
   const senderShell = useQuietThreadShell(folded ? senderRef : null);
@@ -556,7 +562,6 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   const canOpenSender =
     senderRef !== null &&
     (row.message.linkedSender === undefined || linkedSenderEnvironment !== null);
-  const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
   const annotationImages = new Map(
     resolvedContext.records.flatMap((candidate) => {
       const record = asKnownContextRecord(candidate);
@@ -677,6 +682,8 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           : [];
       })
     : [];
+  const foldLabel =
+    systemNote === null ? senderLabel : systemNote.watchdog ? "Umcode watchdog" : "Umcode";
   const copyRecords = mediaOnly ? mediaCopyRecords : resolvedContext.records;
   const contextClipboardFragment =
     copyRecords.length === 0
@@ -961,9 +968,9 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   return (
     <div
       className="group @container flex flex-col items-end gap-1"
-      data-user-message-attribution={folded ? "agent" : undefined}
+      data-user-message-attribution={systemNote ? "t3code" : folded ? "agent" : undefined}
     >
-      {userMessage.attribution === "t3code" ? (
+      {userMessage.attribution === "t3code" && !folded ? (
         <p
           className="me-1 text-2xs text-muted-foreground/70"
           data-user-message-attribution="t3code"
@@ -1012,7 +1019,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         {mediaAboveText ? null : (
           <MessageAuthorHeading>
             {folded
-              ? senderLabel
+              ? foldLabel
               : userMessage.guestName === undefined
                 ? gt({ context: "author of the user's own message" })`You`
                 : gt`${{ name: userMessage.guestName }} (guest)`}
@@ -1021,9 +1028,9 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         {folded ? (
           <FoldedMessageHeader
             icon={MessagesSquareIcon}
-            label={senderLabel}
-            fitLabel={!senderTitle}
-            summary={foldSummary}
+            label={foldLabel}
+            fitLabel={systemNote !== null || !senderTitle}
+            summary={systemNote === null ? foldSummary : systemNote.summary}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}
           />

@@ -89,7 +89,7 @@ export const quietNoteText = (input: QuietNoteInput): string => {
 const isAntigravity = (instanceId: string) =>
   providerSnapshot(instanceId)?.driver === "antigravity";
 
-export const workerOf = (member: MemberRow) =>
+const workerOf = (member: MemberRow) =>
   member.kind === "script_worker" && member.scriptRunId !== null
     ? {
         label: `${member.callName ?? "call"}${(member.attempt ?? 0) > 0 ? ` (attempt ${member.attempt})` : ""}`,
