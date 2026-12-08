@@ -56,6 +56,8 @@ import {
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { deviceSignInAvailable } from "~/cloud/connectCliAuth";
+import { DeviceSignInCloudLinkRow } from "./DeviceSignInCloudLinkRow";
 import { useT3ConnectTurnOn } from "~/cloud/useT3ConnectTurnOn";
 import { useCloudLinkController } from "~/cloud/useCloudLinkController";
 import { usePrimaryCloudLinkState } from "~/cloud/cloudLinkState";
@@ -918,7 +920,11 @@ export function CloudLinkRow({
   readonly connectDeviceApproval: ConnectDeviceApprovalControl | null;
 }) {
   const gt = useGT();
-  if (!hasCloudPublicConfig()) return null;
+  if (!hasCloudPublicConfig()) {
+    return deviceSignInAvailable() && canReadRelay ? (
+      <DeviceSignInCloudLinkRow environmentId={environmentId} canManageRelay={canManageRelay} />
+    ) : null;
+  }
   if (!canReadRelay) {
     return (
       <SettingsRow

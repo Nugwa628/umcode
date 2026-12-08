@@ -5,7 +5,11 @@ import {
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import {
+  cancelDeviceSignIn as cancelDeviceSignInWithCloud,
   checkCloudReachability,
+  deviceSignOut as deviceSignOutFromCloud,
+  pollDeviceSignIn as pollDeviceSignInWithCloud,
+  startDeviceSignIn as startDeviceSignInWithCloud,
   linkEnvironmentToCloud,
   readCloudLinkState,
   type CloudLinkMode,
@@ -58,4 +62,31 @@ export const checkReachability = createRuntimeCommand(connectionAtomRuntime, {
 export const readLinkState = createRuntimeCommand(connectionAtomRuntime, {
   label: "web:cloud:read-link-state",
   execute: (input: { readonly target: CloudLinkTarget }) => readCloudLinkState(input),
+});
+
+export const startDeviceSignIn = createRuntimeCommand(connectionAtomRuntime, {
+  label: "web:cloud:start-device-sign-in",
+  scheduler: cloudLinkScheduler,
+  concurrency: cloudLinkConcurrency,
+  execute: (input: { readonly target: CloudLinkTarget; readonly mode: CloudLinkMode }) =>
+    startDeviceSignInWithCloud(input),
+});
+
+export const pollDeviceSignIn = createRuntimeCommand(connectionAtomRuntime, {
+  label: "web:cloud:poll-device-sign-in",
+  execute: (input: { readonly target: CloudLinkTarget; readonly attemptId: string }) =>
+    pollDeviceSignInWithCloud(input),
+});
+
+export const cancelDeviceSignIn = createRuntimeCommand(connectionAtomRuntime, {
+  label: "web:cloud:cancel-device-sign-in",
+  execute: (input: { readonly target: CloudLinkTarget; readonly attemptId: string }) =>
+    cancelDeviceSignInWithCloud(input),
+});
+
+export const deviceSignOut = createRuntimeCommand(connectionAtomRuntime, {
+  label: "web:cloud:device-sign-out",
+  scheduler: cloudLinkScheduler,
+  concurrency: cloudLinkConcurrency,
+  execute: (input: { readonly target: CloudLinkTarget }) => deviceSignOutFromCloud(input),
 });

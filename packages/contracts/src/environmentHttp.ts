@@ -565,6 +565,42 @@ export const EnvironmentCloudLinkStateResult = Schema.Struct({
 });
 export type EnvironmentCloudLinkStateResult = typeof EnvironmentCloudLinkStateResult.Type;
 
+export const EnvironmentCloudDeviceSignInMode = Schema.Literals(["managed", "publish_only"]);
+export type EnvironmentCloudDeviceSignInMode = typeof EnvironmentCloudDeviceSignInMode.Type;
+
+export const EnvironmentCloudDeviceSignInStartRequest = Schema.Struct({
+  mode: EnvironmentCloudDeviceSignInMode,
+});
+export type EnvironmentCloudDeviceSignInStartRequest =
+  typeof EnvironmentCloudDeviceSignInStartRequest.Type;
+
+/**
+ * A device-code sign-in the server started with its CLI OAuth client, for clients without in-app
+ * Clerk. The OAuth device code stays on the server; clients poll by `attemptId`.
+ */
+export const EnvironmentCloudDeviceSignInStartResult = Schema.Struct({
+  attemptId: Schema.String,
+  userCode: Schema.String,
+  verificationUrl: Schema.String,
+  intervalSeconds: Schema.Number,
+  expiresInSeconds: Schema.Number,
+});
+export type EnvironmentCloudDeviceSignInStartResult =
+  typeof EnvironmentCloudDeviceSignInStartResult.Type;
+
+export const EnvironmentCloudDeviceSignInAttemptRequest = Schema.Struct({
+  attemptId: Schema.String,
+});
+export type EnvironmentCloudDeviceSignInAttemptRequest =
+  typeof EnvironmentCloudDeviceSignInAttemptRequest.Type;
+
+export const EnvironmentCloudDeviceSignInPollResult = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("pending"), retryAfterSeconds: Schema.Number }),
+  Schema.Struct({ status: Schema.Literal("linked"), identity: Schema.NullOr(Schema.String) }),
+]);
+export type EnvironmentCloudDeviceSignInPollResult =
+  typeof EnvironmentCloudDeviceSignInPollResult.Type;
+
 export const EnvironmentCloudPreferencesRequest = Schema.Struct({
   publishAgentActivity: Schema.Boolean,
   holdWebhooksWhileOffline: Schema.optional(Schema.Boolean),
@@ -1049,6 +1085,36 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
       headers: OptionalBearerHeaders,
       payload: Schema.Struct({ liveActivitiesEnabled: Schema.Boolean }),
       success: Schema.Struct({ ok: Schema.Boolean }),
+      error: EnvironmentHttpCloudErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("deviceSignInStart", "/api/connect/device-sign-in", {
+      headers: OptionalBearerHeaders,
+      payload: EnvironmentCloudDeviceSignInStartRequest,
+      success: EnvironmentCloudDeviceSignInStartResult,
+      error: EnvironmentHttpCloudErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("deviceSignInPoll", "/api/connect/device-sign-in/poll", {
+      headers: OptionalBearerHeaders,
+      payload: EnvironmentCloudDeviceSignInAttemptRequest,
+      success: EnvironmentCloudDeviceSignInPollResult,
+      error: [...EnvironmentHttpCloudErrors, EnvironmentCloudEndpointUnavailableError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("deviceSignInCancel", "/api/connect/device-sign-in/cancel", {
+      headers: OptionalBearerHeaders,
+      payload: EnvironmentCloudDeviceSignInAttemptRequest,
+      error: EnvironmentHttpCloudErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("deviceSignOut", "/api/connect/device-sign-out", {
+      headers: OptionalBearerHeaders,
+      success: EnvironmentCloudRelayConfigResult,
       error: EnvironmentHttpCloudErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )

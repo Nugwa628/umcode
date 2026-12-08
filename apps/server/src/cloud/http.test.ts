@@ -12,11 +12,12 @@ import {
   RelayEnvironmentLinkProofPayload,
   type RelayLinkProofRequest,
 } from "@t3tools/contracts/relay";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { HttpClient, HttpServer } from "effect/http";
+import { HttpClient, HttpClientResponse, HttpServer } from "effect/http";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -108,9 +109,44 @@ const layerLinkProofRoutes = HttpApiBuilder.layer(LinkProofTestApi).pipe(
     Layer.mock(HttpServer.HttpServer)({
       address: NetAddress.inetAddressFromIpStringUnsafe("0.0.0.0", 3773),
     }),
+    // Only Clerk's device-authorization endpoints answer; the relay is never called.
     Layer.succeed(
       HttpClient.HttpClient,
-      HttpClient.make(() => Effect.die("Unexpected relay call")),
+      HttpClient.make((request) => {
+        switch (request.url) {
+          case "https://clerk.example.test/oauth/device_authorization":
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  device_code: "device-code",
+                  user_code: "ABCD-EFGH",
+                  verification_uri: "https://accounts.example.test/oauth/device",
+                  expires_in: 600,
+                  interval: 0,
+                }),
+              ),
+            );
+          case "https://clerk.example.test/oauth/token":
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({ error: "authorization_pending" }, { status: 400 }),
+              ),
+            );
+          default:
+            return Effect.die("Unexpected relay call");
+        }
+      }),
+    ),
+    ConfigProvider.layer(
+      ConfigProvider.fromEnv({
+        env: {
+          T3CODE_RELAY_URL: "https://relay.example.test",
+          T3CODE_CLERK_PUBLISHABLE_KEY: `pk_test_${btoa("clerk.example.test$")}`,
+          T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "cli-client-id",
+        },
+      }),
     ),
   ]),
   Layer.provideMerge(ServerSecretStore.layer),
@@ -313,6 +349,85 @@ describe("link proof over a non-loopback transport", () => {
       for (const path of ["/api/t3-connect/health", "/api/t3-connect/mint-credential"]) {
         expect((yield* post(path, payload)).status, path).toBe(413);
       }
+    }),
+  );
+});
+
+describe("device sign-in over HTTP", () => {
+  const deviceSignInPaths = [
+    "/api/connect/device-sign-in",
+    "/api/connect/device-sign-in/poll",
+    "/api/connect/device-sign-in/cancel",
+  ];
+  const payloadFor = (path: string) =>
+    path === "/api/connect/device-sign-in" ? { mode: "managed" } : { attemptId: "unknown" };
+
+  it.effect("requires relay configure and write permission to sign in, and write to sign out", () =>
+    Effect.gen(function* () {
+      const { post, exchange } = yield* linkProofClient;
+      const desktop = yield* exchange(DESKTOP_BOOTSTRAP_TOKEN);
+      const pair = (scopes: ReadonlyArray<string>) =>
+        post("/api/auth/pairing-token", { scopes }, { authorization: `Bearer ${desktop}` }).pipe(
+          Effect.flatMap(responseJson),
+          Effect.flatMap((paired) => exchange((paired as { credential: string }).credential)),
+        );
+      const configureOnly = yield* pair(["relay:read", "relay:configure"]);
+      const writeOnly = yield* pair(["relay:read", "relay:write"]);
+      for (const path of [...deviceSignInPaths, "/api/connect/device-sign-out"]) {
+        expect((yield* post(path, payloadFor(path))).status, path).toBe(401);
+      }
+      for (const path of deviceSignInPaths) {
+        for (const token of [configureOnly, writeOnly]) {
+          const response = yield* post(path, payloadFor(path), {
+            authorization: `Bearer ${token}`,
+          });
+          expect(response.status, path).toBe(403);
+        }
+      }
+      const signOut = yield* post(
+        "/api/connect/device-sign-out",
+        {},
+        { authorization: `Bearer ${configureOnly}` },
+      );
+      expect(signOut.status).toBe(403);
+      expect(yield* responseJson(signOut)).toMatchObject({ requiredPermission: "relay:write" });
+    }),
+  );
+
+  it.effect("keeps sign-in responses out of caches and answers a stale attempt with 400", () =>
+    Effect.gen(function* () {
+      const { post, exchange } = yield* linkProofClient;
+      const authorization = `Bearer ${yield* exchange(DESKTOP_BOOTSTRAP_TOKEN)}`;
+      const started = yield* post(
+        "/api/connect/device-sign-in",
+        { mode: "managed" },
+        { authorization },
+      );
+      expect(started.status).toBe(200);
+      expect(started.headers.get("cache-control")).toBe("no-store");
+      expect(started.headers.get("pragma")).toBe("no-cache");
+      const { attemptId } = (yield* responseJson(started)) as { attemptId: string };
+
+      yield* TestClock.adjust("1 second");
+      const polled = yield* post(
+        "/api/connect/device-sign-in/poll",
+        { attemptId },
+        { authorization },
+      );
+      expect(polled.status).toBe(200);
+      expect(polled.headers.get("cache-control")).toBe("no-store");
+      expect(polled.headers.get("pragma")).toBe("no-cache");
+      expect(yield* responseJson(polled)).toEqual({ status: "pending", retryAfterSeconds: 1 });
+
+      const stale = yield* post(
+        "/api/connect/device-sign-in/poll",
+        { attemptId: "unknown" },
+        { authorization },
+      );
+      expect(stale.status).toBe(400);
+      expect(yield* responseJson(stale)).toMatchObject({
+        message: new CloudLink.CloudLinkDeviceSignInRejectedError({ reason: "expired" }).message,
+      });
     }),
   );
 });

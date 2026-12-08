@@ -63,6 +63,7 @@ const connectErrorCases = {
   CloudLinkRelayConfigInvalidError: badRequest,
   CloudLinkOriginInvalidError: badRequest,
   CloudLinkNotLinkedError: badRequest,
+  CloudLinkDeviceSignInRejectedError: badRequest,
   CloudLinkAccountMismatchError: conflict,
   CloudLinkAuthorizationMissingError: unauthorized,
   CloudLinkProofRejectedError: unauthorized,
@@ -107,6 +108,11 @@ const toHttpErrorOrUnavailable = <A, R>(
       internalServerError(error, error),
     ),
   );
+
+// Signing in links the environment, which needs both relay configuration and relay preferences.
+const requireDeviceSignInScopes = requireEnvironmentScope(AuthRelayConfigureScope).pipe(
+  Effect.andThen(requireEnvironmentScope(AuthRelayWriteScope)),
+);
 
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
@@ -158,6 +164,29 @@ export const layer = HttpApiBuilder.group(
           Effect.andThen(
             toHttpError(cloudLink.updateLiveActivityPreference(payload.liveActivitiesEnabled)),
           ),
+        ),
+      )
+      .handle("deviceSignInStart", ({ payload }) =>
+        Effect.gen(function* () {
+          yield* requireDeviceSignInScopes;
+          const started = yield* toHttpError(cloudLink.startDeviceSignIn(payload));
+          yield* appendCloudCredentialResponseHeaders;
+          return started;
+        }),
+      )
+      .handle("deviceSignInPoll", ({ payload }) =>
+        Effect.gen(function* () {
+          yield* requireDeviceSignInScopes;
+          yield* appendCloudCredentialResponseHeaders;
+          return yield* toHttpErrorOrUnavailable(cloudLink.pollDeviceSignIn(payload));
+        }),
+      )
+      .handle("deviceSignInCancel", ({ payload }) =>
+        requireDeviceSignInScopes.pipe(Effect.andThen(cloudLink.cancelDeviceSignIn(payload))),
+      )
+      .handle("deviceSignOut", () =>
+        requireEnvironmentScope(AuthRelayWriteScope).pipe(
+          Effect.andThen(toHttpError(cloudLink.deviceSignOut())),
         ),
       )
       .handle("health", ({ payload }) =>

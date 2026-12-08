@@ -81,6 +81,29 @@ export function clerkFrontendApiHostnameFromPublishableKey(publishableKey: strin
   return parseClerkFrontendApi(publishableKey).hostname;
 }
 
+/**
+ * Clerk serves its device verification page from the Frontend API host or the Account Portal beside
+ * it (`clerk.example.com` → `accounts.example.com`; `x.clerk.accounts.dev` → `x.accounts.dev`).
+ */
+export function isClerkDeviceVerificationUrl(value: string, publishableKey: string): boolean {
+  const url = URL.parse(value);
+  if (url === null || url.protocol !== "https:" || url.username || url.password || url.port) {
+    return false;
+  }
+  let frontendApi: string;
+  try {
+    frontendApi = clerkFrontendApiHostnameFromPublishableKey(publishableKey);
+  } catch {
+    return false;
+  }
+  const accountPortal = frontendApi.startsWith("clerk.")
+    ? `accounts.${frontendApi.slice("clerk.".length)}`
+    : frontendApi.endsWith(".clerk.accounts.dev")
+      ? `${frontendApi.slice(0, -".clerk.accounts.dev".length)}.accounts.dev`
+      : null;
+  return url.hostname === frontendApi || url.hostname === accountPortal;
+}
+
 export function relayClerkTokenOptions(template: string) {
   return {
     template,

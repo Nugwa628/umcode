@@ -7,6 +7,8 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import type { HttpClient } from "effect/http";
 import {
   EnvironmentCloudEndpointUnavailableError,
+  type EnvironmentCloudDeviceSignInPollResult,
+  type EnvironmentCloudDeviceSignInStartResult,
   type EnvironmentCloudLinkStateResult,
   type EnvironmentConnectReachability,
   EnvironmentHttpBadRequestError,
@@ -494,6 +496,106 @@ export const linkEnvironmentToCloud: (input: {
       message: msg("Could not configure environment relay access."),
       withDetail: ({ detail }: { detail: string }) =>
         msg`Could not configure environment relay access: ${{ detail }}`,
+    },
+  );
+});
+
+/** Starts a browser sign-in that the environment completes with its own CLI OAuth client. */
+export const startDeviceSignIn: (input: {
+  readonly target: CloudLinkTarget;
+  readonly mode: CloudLinkMode;
+}) => Effect.Effect<
+  EnvironmentCloudDeviceSignInStartResult,
+  CloudEnvironmentLinkError,
+  CloudLinkServices
+> = Effect.fn("linkEnvironment.startDeviceSignIn")(function* (input: {
+  readonly target: CloudLinkTarget;
+  readonly mode: CloudLinkMode;
+}) {
+  if (input.mode === "managed") {
+    yield* ensureRelayClientAvailable(input.target.environmentId);
+  }
+  return yield* connectRequest(
+    input.target,
+    {
+      method: "POST",
+      url: (urls) => urls.deviceSignInStart(),
+      request: ({ client, headers }) =>
+        client.deviceSignInStart({ headers, payload: { mode: input.mode } }),
+    },
+    {
+      message: msg("Could not start T3 Connect sign-in."),
+      withDetail: ({ detail }: { detail: string }) =>
+        msg`Could not start T3 Connect sign-in: ${{ detail }}`,
+    },
+  );
+});
+
+export const pollDeviceSignIn: (input: {
+  readonly target: CloudLinkTarget;
+  readonly attemptId: string;
+}) => Effect.Effect<
+  EnvironmentCloudDeviceSignInPollResult,
+  CloudEnvironmentLinkError,
+  CloudLinkServices
+> = Effect.fn("linkEnvironment.pollDeviceSignIn")(function* (input: {
+  readonly target: CloudLinkTarget;
+  readonly attemptId: string;
+}) {
+  return yield* connectRequest(
+    input.target,
+    {
+      method: "POST",
+      url: (urls) => urls.deviceSignInPoll(),
+      request: ({ client, headers }) =>
+        client.deviceSignInPoll({ headers, payload: { attemptId: input.attemptId } }),
+    },
+    {
+      message: msg("Could not finish T3 Connect sign-in."),
+      withDetail: ({ detail }: { detail: string }) =>
+        msg`Could not finish T3 Connect sign-in: ${{ detail }}`,
+    },
+  );
+});
+
+export const cancelDeviceSignIn: (input: {
+  readonly target: CloudLinkTarget;
+  readonly attemptId: string;
+}) => Effect.Effect<void, CloudEnvironmentLinkError, CloudLinkServices> = Effect.fn(
+  "linkEnvironment.cancelDeviceSignIn",
+)(function* (input: { readonly target: CloudLinkTarget; readonly attemptId: string }) {
+  yield* connectRequest(
+    input.target,
+    {
+      method: "POST",
+      url: (urls) => urls.deviceSignInCancel(),
+      request: ({ client, headers }) =>
+        client.deviceSignInCancel({ headers, payload: { attemptId: input.attemptId } }),
+    },
+    {
+      message: msg("Could not cancel T3 Connect sign-in."),
+      withDetail: ({ detail }: { detail: string }) =>
+        msg`Could not cancel T3 Connect sign-in: ${{ detail }}`,
+    },
+  );
+});
+
+export const deviceSignOut: (input: {
+  readonly target: CloudLinkTarget;
+}) => Effect.Effect<void, CloudEnvironmentLinkError, CloudLinkServices> = Effect.fn(
+  "linkEnvironment.deviceSignOut",
+)(function* (input: { readonly target: CloudLinkTarget }) {
+  yield* connectRequest(
+    input.target,
+    {
+      method: "POST",
+      url: (urls) => urls.deviceSignOut(),
+      request: ({ client, headers }) => client.deviceSignOut({ headers }),
+    },
+    {
+      message: msg("Could not sign out of T3 Connect."),
+      withDetail: ({ detail }: { detail: string }) =>
+        msg`Could not sign out of T3 Connect: ${{ detail }}`,
     },
   );
 });
