@@ -14,6 +14,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import { delegateRequestKey } from "../admission.ts";
 import { delegateRouted, failoverClientRequestId, forkDelegate } from "../delegate.ts";
 import { applyMode } from "../membership.ts";
+import { putMember } from "../membershipCache.ts";
 import { layerMemory, OrchStore, OrchStoreError } from "../store.ts";
 import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "../testkit.ts";
 import { resetLiveRolesForTests } from "./cache.ts";
@@ -656,6 +657,140 @@ it.effect(
       expect(JSON.parse(route!.failedJson)).toEqual([
         expect.objectContaining({ providerInstanceId: "codex", model: "workspace-model" }),
       ]);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+const callerScope = (threadId: string) =>
+  ({
+    ...scope,
+    thread: { ...scope.thread, threadId },
+  }) as unknown as McpInvocationContext.McpInvocationScope;
+
+const asFanout = (threadId: string, roleSlug: string) =>
+  Effect.gen(function* () {
+    yield* (yield* OrchStore).upsertMember({
+      threadId,
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      roleSlug,
+      roleSource: "orch_delegate",
+      source: "delegate",
+    });
+    putMember(threadId, {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "root",
+      roleSlug,
+    });
+  });
+
+it.effect(
+  "refuses a worker part before routing for the root and a lead, then routes it for its fan-out",
+  () => {
+    const { layer, world } = harness([freshClaude, codex]);
+    world.child("root", "lead", "task-lead");
+    world.child("root", "fan", "task-fan");
+    return Effect.gen(function* () {
+      resetRolesSnapshotForTests();
+      resetLiveRolesForTests();
+      const roles = yield* (yield* OrchStore).listRoles();
+      yield* saveRole("mechanical-implementer", {
+        chain: [opus],
+        expectedRevision: roles.find((role) => role.slug === "mechanical-implementer")!.revision,
+      });
+      yield* asFanout("lead", "lead");
+      yield* asFanout("fan", "fanout-orchestrator");
+      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+      const run = (next: OrchestratorMcpDelegateTaskInput) => {
+        seen.push(next);
+        return Effect.succeed(resultOf("task-part", "child-part"));
+      };
+      const request = (id: string) => ({ task: "Apply it", clientRequestId: id }) as never;
+      const options = { roleSlug: "mechanical-implementer" };
+      for (const threadId of ["root", "lead"]) {
+        const refusal = yield* delegateRouted(
+          callerScope(threadId),
+          request(`refused-${threadId}`),
+          run,
+          options,
+        ).pipe(Effect.flip);
+        expect(refusal.message, threadId).toContain(
+          "is the worker part of `fanout-orchestrator`; only a fanout-orchestrator launches it.",
+        );
+        expect(
+          yield* (yield* OrchStore).getRoute(`command:mcp:ns:delegate-task:refused-${threadId}`),
+        ).toBeNull();
+      }
+      expect(seen).toHaveLength(0);
+      const launched = yield* delegateRouted(callerScope("fan"), request("part-1"), run, options);
+      expect(launched.route).toMatchObject({ roleSlug: "mechanical-implementer", target: opus });
+      expect(seen).toHaveLength(1);
+      expect(yield* routeOfMember("child-part")).toMatchObject({
+        roleSlug: "mechanical-implementer",
+      });
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "refuses a fan-out launching a fan-out and a fan-out at the last depth before routing",
+  () => {
+    const { layer, world } = harness([freshClaude, codex]);
+    world.child("root", "fan", "task-fan");
+    world.child("root", "mid", "task-mid");
+    world.child("mid", "deep", "task-deep");
+    return Effect.gen(function* () {
+      resetRolesSnapshotForTests();
+      resetLiveRolesForTests();
+      yield* asFanout("fan", "fanout-orchestrator");
+      yield* asFanout("mid", "lead");
+      yield* (yield* OrchStore).upsertMember({
+        threadId: "deep",
+        rootThreadId: "root",
+        parentThreadId: "mid",
+        depth: 2,
+        kind: "subagent",
+        roleSlug: "lead",
+        roleSource: "orch_delegate",
+        source: "delegate",
+      });
+      putMember("deep", {
+        rootThreadId: "root",
+        depth: 2,
+        kind: "subagent",
+        parentThreadId: "mid",
+        roleSlug: "lead",
+      });
+      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+      const run = (next: OrchestratorMcpDelegateTaskInput) => {
+        seen.push(next);
+        return Effect.succeed(resultOf("task-part", "child-part"));
+      };
+      const options = { roleSlug: "fanout-orchestrator" };
+      const nested = yield* delegateRouted(
+        callerScope("fan"),
+        { task: "Wave" } as never,
+        run,
+        options,
+      ).pipe(Effect.flip);
+      expect(nested.message).toContain(
+        "You are a fan-out; launch lanes as `mechanical-implementer`",
+      );
+      const tooDeep = yield* delegateRouted(
+        callerScope("deep"),
+        { task: "Wave" } as never,
+        run,
+        options,
+      ).pipe(Effect.flip);
+      expect(tooDeep.message).toContain("a child here is at depth 3 of 3 and cannot delegate");
+      expect(seen).toHaveLength(0);
+      const fromRoot = yield* delegateRouted(scope, { task: "Wave" } as never, run, options);
+      expect(fromRoot.route?.roleSlug).toBe("fanout-orchestrator");
+      expect(seen).toHaveLength(1);
     }).pipe(Effect.provide(layer));
   },
 );

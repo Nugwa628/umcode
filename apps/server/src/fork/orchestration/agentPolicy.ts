@@ -4,7 +4,8 @@ import * as Layer from "effect/Layer";
 
 import { AgentPolicyService } from "../../orchestration-v2/AgentPolicy.ts";
 import { membershipOf, rootModeOf, type Membership } from "./membershipCache.ts";
-import { roleRow } from "./roles/store.ts";
+import { ownedParts } from "./roles/parts.ts";
+import { roleRow, rolesSnapshot } from "./roles/store.ts";
 import type { OrchStore } from "./store.ts";
 
 export interface DelegationSubject {
@@ -90,6 +91,10 @@ export const agentPolicyOf = (threadId: string): AgentPolicy | null => {
   const mode = rootModeOf(member.rootThreadId);
   if (mode === undefined) return null;
   const kind = member.kind === "root" ? "root" : memberCanDelegate(member) ? "lead" : "worker";
+  const workerPart =
+    kind === "lead" && member.roleSlug !== null
+      ? ownedParts(rolesSnapshot(), member.roleSlug)[0]?.slug
+      : undefined;
   return makeAgentPolicy({
     kind,
     depth: member.depth,
@@ -97,6 +102,7 @@ export const agentPolicyOf = (threadId: string): AgentPolicy | null => {
     scriptsForLeads: mode.scriptsForLeads,
     nativeTodos: kind === "worker",
     planReviewer: kind === "worker" && member.roleSlug === "spec-reviewer",
+    workerPart,
   });
 };
 

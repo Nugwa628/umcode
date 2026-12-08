@@ -16,11 +16,11 @@ const server = Object.values(
   ),
 )[0]!;
 
-// SPEC H §3.13, slug / label / kind / base / upstream role / glyph / tint / batchCompletions
+// SPEC H §3.13, slug / label / kind / base / upstream role / glyph / tint / batchCompletions / ownedBy
 const SPEC_TABLE = [
-  ["implementer", "Implementer", "core", null, "implementation", "hammer", "blue", false],
-  ["speccer", "Speccer", "core", null, "design", "pencil-ruler", "violet", false],
-  ["reviewer", "Reviewer", "core", null, "review", "scan-eye", "amber", false],
+  ["implementer", "Implementer", "core", null, "implementation", "hammer", "blue", false, null],
+  ["speccer", "Speccer", "core", null, "design", "pencil-ruler", "violet", false, null],
+  ["reviewer", "Reviewer", "core", null, "review", "scan-eye", "amber", false, null],
   [
     "high-reasoning-implementer",
     "High-Reasoning Implementer",
@@ -30,6 +30,7 @@ const SPEC_TABLE = [
     "brain-circuit",
     "indigo",
     false,
+    null,
   ],
   [
     "spec-reviewer",
@@ -40,29 +41,22 @@ const SPEC_TABLE = [
     "file-search",
     "orange",
     false,
+    null,
   ],
-  ["researcher", "Researcher", "preset", "speccer", "research", "telescope", "cyan", false],
-  ["tester", "Tester", "preset", "implementer", "test", "flask-conical", "emerald", false],
-  ["lead", "Lead", "preset", "speccer", "general", "users-round", "slate", false],
-  [
-    "fanout-orchestrator",
-    "Fan-out Orchestrator",
-    "preset",
-    "speccer",
-    "general",
-    "rocket",
-    "rose",
-    true,
-  ],
+  ["researcher", "Researcher", "preset", "speccer", "research", "telescope", "cyan", false, null],
+  ["tester", "Tester", "preset", "implementer", "test", "flask-conical", "emerald", false, null],
+  ["lead", "Lead", "preset", "speccer", "general", "users-round", "slate", false, null],
+  ["fanout-orchestrator", "Fan-out", "preset", "speccer", "general", "rocket", "rose", true, null],
   [
     "mechanical-implementer",
-    "Mechanical Implementer",
+    "Fan-out Worker",
     "preset",
     "implementer",
     "implementation",
     "wrench",
-    "lime",
+    "rose",
     false,
+    "fanout-orchestrator",
   ],
 ] as const;
 
@@ -78,6 +72,7 @@ describe("role catalog", () => {
         r.glyph,
         r.tint,
         r.batchCompletions,
+        r.ownedBy,
       ]),
     ).toEqual(SPEC_TABLE.map((row) => [...row]));
   });

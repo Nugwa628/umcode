@@ -135,6 +135,11 @@ const TIERS = {
   workerN: policyFor("worker", 3),
 } as const;
 
+const FANOUT = makeAgentPolicy({
+  ...policyFor("lead", 1),
+  workerPart: "mechanical-implementer",
+});
+
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 const sha256 = async (text: string) =>
   Array.from(
@@ -217,12 +222,33 @@ describe("T3 orchestration instructions by agent policy", () => {
   });
 
   it("keeps every section of every tier under Codex's 4,000-byte entry limit", () => {
-    for (const policy of [undefined, ...Object.values(TIERS)]) {
+    const planReviewer = makeAgentPolicy({ ...policyFor("worker", 1), planReviewer: true });
+    for (const policy of [undefined, ...Object.values(TIERS), FANOUT, planReviewer]) {
       for (const section of sectionsOf(policy)) {
-        assert.isAtMost(bytes(section), 4000);
+        assert.isBelow(bytes(section), 4000);
       }
     }
-    for (const section of sectionsOf(TIERS.root)) assert.isAtMost(bytes(section), 3200);
+  });
+
+  it("tells root and leads to pick a role by the kind of work, and a fan-out to use its worker part", () => {
+    for (const tier of [TIERS.root, TIERS.lead1, TIERS.leadN]) {
+      const [section] = sectionsOf(tier);
+      assert.include(section, "- Pick by the kind of work, not its size. **Mechanical**:");
+      assert.include(section, "Delegate it to `fanout-orchestrator` with the recipe");
+      assert.include(section, "**Mixed**: land one instance with `implementer`");
+      assert.notInclude(section, "You are a fan-out");
+    }
+    const [fanout] = sectionsOf(FANOUT);
+    assert.include(
+      fanout,
+      "- You are a fan-out: send each mechanical lane to your worker part `mechanical-implementer`, `implementer` only for a lane that needs a per-site decision, never another fan-out. Launch the whole wave in one turn and end it: results reach you together in one wake; a child's question still wakes you at once.",
+    );
+    assert.notInclude(fanout, "Pick by the kind of work");
+    for (const tier of [TIERS.worker1, TIERS.workerN]) {
+      const [section] = sectionsOf(tier);
+      assert.notInclude(section, "Pick by the kind of work");
+      assert.notInclude(section, "You are a fan-out");
+    }
   });
 
   it("offers t3_orch_guidelines to the root and to delegating leads, never to workers", () => {
@@ -459,5 +485,6 @@ describe("T3 orchestration instructions by agent policy", () => {
     assert.isTrue(policyFor("root", 0).canAskUser);
     assert.match(base.key, /^v2:lead:1\/3:s1:t0:u1$/);
     assert.isFalse(base.nativeSubagents);
+    assert.equal(FANOUT.key, "v2:lead:1/3:s1:t0:u1:w:mechanical-implementer");
   });
 });

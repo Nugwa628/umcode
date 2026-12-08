@@ -28,7 +28,8 @@ import {
 } from "./planStore.ts";
 import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { makeQuestionQueries, QUESTION_MIGRATION, type QuestionQueries } from "./questionStore.ts";
-import { DEFAULT_ROLE_GUIDELINES, ROLE_CATALOG } from "./roles/catalog.ts";
+import { ROLE_CATALOG } from "./roles/catalog.ts";
+import { GUIDELINES_V1, GUIDELINES_V18, V17_ROLES } from "./roles/shippedDefaults.ts";
 import {
   makeTodoQueries,
   TODO_MIGRATION,
@@ -354,12 +355,14 @@ export interface RoleRow {
   readonly poolName: string | null;
   readonly canDelegate: boolean;
   readonly batchCompletions: boolean;
+  readonly ownedBy: string | null;
   readonly sortKey: number;
   readonly revision: number;
   readonly updatedAt: string;
 }
 
-export type RoleWrite = Omit<RoleRow, "sortKey" | "revision" | "updatedAt">;
+/** `ownedBy` is shipped data only migrations set; no save can create or move a part. */
+export type RoleWrite = Omit<RoleRow, "sortKey" | "revision" | "updatedAt" | "ownedBy">;
 
 /** A `null` chain is a removed override kept as a tombstone so its revision never goes back. */
 export interface RootRoleRow {
@@ -493,10 +496,10 @@ export class OrchStore extends Context.Service<
         readonly reviewSubject?: string | null | undefined;
       },
     ) => StoreResult<void>;
-    /** One admission for a new key and a revived released one: tree limit and role or pool cap; a non-script key released as terminal stays released. */
+    /** One admission for a new key and a revived released one: tree limit and role or pool cap; a non-script key released as terminal stays released. The tree limit counts agents of non-owned roles only, and a null limit skips it. */
     readonly reserve: (
       input: ReservationInput,
-      limit: number,
+      limit: number | null,
       cap?: RoleCap | null,
     ) => StoreResult<
       { readonly row: ReservationRow; readonly created: boolean } | "full" | "role_full"
@@ -535,7 +538,11 @@ export class OrchStore extends Context.Service<
     /** The roots whose leases expired, so the caller can refresh their counts. */
     readonly expireLeases: (nowIso: string) => StoreResult<ReadonlyArray<string>>;
     readonly pruneReleased: (beforeIso: string) => StoreResult<number>;
-    readonly activeCount: (rootThreadId: string) => StoreResult<number>;
+    /** Every live agent; `treeCapped` leaves out owned worker roles, the count the tree limit applies to. */
+    readonly activeCount: (
+      rootThreadId: string,
+      options?: { readonly treeCapped?: boolean },
+    ) => StoreResult<number>;
     readonly getRoute: (originCommandId: string) => StoreResult<RequestRoute | null>;
     /** Takes attempt 0 of a new request, or attempt n+1 strictly after attempt n was refused; false when another call moved first. */
     readonly claimRoute: (claim: RouteClaim, refusedAttempt: number | null) => StoreResult<boolean>;
@@ -671,7 +678,7 @@ const V16_ROLE_SLUGS = new Set(["fanout-orchestrator", "mechanical-implementer"]
 
 export const FANOUT_ROLES_MIGRATION: ReadonlyArray<string> = [
   `ALTER TABLE fork_orch_roles ADD COLUMN batch_completions INTEGER NOT NULL DEFAULT 0 CHECK (batch_completions IN (0,1))`,
-  ...ROLE_CATALOG.filter((role) => V16_ROLE_SLUGS.has(role.slug)).map(
+  ...V17_ROLES.map(
     (role) =>
       `INSERT INTO fork_orch_roles (slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json, can_delegate, batch_completions, sort_key, revision, updated_at)
       VALUES (${sqlText(role.slug)}, ${sqlText(role.label)}, '${role.kind}', ${sqlText(role.glyph)}, ${sqlText(role.tint)},
@@ -679,7 +686,7 @@ export const FANOUT_ROLES_MIGRATION: ReadonlyArray<string> = [
         (SELECT COALESCE(max(sort_key), -1) + 1 FROM fork_orch_roles), 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
       ON CONFLICT (slug) DO NOTHING`,
   ),
-  ...Object.entries(DEFAULT_ROLE_GUIDELINES)
+  ...Object.entries(GUIDELINES_V1)
     .filter(([slug]) => V16_ROLE_SLUGS.has(slug))
     .map(
       ([slug, text]) =>
@@ -687,6 +694,27 @@ export const FANOUT_ROLES_MIGRATION: ReadonlyArray<string> = [
         VALUES ('global', '', ${sqlText(slug)}, ${sqlText(text)}, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         ON CONFLICT (scope_kind, root_thread_id, slug) DO NOTHING`,
     ),
+];
+
+const V18_GUIDELINE_SLUGS = ["lead", "speccer", "fanout-orchestrator"] as const;
+
+/** Makes the worker a part of the fan-out; guideline upgrades only replace untouched V1 text. */
+export const FANOUT_PARTS_MIGRATION: ReadonlyArray<string> = [
+  `ALTER TABLE fork_orch_roles ADD COLUMN owned_by TEXT REFERENCES fork_orch_roles (slug)`,
+  `UPDATE fork_orch_roles SET owned_by = 'fanout-orchestrator', can_delegate = 0, batch_completions = 0,
+    label = 'Fan-out Worker', tint = 'rose', revision = revision + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE slug = 'mechanical-implementer' AND kind = 'preset'
+    AND EXISTS (SELECT 1 FROM fork_orch_roles WHERE slug = 'fanout-orchestrator' AND kind = 'preset')`,
+  `UPDATE fork_orch_roles SET can_delegate = 1, batch_completions = 1, label = 'Fan-out',
+    revision = revision + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE slug = 'fanout-orchestrator' AND kind = 'preset'`,
+  ...V18_GUIDELINE_SLUGS.map(
+    (slug) =>
+      `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V18[slug])}, revision = revision + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)}
+        AND text = ${sqlText(GUIDELINES_V1[slug])}`,
+  ),
 ];
 
 const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
@@ -914,7 +942,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [11, WORKER_BLOAT_MIGRATION],
   [
     12,
-    Object.entries(DEFAULT_ROLE_GUIDELINES)
+    Object.entries(GUIDELINES_V1)
       .filter(([slug]) => V12_GUIDELINE_SLUGS.has(slug))
       .map(
         ([slug, text]) =>
@@ -928,6 +956,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [15, PLAN_NODES_V15_MIGRATION],
   [16, PLAN_DECISIONS_V16_MIGRATION],
   [17, FANOUT_ROLES_MIGRATION],
+  [18, FANOUT_PARTS_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -1182,6 +1211,7 @@ interface RoleDb {
   readonly pool_name: string | null;
   readonly can_delegate: number;
   readonly batch_completions: number;
+  readonly owned_by: string | null;
   readonly sort_key: number;
   readonly revision: number;
   readonly updated_at: string;
@@ -1200,6 +1230,7 @@ const toRole = (row: RoleDb): RoleRow => ({
   poolName: row.pool_name,
   canDelegate: bool(row.can_delegate),
   batchCompletions: bool(row.batch_completions),
+  ownedBy: row.owned_by,
   sortKey: row.sort_key,
   revision: row.revision,
   updatedAt: row.updated_at,
@@ -1443,22 +1474,34 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
 
   const questions = makeQuestionQueries({ sql, now, query, insertOutbox, guard });
 
-  const countActive = (rootThreadId: string) =>
-    sql<{ readonly n: number }>`
+  const countActive = (rootThreadId: string, treeCapped = false) => {
+    const capped = treeCapped ? 1 : 0;
+    return sql<{ readonly n: number }>`
       SELECT
         (SELECT count(*) FROM fork_orch_members
-          WHERE root_thread_id = ${rootThreadId} AND ended_at IS NULL AND deleted_at IS NULL)
+          WHERE root_thread_id = ${rootThreadId} AND ended_at IS NULL AND deleted_at IS NULL
+            AND (${capped} = 0 OR role_slug IS NULL
+              OR role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'reserved')
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'reserved'
+              AND (${capped} = 0 OR r.role_slug IS NULL
+                OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'remote_delegate')
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'remote_delegate'
+              AND (${capped} = 0 OR r.role_slug IS NULL
+                OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
             WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'local_delegate'
-              AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.thread_id = r.child_thread_id))
+              AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.thread_id = r.child_thread_id)
+              AND (${capped} = 0 OR r.role_slug IS NULL
+                OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
             WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'script_attempt'
-              AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.child_run_id = r.child_run_id))
+              AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.child_run_id = r.child_run_id)
+              AND (${capped} = 0 OR r.role_slug IS NULL
+                OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         AS n`.pipe(Effect.map((rows) => rows[0]!.n));
+  };
 
   const countRole = (slugs: ReadonlyArray<string>) => {
     const set = slugList(slugs);
@@ -1956,10 +1999,10 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
 
   const admits = Effect.fn("OrchStore.admits")(function* (
     rootThreadId: string,
-    limit: number,
+    limit: number | null,
     cap: RoleCap | null | undefined,
   ) {
-    if ((yield* countActive(rootThreadId)) >= limit) return "full" as const;
+    if (limit !== null && (yield* countActive(rootThreadId, true)) >= limit) return "full" as const;
     if (cap != null && (yield* countRole(cap.slugs)) >= cap.limit) return "role_full" as const;
     return "ok" as const;
   });
@@ -2132,8 +2175,11 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       ),
     );
 
-  const activeCount: OrchStore["Service"]["activeCount"] = (rootThreadId) =>
-    query("Could not count active agents.", countActive(rootThreadId));
+  const activeCount: OrchStore["Service"]["activeCount"] = (rootThreadId, options) =>
+    query(
+      "Could not count active agents.",
+      countActive(rootThreadId, options?.treeCapped === true),
+    );
 
   const getRoute: OrchStore["Service"]["getRoute"] = (originCommandId) =>
     query(

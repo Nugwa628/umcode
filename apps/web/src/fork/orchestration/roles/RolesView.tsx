@@ -33,6 +33,7 @@ import { AddRoleForm, type NewRole } from "./AddRoleForm";
 import { AllRolesCard } from "./AllRolesCard";
 import type { GuidelinesSaveOutcome } from "./GuidelinesPanel";
 import { RoleCard, type RoleCardActions } from "./RoleCard";
+import { RoleGroupCard } from "./RoleGroupCard";
 import { type ChainScope, sharedStamp, splitRoles } from "./rolesLogic";
 
 const NO_PROVIDERS: ReadonlyArray<never> = [];
@@ -75,7 +76,7 @@ export function RolesView({
   const entries = providerInstanceEntriesFor(providers, settings, null);
   const modelOptions = getCustomModelOptionsByInstance(settings, providers);
   const canEdit = scope === "global" ? canGlobal : canOperate;
-  const { core, other } = splitRoles(data.roles);
+  const { core, other, partsOf } = splitRoles(data.roles);
 
   const settleResult = (result: Mutated<unknown>): boolean => {
     if (result._tag !== "Failed") onChanged();
@@ -131,26 +132,29 @@ export function RolesView({
 
   const create = async ({ slug, request }: NewRole) => settle(await createRole({ slug, request }));
 
-  const card = (role: RoleConfigView) => (
-    <RoleCard
-      key={role.slug}
-      role={role}
-      roles={data.roles}
-      scope={scope}
-      route={data.routes[role.slug]}
-      cooldowns={data.cooldowns}
-      now={now}
-      environmentId={environmentId}
-      threadId={root.threadId}
-      sharedStamp={data.shared === undefined ? "" : sharedStamp(data.shared)}
-      providers={providers}
-      entries={entries}
-      modelOptions={modelOptions}
-      canEdit={canEdit}
-      canCool={canOperate}
-      actions={actions}
-    />
-  );
+  const card = (role: RoleConfigView) => {
+    const shared = {
+      roles: data.roles,
+      scope,
+      cooldowns: data.cooldowns,
+      now,
+      environmentId,
+      threadId: root.threadId,
+      sharedStamp: data.shared === undefined ? "" : sharedStamp(data.shared),
+      providers,
+      entries,
+      modelOptions,
+      canEdit,
+      canCool: canOperate,
+      actions,
+    };
+    const parts = partsOf.get(role.slug) ?? [];
+    return parts.length > 0 ? (
+      <RoleGroupCard key={role.slug} owner={role} parts={parts} routes={data.routes} {...shared} />
+    ) : (
+      <RoleCard key={role.slug} role={role} route={data.routes[role.slug]} {...shared} />
+    );
+  };
 
   return (
     <div className="flex min-w-0 flex-col gap-3 overflow-x-hidden">

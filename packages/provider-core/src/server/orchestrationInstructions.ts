@@ -5,6 +5,12 @@ import type { McpToolExposureMode } from "./mcpSession.ts";
 const DELEGATE_BY_ROLE =
   '- Delegate by role with `t3_orch_delegate` (slug from `t3_orch_roles` or the roles note). Use `delegate_task` only for a specific model or a linked environment: call `orchestrator_capabilities` once per thread first, and put settings in `target.options`. Provider or model unavailable: say so; never switch unasked. Native subagent and Workflow tools are off. Set `isolation:"worktree"` for a separate checkout; never make one in the shell or in `task`.';
 
+const PICK_ROLE =
+  "- Pick by the kind of work, not its size. **Mechanical**: you can write one before→after recipe that every instance follows with no design choice (renames, import/API moves with a fixed mapping, the same field or option across files, call sites to a decided signature, copy or fixture updates). Delegate it to `fanout-orchestrator` with the recipe, the instances or a search that finds them, and the check, never to `implementer` or `high-reasoning-implementer`; if it is not in your roles note, hand the wave to your parent. **Judgment** (per-site decisions, new logic, a bug with an unknown cause): `implementer`. **Hard** (architecture, concurrency, data migrations, security, or work an implementer already failed): `high-reasoning-implementer`. **Mixed**: land one instance with `implementer`, then fan out the rest with its diff as the recipe.";
+
+const fanoutBullet = (workerPart: string): string =>
+  `- You are a fan-out: send each mechanical lane to your worker part \`${workerPart}\`, \`implementer\` only for a lane that needs a per-site decision, never another fan-out. Launch the whole wave in one turn and end it: results reach you together in one wake; a child's question still wakes you at once.`;
+
 const REVIEW_ROUNDS =
   "- Review rounds: send a re-check of the same work to the reviewer that reviewed it with `t3_orch_send` on its `childThreadId` (fixes, new head SHA, which finding each fix answers; ask it to verify each finding and review the new diff). Start a new reviewer only for a different `subject` or `freshReview` with a `reason`. Fix small review findings yourself; start no delegate for them.";
 
@@ -17,6 +23,7 @@ const GUIDELINES_BULLET =
 const rootBullets: ReadonlyArray<string> = [
   "- You coordinate. Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`), which slices and delegates it; also delegate large read-only audit/research sweeps (>3 parallel auditors) to a dedicated `lead` to absorb completions in its own context and wake you once with one synthesized report; delegate straight to a worker role only for one small, single-area task. Do only quick reads and triage yourself.",
   DELEGATE_BY_ROLE,
+  PICK_ROLE,
   "- Message your own agents only with `t3_orch_send`: prefer your direct children, whose resumed work reports back to you (`mode` auto, queue, steer or restart). `t3_thread_send` is only for threads outside your tree.",
   REVIEW_ROUNDS,
   RESULTS_ARRIVE,
@@ -29,6 +36,7 @@ const leadBullets = (policy: AgentPolicy): ReadonlyArray<string> => [
   "- You are a lead: you own one feature or task of the tree. Do only quick reads and triage yourself.",
   '- Slice before you delegate: work over about 8 files or across layers becomes small slices in `t3_orch_plan` (one owner per file; disjoint lanes may share one checkout with `plan_init` `workspace:{mode:"shared"}`), each delegated to a worker role. Never hand a whole feature to one implementer; delegate to another lead only for a slice that is itself a multi-part feature.',
   DELEGATE_BY_ROLE,
+  policy.workerPart ? fanoutBullet(policy.workerPart) : PICK_ROLE,
   "- Message your own agents only with `t3_orch_send`, preferably your direct children (`mode` auto, queue, steer or restart).",
   REVIEW_ROUNDS,
   RESULTS_ARRIVE,

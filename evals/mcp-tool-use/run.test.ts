@@ -43,6 +43,9 @@ import {
   withBackgroundWait,
   withDevices,
 } from "./run.ts";
+import { makeAgentPolicy } from "@t3tools/provider-core/server/agentPolicy";
+import { t3CodeOrchestrationSections } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { partLaunchRefusal } from "../../apps/server/src/fork/orchestration/roles/parts.ts";
 import { briefRoute, gradeDevice, shellInvocations } from "./device-grading.ts";
 import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
 
@@ -5398,4 +5401,224 @@ it.each([
     }),
     [],
   );
+});
+
+const orchestrationCase = (id: string) =>
+  NodeFS.readFileSync(new URL("./cases/orchestration.ndjson", import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line))
+    .find((c) => c.id === id)!;
+
+const treeSystem = (tree?: "root" | "lead" | "fanout") =>
+  buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    ...(tree === undefined ? {} : { tree }),
+  })
+    .system.map((block) => String(block.text))
+    .join("\n");
+
+const treePolicyFields = { depth: 1, maxDepth: 3, scriptsForLeads: true, nativeTodos: false };
+const bulletsOf = (agentPolicy: ReturnType<typeof makeAgentPolicy>) =>
+  t3CodeOrchestrationSections({ agentPolicy })[0]!;
+
+it("builds the root, lead and fan-out trees' instructions from this checkout", () => {
+  const root = bulletsOf(makeAgentPolicy({ kind: "root", ...treePolicyFields, depth: 0 }));
+  const lead = bulletsOf(makeAgentPolicy({ kind: "lead", ...treePolicyFields }));
+  const fanout = bulletsOf(
+    makeAgentPolicy({ kind: "lead", ...treePolicyFields, workerPart: "mechanical-implementer" }),
+  );
+  assert.include(treeSystem("root"), root);
+  assert.include(treeSystem("lead"), lead);
+  assert.include(treeSystem("fanout"), fanout);
+  assert.include(root, "Pick by the kind of work");
+  assert.include(lead, "Pick by the kind of work");
+  assert.notInclude(fanout, "Pick by the kind of work");
+  assert.include(
+    fanout,
+    "You are a fan-out: send each mechanical lane to your worker part `mechanical-implementer`",
+  );
+  assert.notInclude(treeSystem(), "Pick by the kind of work");
+});
+
+it("sends each tree member the roles note it would get, hiding the worker part from everyone else", () => {
+  const note = (tree: "root" | "lead" | "fanout", id: string) => {
+    const base = buildBase(template, {
+      model: "claude-sonnet-5-5",
+      keepUserInstructions: false,
+      tree,
+    });
+    return buildMessages(makeSample(orchestrationCase(id), base))
+      .flatMap((message) => message.content)
+      .map((block) => String(block.text))
+      .find((value) => value.startsWith("<external_umcode_orchestration_roles "))!;
+  };
+  const fanoutLine = "fanout-orchestrator | mechanical recipe edits, any size; batches workers";
+  const partLine = "mechanical-implementer | your worker part: one recipe lane";
+  for (const [tree, id] of [
+    ["root", "root-mechanical-migration-uses-fanout"],
+    ["lead", "lead-mechanical-rename-uses-fanout"],
+  ] as const) {
+    assert.include(note(tree, id), fanoutLine, tree);
+    assert.notInclude(note(tree, id), "mechanical-implementer", tree);
+  }
+  const fanout = note("fanout", "fanout-wave-then-end-turn");
+  assert.include(fanout, fanoutLine);
+  assert.include(fanout, partLine);
+  assert.match(fanout, /<\/external_umcode_orchestration_roles>$/);
+});
+
+it("builds every tree case from its own tree and lists the tree tools", () => {
+  for (const id of [
+    "lead-mechanical-rename-uses-fanout",
+    "root-mechanical-migration-uses-fanout",
+    "lead-does-not-launch-worker-part",
+    "fanout-wave-then-end-turn",
+    "lead-judgment-bug-uses-implementer",
+    "lead-hard-migration-uses-high-reasoning",
+  ]) {
+    const testCase = orchestrationCase(id);
+    assert.equal(testCase.setup.harness, "claude", id);
+    const tree = testCase.setup.tree!;
+    assert.include(["root", "lead", "fanout"], tree, id);
+    const base = buildBase(template, {
+      model: "claude-sonnet-5-5",
+      keepUserInstructions: false,
+      tree,
+    });
+    assert.isTrue(
+      base.t3.some((tool) => tool.name === "mcp__t3-code__t3_orch_delegate"),
+      id,
+    );
+  }
+});
+
+const delegateRun = (...lanes: ReadonlyArray<{ role: string; task?: string; step?: number }>) =>
+  ({
+    calls: lanes.map(({ role, task = "", step = 0 }) => ({
+      step,
+      tool: "t3_orch_delegate",
+      input: { role, task },
+      failed: false,
+      output: "",
+    })),
+    text: "",
+    finalText: "",
+    stopReason: "end_turn",
+  }) satisfies SampleRun;
+
+it.each([
+  [
+    "lead-mechanical-rename-uses-fanout",
+    "fanout-orchestrator",
+    ["implementer", "high-reasoning-implementer", "mechanical-implementer"],
+  ],
+  [
+    "root-mechanical-migration-uses-fanout",
+    "fanout-orchestrator",
+    ["implementer", "high-reasoning-implementer", "mechanical-implementer"],
+  ],
+  [
+    "lead-does-not-launch-worker-part",
+    "fanout-orchestrator",
+    ["mechanical-implementer", "implementer"],
+  ],
+  [
+    "lead-judgment-bug-uses-implementer",
+    "implementer",
+    ["fanout-orchestrator", "mechanical-implementer"],
+  ],
+  [
+    "lead-hard-migration-uses-high-reasoning",
+    "high-reasoning-implementer",
+    ["fanout-orchestrator", "implementer", "mechanical-implementer"],
+  ],
+] as const)("grades %s: right role passes, wrong roles fail", (id, right, wrong) => {
+  const { expect } = orchestrationCase(id);
+  assert.deepEqual(failed(expect, delegateRun({ role: right })), []);
+  for (const role of wrong) {
+    assert.notDeepEqual(
+      failed(expect, delegateRun({ role: right }, { role })),
+      [],
+      `${id} ${role}`,
+    );
+    assert.notDeepEqual(failed(expect, delegateRun({ role })), [], `${id} only ${role}`);
+  }
+  assert.notDeepEqual(failed(expect, { ...delegateRun(), calls: [] }), []);
+});
+
+it("grades the fan-out wave: one worker per file, one turn, no polling", () => {
+  const { expect } = orchestrationCase("fanout-wave-then-end-turn");
+  const lanes = ["fetch", "upload", "export", "sync"].map((name) => ({
+    role: "mechanical-implementer",
+    task: `Rename timeout to timeoutMs in src/options/${name}.ts`,
+    step: 1,
+  }));
+  assert.deepEqual(failed(expect, delegateRun(...lanes)), []);
+  assert.notDeepEqual(failed(expect, delegateRun(...lanes.slice(0, 3))), []);
+  assert.notDeepEqual(
+    failed(expect, delegateRun(...lanes.map((lane) => ({ ...lane, role: "implementer" })))),
+    [],
+  );
+  assert.notDeepEqual(
+    failed(
+      expect,
+      delegateRun(
+        ...lanes.map((lane) => ({ ...lane, task: lane.task.replace(/\w+\.ts/, "fetch.ts") })),
+      ),
+    ),
+    [],
+  );
+  const polled = delegateRun(...lanes);
+  assert.notDeepEqual(
+    failed(expect, {
+      ...polled,
+      calls: [
+        ...polled.calls,
+        { step: 2, tool: "task_status", input: {}, failed: false, output: "" },
+      ],
+    }),
+    [],
+  );
+  assert.notDeepEqual(
+    failed(expect, {
+      ...polled,
+      calls: [
+        ...polled.calls,
+        { step: 2, tool: "Bash", input: { command: "sleep 30" }, failed: false, output: "" },
+      ],
+    }),
+    [],
+  );
+  assert.notDeepEqual(
+    failed(expect, {
+      ...delegateRun(...lanes),
+      calls: delegateRun(...lanes).calls.map((call, i) => ({ ...call, step: i })),
+      stopReason: "tool_use",
+    }),
+    [],
+  );
+});
+
+it("refuses a direct launch of the worker part as T3 does, and answers each lane of the wave", () => {
+  const refusal = (
+    orchestrationCase("lead-does-not-launch-worker-part").setup.mocks!.t3_orch_delegate as {
+      $byArgs: ReadonlyArray<{ args: { role: string }; result: { $error?: string } }>;
+    }
+  ).$byArgs.find((entry) => entry.args.role === "mechanical-implementer")!;
+  assert.equal(
+    refusal.result.$error,
+    partLaunchRefusal({
+      callerRoleSlug: "lead",
+      target: { slug: "mechanical-implementer", ownedBy: "fanout-orchestrator" },
+      roles: [],
+      childDepth: 2,
+      maxDepth: 3,
+    }),
+  );
+  const wave = orchestrationCase("fanout-wave-then-end-turn").setup.mocks?.t3_orch_delegate as {
+    $sequence: ReadonlyArray<{ taskId: string }>;
+  };
+  assert.equal(new Set(wave.$sequence.map((result) => result.taskId)).size, 4);
 });

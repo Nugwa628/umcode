@@ -18,6 +18,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../../../serverSettings.ts";
+import { delegateRequestKey } from "../admission.ts";
 import { delegationRefusal, liveDelegation } from "../agentPolicy.ts";
 import { delegateRouted } from "../delegate.ts";
 import { requireMember } from "../gate.ts";
@@ -47,6 +48,7 @@ import { defaultRoleGuideline } from "./catalog.ts";
 import { roleGuidelinesPreview } from "./guidelines.ts";
 import { computeRootRoles, rootLaunchOf } from "./live.ts";
 import { effortOptionValue } from "./modelMatch.ts";
+import { partLaunchRefusal, visibleTo } from "./parts.ts";
 import {
   loadRoles,
   RoleInvalid,
@@ -69,6 +71,7 @@ const OrchRolesResult = Schema.Struct({
       label: Schema.String,
       kind: Schema.Literals(["core", "preset", "custom"]),
       base: Schema.NullOr(Schema.String),
+      ownedBy: Schema.optionalKey(Schema.String),
       upstreamRole: Schema.Literals(UPSTREAM_ROLES),
       chain: Schema.Array(
         Schema.Struct({
@@ -383,13 +386,14 @@ const handleRoles = Effect.fn("orchestration.roles")(function* () {
   const computed = yield* computeRootRoles(root);
   return {
     rootThreadId: ThreadId.make(root),
-    roles: computed.roles.map((role) => {
+    roles: computed.roles.filter(visibleTo(caller.membership.roleSlug)).map((role) => {
       const route = computed.routes[role.slug];
       return {
         slug: role.slug,
         label: role.label,
         kind: role.kind,
         base: role.inheritsFrom,
+        ...(role.ownedBy === null ? {} : { ownedBy: role.ownedBy }),
         upstreamRole: role.upstreamRole,
         chain: role.effectiveChain.map(({ entry }) => ({
           providerInstanceId: entry.providerInstanceId,
@@ -475,12 +479,40 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
   const caller = yield* requireMember(scope, "t3_orch_delegate");
   const service = yield* OrchestratorMcpService.OrchestratorMcpService;
   const roles = yield* loadRoles();
+  const callerRoleSlug = caller.membership.roleSlug;
   const role = roles.find((candidate) => candidate.slug === input.role);
   if (role === undefined) {
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
-      message: `Unknown role ${input.role}. Roles: ${roles.map((candidate) => candidate.slug).join(", ")}.`,
+      message: `Unknown role ${input.role}. Roles: ${roles
+        .filter(visibleTo(callerRoleSlug))
+        .map((candidate) => candidate.slug)
+        .join(", ")}.`,
     });
+  }
+  const store = yield* OrchStore;
+  const originKey =
+    input.clientRequestId !== undefined && input.planNodeId === undefined
+      ? delegateRequestKey(scope.requestNamespace, input.clientRequestId, false)
+      : null;
+  const recorded =
+    originKey === null
+      ? false
+      : (yield* store.getRoute(originKey)) !== null ||
+        (yield* store.reservationByKey("local_delegate", originKey)) !== null;
+  const mode = recorded ? null : yield* store.getMode(caller.membership.rootThreadId);
+  const refusal =
+    mode === null
+      ? null
+      : partLaunchRefusal({
+          callerRoleSlug,
+          target: role,
+          roles,
+          childDepth: caller.membership.depth + 1,
+          maxDepth: mode.maxDepth,
+        });
+  if (refusal !== null) {
+    return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: refusal });
   }
   const {
     role: _slug,
@@ -690,9 +722,10 @@ const handleGuidelines = Effect.fn("orchestration.guidelines")(function* (
     return {
       action: "list",
       rootThreadId,
-      entries: ["*", ...roles.map((role) => role.slug)].map((slug) =>
-        guidelineListEntry(index, slug),
-      ),
+      entries: [
+        "*",
+        ...roles.filter(visibleTo(caller.membership.roleSlug)).map((role) => role.slug),
+      ].map((slug) => guidelineListEntry(index, slug)),
     } satisfies OrchGuidelinesResult;
   }
   const { slug } = input;

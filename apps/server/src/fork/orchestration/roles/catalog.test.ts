@@ -1,7 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import type { RoleGuidelineRow } from "../store.ts";
-import { DEFAULT_ROLE_GUIDELINES, defaultRoleGuideline, ROLE_CATALOG } from "./catalog.ts";
+import {
+  DEFAULT_ROLE_GUIDELINES,
+  defaultRoleGuideline,
+  ROLE_CATALOG,
+  ROLE_HINTS,
+} from "./catalog.ts";
+import { GUIDELINES_V1, GUIDELINES_V18 } from "./shippedDefaults.ts";
 import { checkGuidelineText, GUIDELINES_MAX_BYTES, renderRoleGuidelines } from "./guidelines.ts";
 
 const seededRows: ReadonlyArray<RoleGuidelineRow> = Object.entries(DEFAULT_ROLE_GUIDELINES).map(
@@ -81,6 +87,59 @@ describe("DEFAULT_ROLE_GUIDELINES", () => {
       expect(statuses, role.slug).not.toContain("truncated");
       expect(statuses, role.slug).not.toContain("duplicate");
       expect(out.bytes, role.slug).toBeLessThan(GUIDELINES_MAX_BYTES / 2);
+    }
+  });
+});
+
+describe("fan-out parts", () => {
+  it("makes the mechanical implementer the only worker part, owned by the fan-out", () => {
+    expect(
+      ROLE_CATALOG.filter((role) => role.ownedBy !== null).map((role) => [role.slug, role.ownedBy]),
+    ).toEqual([["mechanical-implementer", "fanout-orchestrator"]]);
+    expect(ROLE_CATALOG.find((role) => role.slug === "fanout-orchestrator")).toMatchObject({
+      label: "Fan-out",
+      glyph: "rocket",
+      tint: "rose",
+      canDelegate: true,
+      batchCompletions: true,
+      ownedBy: null,
+    });
+    expect(ROLE_CATALOG.find((role) => role.slug === "mechanical-implementer")).toMatchObject({
+      label: "Fan-out Worker",
+      glyph: "wrench",
+      tint: "rose",
+      canDelegate: false,
+      batchCompletions: false,
+      ownedBy: "fanout-orchestrator",
+    });
+  });
+
+  it("hints every catalog role and nothing else", () => {
+    expect(Object.keys(ROLE_HINTS).toSorted()).toEqual(
+      ROLE_CATALOG.map((role) => role.slug).toSorted(),
+    );
+    for (const [slug, hint] of Object.entries(ROLE_HINTS)) {
+      expect(hint.trim().length, slug).toBeGreaterThan(0);
+    }
+  });
+
+  it("ships the v18 guidelines over the frozen v1 text", () => {
+    expect(DEFAULT_ROLE_GUIDELINES["lead"]).toBe(GUIDELINES_V18.lead);
+    expect(DEFAULT_ROLE_GUIDELINES["speccer"]).toBe(GUIDELINES_V18.speccer);
+    expect(DEFAULT_ROLE_GUIDELINES["fanout-orchestrator"]).toBe(
+      GUIDELINES_V18["fanout-orchestrator"],
+    );
+    expect(GUIDELINES_V18.lead.startsWith(`${GUIDELINES_V1.lead}\n`)).toBe(true);
+    expect(GUIDELINES_V18.speccer.startsWith(`${GUIDELINES_V1.speccer}\n`)).toBe(true);
+    expect(GUIDELINES_V18.lead).toContain("`fanout-orchestrator`");
+    expect(GUIDELINES_V18.speccer).toContain("`mechanical`");
+    expect(GUIDELINES_V18["fanout-orchestrator"]).toContain("not mechanical");
+    for (const slug of Object.keys(GUIDELINES_V1).filter(
+      (key) => !Object.hasOwn(GUIDELINES_V18, key),
+    )) {
+      expect(DEFAULT_ROLE_GUIDELINES[slug], slug).toBe(
+        GUIDELINES_V1[slug as keyof typeof GUIDELINES_V1],
+      );
     }
   });
 });

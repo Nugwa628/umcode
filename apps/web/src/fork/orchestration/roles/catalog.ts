@@ -49,6 +49,7 @@ export interface CatalogRole extends RoleView {
   readonly upstreamRole: "implementation" | "research" | "review" | "design" | "test" | "general";
   readonly canDelegate: boolean;
   readonly batchCompletions: boolean;
+  readonly ownedBy: string | null;
 }
 
 export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
@@ -62,6 +63,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     tint: "blue",
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: null,
   },
   {
     slug: "speccer",
@@ -73,6 +75,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     tint: "violet",
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: null,
   },
   {
     slug: "reviewer",
@@ -84,6 +87,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     tint: "amber",
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: null,
   },
   {
     slug: "high-reasoning-implementer",
@@ -95,6 +99,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     tint: "indigo",
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: null,
   },
   {
     slug: "spec-reviewer",
@@ -106,6 +111,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     tint: "orange",
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: null,
   },
   {
     slug: "researcher",
@@ -117,6 +123,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     tint: "cyan",
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: null,
   },
   {
     slug: "tester",
@@ -128,6 +135,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     tint: "emerald",
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: null,
   },
   {
     slug: "lead",
@@ -139,10 +147,11 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     tint: "slate",
     canDelegate: true,
     batchCompletions: false,
+    ownedBy: null,
   },
   {
     slug: "fanout-orchestrator",
-    label: "Fan-out Orchestrator",
+    label: "Fan-out",
     kind: "preset",
     base: "speccer",
     upstreamRole: "general",
@@ -150,17 +159,19 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     tint: "rose",
     canDelegate: true,
     batchCompletions: true,
+    ownedBy: null,
   },
   {
     slug: "mechanical-implementer",
-    label: "Mechanical Implementer",
+    label: "Fan-out Worker",
     kind: "preset",
     base: "implementer",
     upstreamRole: "implementation",
     glyph: "wrench",
-    tint: "lime",
+    tint: "rose",
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: "fanout-orchestrator",
   },
 ];
 

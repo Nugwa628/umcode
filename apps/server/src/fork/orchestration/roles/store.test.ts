@@ -25,13 +25,24 @@ const inMemory = <A, E>(body: Effect.Effect<A, E, OrchStore>) =>
 const opus = { providerInstanceId: "claudeAgent", model: "claude-opus" };
 const gpt = { providerInstanceId: "codex", model: "gpt-5" };
 
-it.effect("seeds the catalog at revision 1 in catalog order", () =>
+it.effect("seeds the catalog in catalog order, with migration 18 bumping the fan-out parts", () =>
   inMemory(
     Effect.gen(function* () {
       const store = yield* OrchStore;
       const roles = yield* store.listRoles();
       expect(roles.map((role) => role.slug)).toEqual(ROLE_CATALOG.map((role) => role.slug));
-      expect(roles.every((role) => role.revision === 1 && role.chainJson === "[]")).toBe(true);
+      expect(roles.every((role) => role.chainJson === "[]")).toBe(true);
+      expect(
+        roles.map((role) => [role.slug, role.revision, role.label, role.tint, role.ownedBy]),
+      ).toEqual(
+        ROLE_CATALOG.map((role) => [
+          role.slug,
+          role.slug === "fanout-orchestrator" || role.slug === "mechanical-implementer" ? 2 : 1,
+          role.label,
+          role.tint,
+          role.ownedBy,
+        ]),
+      );
       expect(roles.find((role) => role.slug === "implementer")).toMatchObject({
         kind: "core",
         inheritsFrom: null,
@@ -450,6 +461,93 @@ it.effect("defaults, merges and toggles batchCompletions on saveRole", () =>
       });
       expect(disabled.batchCompletions).toBe(false);
       expect(roleRow("wave-runner")?.batchCompletions).toBe(false);
+    }),
+  ),
+);
+
+it.effect("shows ownedBy on views and never lets a save set or change it", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const views = yield* rootRoleViews(null);
+      expect(views.map((view) => [view.slug, view.ownedBy])).toEqual(
+        ROLE_CATALOG.map((role) => [role.slug, role.ownedBy]),
+      );
+      const created = yield* saveRole("my-worker", {
+        label: "My Worker",
+        chain: [],
+        ownedBy: "fanout-orchestrator",
+        expectedRevision: 0,
+      } as Parameters<typeof saveRole>[1]);
+      expect(created.ownedBy).toBeNull();
+      expect(roleRow("my-worker")?.ownedBy).toBeNull();
+      const worker = views.find((view) => view.slug === "mechanical-implementer")!;
+      const saved = yield* saveRole("mechanical-implementer", {
+        chain: [gpt],
+        ownedBy: null,
+        expectedRevision: worker.revision,
+      } as Parameters<typeof saveRole>[1]);
+      expect(saved).toMatchObject({ ownedBy: "fanout-orchestrator", chain: [gpt] });
+      expect(roleRow("mechanical-implementer")?.ownedBy).toBe("fanout-orchestrator");
+    }),
+  ),
+);
+
+it.effect("locks delegation and batching on an owner and delegation on a worker part", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const views = yield* rootRoleViews(null);
+      const owner = views.find((view) => view.slug === "fanout-orchestrator")!;
+      const worker = views.find((view) => view.slug === "mechanical-implementer")!;
+      expect(
+        yield* Effect.flip(
+          saveRole("fanout-orchestrator", {
+            chain: [],
+            canDelegate: false,
+            expectedRevision: owner.revision,
+          }),
+        ),
+      ).toMatchObject({ _tag: "RoleInvalid", field: "canDelegate" });
+      expect(
+        yield* Effect.flip(
+          saveRole("fanout-orchestrator", {
+            chain: [],
+            batchCompletions: false,
+            expectedRevision: owner.revision,
+          }),
+        ),
+      ).toMatchObject({ _tag: "RoleInvalid", field: "batchCompletions" });
+      expect(
+        yield* Effect.flip(
+          saveRole("mechanical-implementer", {
+            chain: [],
+            canDelegate: true,
+            expectedRevision: worker.revision,
+          }),
+        ),
+      ).toMatchObject({ _tag: "RoleInvalid", field: "canDelegate" });
+      const ownerSaved = yield* saveRole("fanout-orchestrator", {
+        chain: [opus],
+        canDelegate: true,
+        batchCompletions: true,
+        expectedRevision: owner.revision,
+      });
+      expect(ownerSaved).toMatchObject({
+        canDelegate: true,
+        batchCompletions: true,
+        chain: [opus],
+      });
+      const workerSaved = yield* saveRole("mechanical-implementer", {
+        chain: [gpt],
+        batchCompletions: true,
+        expectedRevision: worker.revision,
+      });
+      expect(workerSaved).toMatchObject({ canDelegate: false, batchCompletions: true });
+      const free = yield* saveRole("lead", {
+        chain: [],
+        canDelegate: false,
+        expectedRevision: views.find((view) => view.slug === "lead")!.revision,
+      });
+      expect(free.canDelegate).toBe(false);
     }),
   ),
 );

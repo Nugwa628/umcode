@@ -561,6 +561,7 @@ export const RoleConfigView = Schema.Struct({
   poolName: Schema.NullOr(Schema.String),
   canDelegate: Schema.Boolean,
   batchCompletions: Schema.Boolean,
+  ownedBy: Schema.NullOr(Schema.String),
   sortKey: Schema.Number,
   revision: Schema.Int,
   guidelines: RoleGuidelinesState,

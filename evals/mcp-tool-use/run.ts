@@ -55,6 +55,15 @@ import { buildCodexAdditionalContext } from "../../apps/server/src/provider/Code
 import { makeAgentPolicy, type AgentPolicy } from "@t3tools/provider-core/server/agentPolicy";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import { OrchRolesToolkit } from "../../apps/server/src/fork/orchestration/roles/mcp.ts";
+import {
+  ROLES_NOTE_KEY,
+  rolesNote,
+} from "../../apps/server/src/fork/orchestration/instructions.ts";
+import {
+  ROLE_CATALOG,
+  ROLE_HINTS,
+} from "../../apps/server/src/fork/orchestration/roles/catalog.ts";
+import { visibleTo } from "../../apps/server/src/fork/orchestration/roles/parts.ts";
 import { makeSideChatContext } from "../../apps/server/src/orchestration-v2/ContextHandoffService.ts";
 import { withInlineContext } from "../../apps/server/src/orchestration-v2/ContextHandoffDelivery.ts";
 import { AttachmentToolkit } from "../../apps/server/src/mcp/toolkits/attachment/tools.ts";
@@ -343,6 +352,9 @@ const McpToolUseWorld = Schema.StructWithRest(
   Rest,
 );
 
+export const TREE_MODES = ["root", "lead", "fanout"] as const;
+export type TreeMode = (typeof TREE_MODES)[number];
+
 /** One fake thread, one JSON object per line in a case file. */
 export const McpToolUseCase = Schema.Struct({
   id: Schema.String,
@@ -356,8 +368,11 @@ export const McpToolUseCase = Schema.Struct({
     role: Schema.Literals(["top", "delegated-child", "native-subagent"]),
     /** Runs only on this harness, for cases whose right answer depends on it. */
     harness: Schema.optional(Schema.Literals(["claude", "codex"])),
-    /** Claude-only lead tree mode: appends lead instructions and lists the tree tools. */
-    tree: Schema.optional(Schema.Literal("lead")),
+    /**
+     * Claude-only orchestration tree member: appends its instructions, lists the tree tools and
+     * sends its roles note. `fanout` is a lead whose role owns the `mechanical-implementer` part.
+     */
+    tree: Schema.optional(Schema.Literals(TREE_MODES)),
     /** The Linked environments beta is on, so T3 lists its link tools. */
     linkedEnvironments: Schema.optional(Schema.Boolean),
     /** false: the project is on no forge T3 reads, so T3 hides its forge tools. */
@@ -526,13 +541,31 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
 const treeToolNames = new Set(
   Object.values(OrchRolesToolkit.tools).map((tool: Tool.Any) => `${T3_PREFIX}${tool.name}`),
 );
-const LEAD_POLICY = makeAgentPolicy({
-  kind: "lead",
-  depth: 1,
-  maxDepth: 3,
-  scriptsForLeads: true,
-  nativeTodos: false,
-});
+const FANOUT_ROLE = "fanout-orchestrator";
+const TREE_MAX_DEPTH = 3;
+const treeFields = { maxDepth: TREE_MAX_DEPTH, scriptsForLeads: true, nativeTodos: false } as const;
+const treePolicy = (tree: TreeMode): AgentPolicy => {
+  if (tree === "root") return makeAgentPolicy({ kind: "root", depth: 0, ...treeFields });
+  const workerPart = ROLE_CATALOG.find((role) => role.ownedBy === FANOUT_ROLE)?.slug;
+  return tree === "fanout"
+    ? makeAgentPolicy({ kind: "lead", depth: 1, ...treeFields, workerPart })
+    : makeAgentPolicy({ kind: "lead", depth: 1, ...treeFields });
+};
+const TREE_CALLER_ROLE: Readonly<Record<TreeMode, string | null>> = {
+  root: null,
+  lead: "lead",
+  fanout: FANOUT_ROLE,
+};
+/** The roles note T3 sends a tree member: the roles it may delegate, with their hints. */
+const treeRolesNote = (tree: TreeMode) =>
+  `<external_${ROLES_NOTE_KEY} updated_at="2026-12-01T00:00:00.000Z">${rolesNote(
+    ROLE_CATALOG.filter(visibleTo(TREE_CALLER_ROLE[tree])).map((role) => ({
+      slug: role.slug,
+      label: role.label,
+      hint: ROLE_HINTS[role.slug],
+      available: true,
+    })),
+  )}</external_${ROLES_NOTE_KEY}>`;
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
 const t3InputDecoders = new Map(
   t3SourceTools.map((tool) => [
@@ -606,7 +639,7 @@ const forgeToolNames = new Set(
 const forArm = (value: string, arm: Arm | undefined) =>
   arm === "raw" ? value.replace(`\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`, "") : value;
 const visibleT3Tools = (options: {
-  readonly tree?: "lead";
+  readonly tree?: TreeMode;
   readonly subagent?: boolean;
   readonly links?: boolean;
   readonly forge?: boolean;
@@ -754,8 +787,8 @@ export const buildBase = (
     /** The Agent feedback mode: on, T3 lists its tools and its text includes the mode's line. */
     readonly agentFeedback?: Contracts.AgentFeedbackMode;
     readonly arm?: Arm;
-    /** The thread leads an orchestration tree: its instructions and tree tools. */
-    readonly tree?: "lead";
+    /** The thread is in an orchestration tree: its instructions, roles note and tree tools. */
+    readonly tree?: TreeMode;
   },
 ) => {
   const t3 = visibleT3Tools(options);
@@ -787,7 +820,7 @@ export const buildBase = (
           options.deviceAccess,
           options.browserAccess,
           options.agentFeedback,
-          options.tree === undefined ? undefined : LEAD_POLICY,
+          options.tree === undefined ? undefined : treePolicy(options.tree),
         ),
         options.arm,
       );
@@ -1305,6 +1338,8 @@ export const buildMessages = (sample: Sample) => {
   const prompt =
     sideChatContext === undefined ? userText : withInlineContext(sideChatContext, userText);
   const childPrompt = () => taskPrompt({ task: prompt, role: delegateRole });
+  const { tree } = testCase.setup;
+  if (tree !== undefined) push("user", text(treeRolesNote(tree)));
   if (testCase.prompt !== "")
     push("user", text(role === "delegated-child" ? childPrompt() : prompt));
   // Claude Code gives a subagent its SubagentStart hooks' context as a reminder after the task.
@@ -3385,7 +3420,7 @@ const main = Effect.gen(function* () {
     links: boolean,
     forge: boolean,
     agentFeedback: Contracts.AgentFeedbackMode = "off",
-    tree?: "lead",
+    tree?: TreeMode,
   ): Effect.Effect<Base, Schema.SchemaError> =>
     codex
       ? decodeCodexCapture(template).pipe(
@@ -3452,7 +3487,7 @@ const main = Effect.gen(function* () {
         links === "true",
         forge === "true",
         feedback as Contracts.AgentFeedbackMode,
-        tree === "lead" ? "lead" : undefined,
+        TREE_MODES.find((mode) => mode === tree),
       ),
     );
   }

@@ -48,6 +48,7 @@ import {
   cachedMembership,
   clearPendingRole,
   clearReservedRole,
+  membershipOf,
   putMember,
   rootModeOf,
 } from "./membershipCache.ts";
@@ -63,7 +64,8 @@ import { rootLaunchOf } from "./roles/live.ts";
 import { providerSnapshot } from "./roles/cache.ts";
 import { roleGuidelinesOrNull } from "./roles/guidelines.ts";
 import { canonicalModel } from "./roles/modelMatch.ts";
-import { roleRow } from "./roles/store.ts";
+import { partLaunchRefusal } from "./roles/parts.ts";
+import { roleRow, rolesSnapshot } from "./roles/store.ts";
 import {
   type FailedTarget,
   inheritedExclusionText,
@@ -364,6 +366,23 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       (at.recorded === null ? null : (routeOf(at.recorded.routeJson)?.roleSlug ?? null));
     const roleSource: RoleSource | null =
       role !== undefined ? "orch_delegate" : roleSlug === null ? null : "delegate_role";
+    const replayed =
+      at.recorded !== null ||
+      (keyed &&
+        (yield* services(store.value.reservationByKey("local_delegate", originKey)).pipe(
+          storeError,
+        )) !== null);
+    const target = replayed ? undefined : roleRow(roleSlug);
+    if (target !== undefined && at.maxDepth !== undefined) {
+      const refusal = partLaunchRefusal({
+        callerRoleSlug: membershipOf(callerId)?.roleSlug ?? null,
+        target,
+        roles: rolesSnapshot(),
+        childDepth,
+        maxDepth: at.maxDepth,
+      });
+      if (refusal !== null) return yield* refuse(refusal);
+    }
     const routing = yield* routingServices;
     const guidelines =
       roleSlug === null || hasRoleGuidelines(input.task)

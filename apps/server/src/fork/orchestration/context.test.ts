@@ -26,6 +26,7 @@ import {
 } from "./instructions.ts";
 import { putMember, putRoot, resetForTests, setBoundRoot } from "./membershipCache.ts";
 import { cacheRootRoles, resetLiveRolesForTests } from "./roles/cache.ts";
+import { DEFAULT_ROLE_GUIDELINES, ROLE_CATALOG } from "./roles/catalog.ts";
 import type { RootRoles } from "./wire.ts";
 
 const mode = {
@@ -157,6 +158,8 @@ const routedRoles = (
     roles: Array.from({ length: count }, (_, index) => ({
       slug: `role-${index}`,
       label: `Role ${index}`,
+      kind: "preset",
+      ownedBy: null,
       guidelines: guidelined.includes(index)
         ? { bytes: 500, sources: ["global"] }
         : { bytes: 0, sources: [] },
@@ -242,6 +245,116 @@ it.effect("adds a capped roles note below maxDepth with role-only lines", () =>
     expect(degraded!.updatedAt).toBe("2026-02-01T00:00:00.000Z");
   }),
 );
+
+const catalogRoles = (
+  extra: ReadonlyArray<{ slug: string; label: string }> = [],
+  guidelinedSlugs: ReadonlyArray<string> = Object.keys(DEFAULT_ROLE_GUIDELINES),
+): RootRoles => {
+  const roles = [
+    ...ROLE_CATALOG.map((role) => ({
+      slug: role.slug,
+      label: role.label,
+      kind: role.kind,
+      ownedBy: role.ownedBy,
+    })),
+    ...extra.map((role) => ({ ...role, kind: "custom", ownedBy: null })),
+  ].map((role) => ({
+    ...role,
+    guidelines: guidelinedSlugs.includes(role.slug)
+      ? { bytes: 500, sources: ["global"] }
+      : { bytes: 0, sources: [] },
+  }));
+  return {
+    roles,
+    routes: Object.fromEntries(
+      roles.map((role) => [
+        role.slug,
+        {
+          roleSlug: role.slug,
+          via: role.slug,
+          entryIndex: 0,
+          target: { providerInstanceId: "codex", model: "m", effort: "high" },
+          skipped: [],
+        },
+      ]),
+    ),
+    cooldowns: [],
+  } as never;
+};
+
+const noteLinesOf = (text: string) => text.split("\n");
+
+it.effect("shows each caller the fan-out owner or its worker part, never both", () =>
+  Effect.gen(function* () {
+    resetForTests();
+    resetLiveRolesForTests();
+    putRoot("root", mode);
+    const member = (depth: number, roleSlug: string | null) => ({
+      rootThreadId: "root",
+      depth,
+      kind: "subagent" as const,
+      parentThreadId: "root",
+      roleSlug,
+    });
+    putMember("lead", member(1, "lead"));
+    putMember("deep-lead", member(2, "lead"));
+    putMember("fanout", member(1, "fanout-orchestrator"));
+    cacheRootRoles("root", catalogRoles());
+    const rolesOf = (threadId: string) =>
+      forkOrchestrationNotes(threadId).pipe(Effect.map((notes) => noteLinesOf(notes[1]!.text)));
+    const root = yield* rolesOf("root");
+    expect(root).toContain(
+      "fanout-orchestrator | mechanical recipe edits, any size; batches workers",
+    );
+    expect(root.some((line) => line.startsWith("mechanical-implementer"))).toBe(false);
+    expect(yield* rolesOf("lead")).toContain(
+      "fanout-orchestrator | mechanical recipe edits, any size; batches workers",
+    );
+    const fanout = yield* rolesOf("fanout");
+    expect(fanout).toContain("mechanical-implementer | your worker part: one recipe lane");
+    const deep = yield* rolesOf("deep-lead");
+    expect(deep.some((line) => line.startsWith("fanout-orchestrator"))).toBe(false);
+    expect(deep.some((line) => line.startsWith("implementer |"))).toBe(true);
+    expect(deep.some((line) => line.startsWith("mechanical-implementer"))).toBe(false);
+  }),
+);
+
+it.effect("fits the whole default roles note in 1,200 bytes and drops custom roles first", () =>
+  Effect.gen(function* () {
+    resetForTests();
+    resetLiveRolesForTests();
+    putRoot("root", mode);
+    cacheRootRoles("root", catalogRoles());
+    const [, defaults] = yield* forkOrchestrationNotes("root");
+    expect(new TextEncoder().encode(defaults!.text).length).toBeLessThan(ROLES_NOTE_MAX_BYTES);
+    const visible = ROLE_CATALOG.filter((role) => role.ownedBy === null);
+    for (const role of visible) expect(defaults!.text).toContain(`${role.slug} | `);
+    const custom = Array.from({ length: 80 }, (_, index) => ({
+      slug: `custom-${index}`,
+      label: `Custom ${index}`,
+    }));
+    cacheRootRoles("root", catalogRoles([...custom], []));
+    const [, crowded] = yield* forkOrchestrationNotes("root");
+    expect(new TextEncoder().encode(crowded!.text).length).toBeLessThanOrEqual(
+      ROLES_NOTE_MAX_BYTES,
+    );
+    for (const role of visible) expect(crowded!.text).toContain(`${role.slug} | `);
+    expect(crowded!.text).not.toContain("custom-79 |");
+  }),
+);
+
+it("lists built-in roles before custom ones and keeps the label when a role has no hint", () => {
+  const text = rolesNote([
+    { slug: "mine", label: "Mine", available: true, custom: true },
+    { slug: "implementer", label: "Implementer", hint: "edits needing judgment", available: false },
+    { slug: "other", label: "Other", available: true },
+  ]);
+  expect(noteLinesOf(text).slice(0, 3)).toEqual([
+    "implementer | edits needing judgment | unavailable",
+    "other | Other",
+    "mine | Mine",
+  ]);
+});
 
 it.effect("tells only a bound root about t3_achat, as untrusted data", () =>
   Effect.gen(function* () {

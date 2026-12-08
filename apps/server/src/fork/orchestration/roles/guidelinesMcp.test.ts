@@ -56,6 +56,7 @@ const CAPPED = "thread:gl-capped";
 const WORKER = "thread:gl-worker";
 const SCRIPT = "thread:gl-script";
 const PLAIN = "thread:gl-plain";
+const FANOUT = "thread:gl-fanout";
 
 const checkout = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "guidelines-mcp-"));
 const REPO_MARKER = "REPO-IMPLEMENTER-MARKER";
@@ -92,6 +93,7 @@ const world = () =>
     .working(NESTED, subagentOf(LEAD))
     .working(CAPPED, subagentOf(NESTED))
     .working(WORKER, subagentOf(ROOT))
+    .working(FANOUT, subagentOf(ROOT))
     .working(SCRIPT, scriptShell)
     .working(PLAIN);
 
@@ -115,6 +117,11 @@ const setup = Effect.gen(function* () {
   yield* member(WORKER, ROOT, ROOT, {
     depth: 1,
     roleSlug: "implementer",
+    roleSource: "orch_delegate",
+  });
+  yield* member(FANOUT, ROOT, ROOT, {
+    depth: 1,
+    roleSlug: "fanout-orchestrator",
     roleSource: "orch_delegate",
   });
   yield* member(SCRIPT, LEAD, ROOT, {
@@ -226,7 +233,8 @@ const revisionOf = (layer: "global" | "root", slug: string) =>
     ),
   );
 
-const CATALOG_SLUGS = ROLE_CATALOG.map((role) => role.slug);
+const FREE_SLUGS = ROLE_CATALOG.filter((role) => role.ownedBy === null).map((role) => role.slug);
+const RESEEDED_BY_V18: ReadonlySet<string> = new Set(["lead", "speccer", "fanout-orchestrator"]);
 
 describe("t3_orch_guidelines list", () => {
   it.effect("lists metadata only: the wildcard first, then every live role", () =>
@@ -236,17 +244,17 @@ describe("t3_orch_guidelines list", () => {
       expect(listed.action).toBe("list");
       expect(listed.rootThreadId).toBe(ROOT);
       const entries = listed.entries!;
-      expect(entries.map((entry) => entry.slug)).toEqual(["*", ...CATALOG_SLUGS]);
-      expect(entries).toHaveLength(11);
+      expect(entries.map((entry) => entry.slug)).toEqual(["*", ...FREE_SLUGS]);
+      expect(entries).toHaveLength(FREE_SLUGS.length + 1);
       expect(JSON.stringify(entries)).not.toContain('"text"');
       const withDefault = entries.filter((entry) => entry.builtInDefault !== null);
-      expect(withDefault).toHaveLength(9);
+      expect(withDefault).toHaveLength(8);
       for (const entry of withDefault) {
         expect(entry.builtInDefault!.matchesGlobal, entry.slug).toBe(true);
         expect(entry.builtInDefault!.bytes, entry.slug).toBe(
           new TextEncoder().encode(defaultRoleGuideline(entry.slug)!).length,
         );
-        expect(entry.global.revision, entry.slug).toBe(1);
+        expect(entry.global.revision, entry.slug).toBe(RESEEDED_BY_V18.has(entry.slug) ? 2 : 1);
         expect(entry.global.cleared, entry.slug).toBe(false);
         expect(entry.root).toEqual({ bytes: 0, revision: 0, cleared: false });
       }
@@ -297,6 +305,36 @@ describe("t3_orch_guidelines list", () => {
         });
       }).pipe(provide(world())),
   );
+
+  it.effect("lists a worker part only to its owner, yet get and set still reach it by slug", () =>
+    Effect.gen(function* () {
+      yield* setup;
+      const slugsFor = (threadId: string) =>
+        ok(threadId, { action: "list" }).pipe(
+          Effect.map((listed) => listed.entries!.map((entry) => entry.slug)),
+        );
+      for (const threadId of [ROOT, LEAD]) {
+        expect(yield* slugsFor(threadId), threadId).not.toContain("mechanical-implementer");
+      }
+      const owner = yield* slugsFor(FANOUT);
+      expect(owner).toEqual(["*", ...ROLE_CATALOG.map((role) => role.slug)]);
+
+      const got = yield* ok(ROOT, { action: "get", slug: "mechanical-implementer" });
+      expect(got.entry).toMatchObject({
+        slug: "mechanical-implementer",
+        builtInDefault: { matchesGlobal: true },
+      });
+      const written = yield* ok(LEAD, {
+        action: "set",
+        slug: "mechanical-implementer",
+        scope: "root",
+        text: "- Recipe only.",
+        expectedRevision: 0,
+      });
+      expect(written.written).toMatchObject({ slug: "mechanical-implementer", revision: 1 });
+      expect(yield* slugsFor(ROOT)).not.toContain("mechanical-implementer");
+    }).pipe(provide(world())),
+  );
 });
 
 describe("t3_orch_guidelines get", () => {
@@ -310,7 +348,7 @@ describe("t3_orch_guidelines get", () => {
         expect(got.action).toBe("get");
         expect(got.entry).toMatchObject({
           slug: "lead",
-          global: { text: lead, revision: 1, cleared: false },
+          global: { text: lead, revision: 2, cleared: false },
           root: { text: "", bytes: 0, revision: 0, cleared: false },
           builtInDefault: { text: lead, matchesGlobal: true },
         });
@@ -1110,7 +1148,9 @@ describe("t3_orch_guidelines through the real MCP server", () => {
           expect(yield* proxying.search, token).toContain("t3_orch_guidelines");
 
           const listed = yield* eager.call("t3_orch_guidelines", { action: "list" });
-          expect(decodeSuccess(listed.result?.structuredContent).entries, token).toHaveLength(11);
+          expect(decodeSuccess(listed.result?.structuredContent).entries, token).toHaveLength(
+            FREE_SLUGS.length + 1,
+          );
           const viaProxy = yield* proxying.proxy({ action: "get", slug: "lead" });
           expect(decodeSuccess(viaProxy.result?.structuredContent).entry?.slug, token).toBe("lead");
         }

@@ -35,7 +35,14 @@ import { setPlanMetadataListener } from "./membership.ts";
 import { cachedMembership, registerAdmittedWorker, rootModeOf } from "./membershipCache.ts";
 import { bootPlanRecover, handlePlanMetadataUpdate } from "./plan.ts";
 import { putCooldown } from "./roles/cooldowns.ts";
-import { OrchStore, OrchStoreError, type ReservationKind, type ReservationRow } from "./store.ts";
+import {
+  OrchStore,
+  OrchStoreError,
+  type ReservationKind,
+  type ReservationRow,
+  type RoleRow,
+} from "./store.ts";
+import { partLaunchRefusal, visibleTo } from "./roles/parts.ts";
 import { isPreExecutionFailure, limitReasonOf, cooldownFromFailure } from "./roles/cooldowns.ts";
 import { providerSnapshot } from "./roles/cache.ts";
 import {
@@ -136,16 +143,17 @@ export const reserveSlot = Effect.fn("OrchAdmission.reserve")(function* (input: 
     input.rootThreadId,
     Effect.gen(function* () {
       const cap = roleCapOf(input.roleSlug ?? null);
+      const owned = roleRow(input.roleSlug ?? null)?.ownedBy != null;
       const reserved = yield* store.reserve(
         { ...input, id, leaseUntil },
-        limit,
+        owned ? null : limit,
         cap === undefined ? null : { slugs: cap.slugs, limit: cap.view.limit },
       );
       if (reserved === "role_full") return { _tag: "RoleFull", cap: cap!.view } as Slot;
       if (reserved === "full") {
         return {
           _tag: "Full",
-          active: yield* store.activeCount(input.rootThreadId),
+          active: yield* store.activeCount(input.rootThreadId, { treeCapped: true }),
           limit,
         } as Slot;
       }
@@ -434,6 +442,20 @@ export const checkFence = Effect.fn("OrchAdmission.checkFence")(function* (
   return { ok: true } as const;
 });
 
+const scriptPartRefusal = (
+  callerThreadId: string,
+  target: RoleRow,
+  roles: ReadonlyArray<RoleRow>,
+  maxDepth: number,
+): string | null =>
+  partLaunchRefusal({
+    callerRoleSlug: cachedMembership(callerThreadId)?.roleSlug ?? null,
+    target,
+    roles,
+    childDepth: maxDepth,
+    maxDepth,
+  });
+
 const makeScriptHooks = Effect.gen(function* () {
   const store = yield* OrchStore;
   const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
@@ -443,6 +465,20 @@ const makeScriptHooks = Effect.gen(function* () {
       if (root === undefined) return { ok: true } as const;
       if (barrierOver(attempt.callerThreadId) !== undefined) {
         return { ok: false, reason: CANCELLING_REASON } as const;
+      }
+      if (attempt.roleSlug != null) {
+        const roles = yield* loadRoles();
+        const target = roles.find((candidate) => candidate.slug === attempt.roleSlug);
+        if (target !== undefined) {
+          const mode = rootModeOf(root) ?? (yield* store.getMode(root));
+          const refusal = scriptPartRefusal(
+            attempt.callerThreadId,
+            target,
+            roles,
+            mode?.maxDepth ?? 1,
+          );
+          if (refusal !== null) return { ok: false, reason: refusal } as const;
+        }
       }
       const slot = yield* reserveSlot({
         rootThreadId: root,
@@ -539,13 +575,28 @@ const makeScriptHooks = Effect.gen(function* () {
       : Effect.fn("OrchAdmission.route")(
           function* (request: Parameters<NonNullable<ScriptHooks["route"]>>[0]) {
             const roles = yield* loadRoles();
-            if (!roles.some((role) => role.slug === request.roleSlug)) {
+            const callerRoleSlug = cachedMembership(request.callerThreadId)?.roleSlug ?? null;
+            const role = roles.find((candidate) => candidate.slug === request.roleSlug);
+            if (role === undefined) {
               return {
                 kind: "refused",
-                message: `Unknown role ${request.roleSlug}; roles: ${roles.map((role) => role.slug).join(", ")}.`,
+                message: `Unknown role ${request.roleSlug}; roles: ${roles
+                  .filter(visibleTo(callerRoleSlug))
+                  .map((candidate) => candidate.slug)
+                  .join(", ")}.`,
               } satisfies ScriptRoute;
             }
             const root = rootOfCaller(request.callerThreadId) ?? null;
+            const mode = root === null ? null : (rootModeOf(root) ?? (yield* store.getMode(root)));
+            const partRefusal = scriptPartRefusal(
+              request.callerThreadId,
+              role,
+              roles,
+              mode?.maxDepth ?? 1,
+            );
+            if (partRefusal !== null) {
+              return { kind: "refused", message: partRefusal } satisfies ScriptRoute;
+            }
             const projects = yield* ProjectService.ProjectService;
             const project = yield* projects.getById(request.projectId as never).pipe(
               Effect.map(Option.getOrUndefined),

@@ -3,7 +3,13 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { memberCanDelegate } from "./agentPolicy.ts";
-import { activeBindingOf, environmentIdOf, membershipOf, rootModeOf } from "./membershipCache.ts";
+import {
+  activeBindingOf,
+  environmentIdOf,
+  membershipOf,
+  rootModeOf,
+  type Membership,
+} from "./membershipCache.ts";
 import {
   memberNote,
   NOTE_KEY,
@@ -12,7 +18,9 @@ import {
   type RolesNoteLine,
   rootNote,
 } from "./instructions.ts";
+import { ROLE_HINTS } from "./roles/catalog.ts";
 import { cachedRootRoles } from "./roles/cache.ts";
+import { ownedParts, visibleTo } from "./roles/parts.ts";
 import { rolesSnapshot } from "./roles/store.ts";
 import type { RootRoles } from "./wire.ts";
 
@@ -54,15 +62,29 @@ export const linkOf = (threadId: string): string => {
       });
 };
 
-const rolesNoteOf = (roles: RootRoles, enabledAt: string): ContextNote => {
-  const lines: Array<RolesNoteLine> = roles.roles.flatMap((role) => {
+/** A caller sees free roles and its own parts; an owner is hidden where its child could not delegate. */
+const rolesNoteOf = (
+  roles: RootRoles,
+  membership: Membership,
+  mode: { readonly enabledAt: string; readonly maxDepth: number },
+): ContextNote => {
+  const { enabledAt } = mode;
+  const ownerUnlaunchable = membership.depth + 1 >= mode.maxDepth;
+  const visible = roles.roles.filter(
+    (role) =>
+      visibleTo(membership.roleSlug)(role) &&
+      !(ownerUnlaunchable && ownedParts(roles.roles, role.slug).length > 0),
+  );
+  const lines: Array<RolesNoteLine> = visible.flatMap((role) => {
     const route = roles.routes[role.slug];
     if (route === undefined || route.via === "unconfigured") return [];
     return [
       {
         slug: role.slug,
         label: role.label,
+        hint: ROLE_HINTS[role.slug],
         available: route.target !== null,
+        custom: role.kind === "custom",
       },
     ];
   });
@@ -76,7 +98,7 @@ const rolesNoteOf = (roles: RootRoles, enabledAt: string): ContextNote => {
     key: ROLES_NOTE_KEY,
     text: rolesNote(
       lines,
-      roles.roles.filter((role) => role.guidelines.bytes > 0).map((role) => role.slug),
+      visible.filter((role) => role.guidelines.bytes > 0).map((role) => role.slug),
     ),
     updatedAt: times.reduce((latest, at) => (at > latest ? at : latest), enabledAt),
   };
@@ -104,7 +126,7 @@ export const forkOrchestrationNotes = Effect.fn("OrchContext.notes")(function* (
     const notes: Array<ContextNote> = [{ key: NOTE_KEY, text, updatedAt: mode.enabledAt }];
     const roles = cachedRootRoles(membership.rootThreadId);
     if (roles !== undefined && memberCanDelegate(membership)) {
-      notes.push(rolesNoteOf(roles, mode.enabledAt));
+      notes.push(rolesNoteOf(roles, membership, mode));
     }
     const promotion = membership.kind === "root" ? passiveNotes.get(threadId) : undefined;
     if (promotion !== undefined) notes.push(promotion);

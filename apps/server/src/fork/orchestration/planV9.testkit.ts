@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 
 import { ownerSetPlanReview } from "./planReview.ts";
 import { PLAN_MIGRATION, PLAN_NODES_V15_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
+import { GUIDELINES_V1, GUIDELINES_V18 } from "./roles/shippedDefaults.ts";
 import { OrchStore } from "./store.ts";
 
 const V9_TRIGGERS = [
@@ -106,7 +107,23 @@ export const V15_TO_V14_STATEMENTS: ReadonlyArray<string> = [
   "PRAGMA foreign_keys = ON",
 ];
 
+const sqlText = (value: string) => `'${value.replaceAll("'", "''")}'`;
+
+export const V18_TO_V17_STATEMENTS: ReadonlyArray<string> = [
+  "ALTER TABLE fork_orch_roles DROP COLUMN owned_by",
+  "UPDATE fork_orch_roles SET label = 'Mechanical Implementer', tint = 'lime', revision = revision - 1 WHERE slug = 'mechanical-implementer' AND kind = 'preset'",
+  "UPDATE fork_orch_roles SET label = 'Fan-out Orchestrator', revision = revision - 1 WHERE slug = 'fanout-orchestrator' AND kind = 'preset'",
+  ...(["lead", "speccer", "fanout-orchestrator"] as const).map(
+    (slug) =>
+      `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V1[slug])}, revision = revision - 1
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)} AND text = ${sqlText(GUIDELINES_V18[slug])}`,
+  ),
+  "PRAGMA user_version = 17",
+];
+
+/** Spreads `V18_TO_V17_STATEMENTS` first so a fresh latest file lands at v16. */
 export const V17_TO_V16_STATEMENTS: ReadonlyArray<string> = [
+  ...V18_TO_V17_STATEMENTS,
   "DELETE FROM fork_orch_role_guidelines WHERE scope_kind = 'global' AND root_thread_id = '' AND slug IN ('fanout-orchestrator', 'mechanical-implementer')",
   "DELETE FROM fork_orch_roles WHERE slug IN ('fanout-orchestrator', 'mechanical-implementer')",
   "ALTER TABLE fork_orch_roles DROP COLUMN batch_completions",

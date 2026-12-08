@@ -93,7 +93,9 @@ export const hasRoleGuidelines = (task: string): boolean => task.includes(GUIDEL
 export interface RolesNoteLine {
   readonly slug: string;
   readonly label: string;
+  readonly hint?: string | undefined;
   readonly available: boolean;
+  readonly custom?: boolean | undefined;
 }
 
 const ROLES_NOTE_TAIL =
@@ -117,7 +119,7 @@ const guidelinesLine = (slugs: ReadonlyArray<string>): string | null => {
   return `${GUIDELINES_NOTE_HEAD}+${slugs.length}${GUIDELINES_NOTE_END}`;
 };
 
-/** One line per routable role, cut to fit 1,200 bytes with the guidelines and closing lines kept. */
+/** One line per routable role, custom roles last, cut to fit 1,200 bytes with the guidelines and closing lines kept. */
 export const rolesNote = (
   lines: ReadonlyArray<RolesNoteLine>,
   guidelined: ReadonlyArray<string> = [],
@@ -129,10 +131,13 @@ export const rolesNote = (
     (guidelines === null ? 0 : encoder.encode(`${guidelines}\n`).length);
   const kept: Array<string> = [];
   let used = 0;
-  for (const line of lines) {
-    const text = line.available
-      ? `${line.slug} | ${line.label}`
-      : `${line.slug} | ${line.label} | unavailable`;
+  const ordered = [
+    ...lines.filter((line) => line.custom !== true),
+    ...lines.filter((line) => line.custom === true),
+  ];
+  for (const line of ordered) {
+    const described = `${line.slug} | ${line.hint ?? line.label}`;
+    const text = line.available ? described : `${described} | unavailable`;
     const size = encoder.encode(`${text}\n`).length;
     if (used + size > budget) break;
     kept.push(text);
