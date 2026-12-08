@@ -672,3 +672,93 @@ it.effect("does not dispatch a parent_question note to a thread under a cancel b
     expect(world.sent.filter((note) => note.threadId === L1)).toHaveLength(0);
   }).pipe(provide(world));
 });
+
+type SentNote = {
+  readonly commandId: string;
+  readonly mode: string;
+  readonly createdBy: string;
+  readonly creationSource: string;
+  readonly continuesDelegatedWork?: true;
+};
+
+const captureSends = (world: Phase3World) => {
+  const notes: Array<SentNote> = [];
+  world.beforeSend = (input) =>
+    Effect.sync(() => {
+      notes.push(input as unknown as SentNote);
+    });
+  const notesOf = (prefix: string) => notes.filter((note) => note.commandId.startsWith(prefix));
+  const noteOf = (prefix: string) => {
+    const matching = notesOf(prefix);
+    expect(matching, prefix).toHaveLength(1);
+    return matching[0]!;
+  };
+  return { noteOf, notesOf };
+};
+
+const PREFIX = "command:umcode-orch:";
+
+it.effect("sends question notes as server notes that continue work only when owed", () => {
+  const world = worldOf();
+  const { noteOf, notesOf } = captureSends(world);
+  return Effect.gen(function* () {
+    yield* chain;
+    yield* Effect.forkChild(ask(L3, "Deep question"));
+    yield* settle;
+    const [atMid] = yield* openFor(L2);
+    yield* escalateQuestion(caller(L2), {
+      action: "escalate",
+      questionId: atMid!.questionId,
+    } as never);
+    const [atLead] = yield* openFor(L1);
+    yield* escalateQuestion(caller(L1), {
+      action: "escalate",
+      questionId: atLead!.questionId,
+    } as never);
+    const [atRoot] = yield* openFor(ROOT);
+    yield* answerQuestion(caller(ROOT, "root"), {
+      action: "answer",
+      questionId: atRoot!.questionId,
+      answer: "go left",
+    } as never);
+
+    const base = { mode: "auto", createdBy: "agent", creationSource: "server" };
+    const asked = noteOf(`${PREFIX}parent-question:${encodeURIComponent(atMid!.questionId)}`);
+    expect(asked).toMatchObject({ ...base, continuesDelegatedWork: true });
+    const answers = notesOf(`${PREFIX}question-answer:`);
+    expect(answers).toHaveLength(2);
+    for (const answered of answers) {
+      expect(answered).toMatchObject({ ...base, continuesDelegatedWork: true });
+    }
+    const escalated = noteOf(
+      `${PREFIX}question-escalated:${encodeURIComponent(atMid!.questionId)}`,
+    );
+    expect(escalated).toMatchObject(base);
+    expect("continuesDelegatedWork" in escalated).toBe(false);
+  }).pipe(provide(world));
+});
+
+it.effect("sends retargeted as informational and unanswerable as continuing work", () => {
+  const world = worldOf();
+  const { noteOf } = captureSends(world);
+  return Effect.gen(function* () {
+    yield* chain;
+    yield* Effect.forkChild(ask(L3, "Where did you go?"));
+    yield* settle;
+    const [row] = yield* openFor(L2);
+    const id = encodeURIComponent(row!.questionId);
+    world.thread(L2, { deletedAt: "2026-01-01T00:00:00.000Z" } as never);
+    yield* retargetQuestionsOf(L2);
+    world.thread(L1, { deletedAt: "2026-01-01T00:00:00.000Z" } as never);
+    yield* retargetQuestionsOf(L1);
+
+    const base = { mode: "auto", createdBy: "agent", creationSource: "server" };
+    const retargeted = noteOf(`${PREFIX}question-retargeted:${id}`);
+    expect(retargeted).toMatchObject(base);
+    expect("continuesDelegatedWork" in retargeted).toBe(false);
+    expect(noteOf(`${PREFIX}question-unanswerable:${id}`)).toMatchObject({
+      ...base,
+      continuesDelegatedWork: true,
+    });
+  }).pipe(provide(world));
+});

@@ -62,7 +62,8 @@ export const QueuedThreadMessageSchema = Schema.Struct({
   context: Schema.optional(OrchestrationMessageContext),
   attachments: Schema.Array(DraftComposerAttachmentSchema),
   modelSelection: Schema.optional(ModelSelection),
-  dispatchMode: Schema.optional(Schema.Literals(["auto", "queue", "steer", "restart"])),
+  // "auto" is the pre-"start" name; rows persisted with it still decode, as "start".
+  dispatchMode: Schema.optional(Schema.Literals(["auto", "start", "queue", "steer", "restart"])),
   compactBeforeSend: Schema.optional(Schema.Boolean),
   freshContext: Schema.optional(Schema.Boolean),
   runtimeMode: Schema.optional(RuntimeMode),
@@ -169,8 +170,9 @@ export function encodeQueuedThreadMessage(message: QueuedThreadMessage): unknown
 }
 
 export function decodeQueuedThreadMessage(value: unknown): QueuedThreadMessage {
-  const { schemaVersion: _, ...message } = decodeStoredQueuedThreadMessage(value);
-  return message;
+  const { schemaVersion: _, dispatchMode, ...message } = decodeStoredQueuedThreadMessage(value);
+  if (dispatchMode === undefined) return message;
+  return { ...message, dispatchMode: dispatchMode === "auto" ? "start" : dispatchMode };
 }
 
 export function groupQueuedThreadMessages(

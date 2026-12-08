@@ -323,7 +323,6 @@ describe("V2 environment commands", () => {
       for (const [mode, expectedType] of [
         ["start", "start_immediately"],
         ["queue", "queue_after_active"],
-        ["auto", "start_immediately"],
         ["steer", "start_immediately"],
         ["restart", "start_immediately"],
       ] as const) {
@@ -346,10 +345,39 @@ describe("V2 environment commands", () => {
           type: "message.dispatch",
           titleSeed: mode,
           dispatchMode: { type: expectedType },
-          ...(mode === "queue" || mode === "start" ? {} : { deliveryIntent: mode }),
+          ...(mode === "steer" || mode === "restart" ? { deliveryIntent: mode } : {}),
         });
+        if (mode === "start" || mode === "queue") {
+          expect(commands.at(-1)).not.toHaveProperty("deliveryIntent");
+        }
       }
       expect(projectionRequests).toEqual([]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("starts immediately without a delivery intent when no dispatch mode is given", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+
+      yield* startThreadTurn({
+        commandId: CommandId.make("command-default-mode"),
+        threadId: v2ThreadId,
+        message: {
+          messageId: MessageId.make("message-default-mode"),
+          role: "user",
+          text: "hello",
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      expect(commands.at(-1)).toMatchObject({
+        type: "message.dispatch",
+        dispatchMode: { type: "start_immediately" },
+      });
+      expect(commands.at(-1)).not.toHaveProperty("deliveryIntent");
     }).pipe(Effect.provide(layerTestRandom)),
   );
 

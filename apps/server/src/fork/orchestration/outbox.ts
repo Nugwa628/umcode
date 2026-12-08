@@ -14,7 +14,13 @@ import { parsePlanBatchDecisions } from "./planStore.ts";
 import { retargetQuestion } from "./questionNotes.ts";
 import { QUESTION_CLOSED, type QuestionRow } from "./questionStore.ts";
 import { hasWaiter } from "./questionWaiters.ts";
-import { ACHAT_BINDING_CHANGED, OrchStore, type OrchStoreError, type OutboxRow } from "./store.ts";
+import {
+  ACHAT_BINDING_CHANGED,
+  OrchStore,
+  type OrchStoreError,
+  type OutboxKind,
+  type OutboxRow,
+} from "./store.ts";
 
 const GONE = "thread is gone";
 const PLAN_DECISION_SUPERSEDED = "plan decision superseded";
@@ -36,6 +42,37 @@ const messageOf = (error: unknown) =>
     : String(error);
 
 type Delivered = Exit.Exit<OutboxRow | null, OrchStoreError>;
+
+interface Delivery {
+  readonly mode: "auto" | "queue";
+  readonly continuesDelegatedWork: boolean;
+}
+
+const auto = (continuesDelegatedWork: boolean): Delivery => ({
+  mode: "auto",
+  continuesDelegatedWork,
+});
+const queue = (continuesDelegatedWork: boolean): Delivery => ({
+  mode: "queue",
+  continuesDelegatedWork,
+});
+
+/** One decision per note kind: how it lands, and whether it hands the thread work it owes back to its delegates. */
+export const DELIVERY: Record<OutboxKind, (row: OutboxRow) => Delivery> = {
+  // An escalated or retargeted note only reports a question that is still open.
+  question_answer: (row) => auto(row.title !== "escalated" && row.title !== "retargeted"),
+  parent_question: () => auto(true),
+  unpark: () => queue(true),
+  plan_decision: () => queue(true),
+  failover: () => queue(true),
+  bubble_up: () => queue(true),
+  silent_exit: () => queue(true),
+  quiet: () => queue(false),
+  worker_bloat: () => queue(false),
+  ancestor_cancel: () => queue(false),
+  mode_enabled: () => queue(false),
+  achat: () => queue(false),
+};
 
 const inflight = new Map<string, Deferred.Deferred<Delivered>>();
 
@@ -154,6 +191,7 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
     if (shell.success === null || shell.success.deletedAt !== null) {
       return yield* targetGone(question);
     }
+    const delivery = DELIVERY[row.kind](row);
     const sent = yield* threads
       .sendToThread({
         projectId: shell.success.projectId,
@@ -162,9 +200,10 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
         messageId: MessageId.make(row.messageId),
         text: row.text,
         attachments: [],
-        mode: isQuestionNote ? "auto" : "queue",
+        mode: delivery.mode,
         createdBy: row.createdBy,
-        creationSource: row.createdBy === "user" ? "web" : "server",
+        creationSource: "server",
+        ...(delivery.continuesDelegatedWork ? { continuesDelegatedWork: true as const } : {}),
       })
       .pipe(Effect.result);
     if (sent._tag === "Success") {

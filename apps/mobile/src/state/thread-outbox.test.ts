@@ -349,6 +349,20 @@ describe("thread outbox", () => {
     });
   });
 
+  it("decodes a row persisted with the legacy auto dispatch mode as start", () => {
+    const legacy = queuedMessage({
+      messageId: "message-legacy",
+      createdAt: "2026-06-08T10:00:01.000Z",
+    });
+
+    expect(
+      decodeQueuedThreadMessage({ ...legacy, schemaVersion: 4, dispatchMode: "auto" }),
+    ).toEqual({ ...legacy, dispatchMode: "start" });
+    expect(
+      decodeQueuedThreadMessage(encodeQueuedThreadMessage({ ...legacy, dispatchMode: "start" })),
+    ).toEqual({ ...legacy, dispatchMode: "start" });
+  });
+
   it("normalizes queued plan mode against the queued provider, not the current thread", () => {
     const codex = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.6-sol" };
     const antigravity = {

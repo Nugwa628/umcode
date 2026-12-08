@@ -223,9 +223,14 @@ it.each([
   ["$skill /context", { type: "steer_active", targetRunId: activeRunId }],
 ] as const)("steers %j only when it is not a slash command", (text, expected) => {
   const projection = dispatchProjection(baseCapabilities);
-  for (const deliveryIntent of ["auto", "steer"] as const) {
+  for (const [createdBy, deliveryIntent] of [
+    ["agent", "auto"],
+    ["agent", "steer"],
+    ["user", "steer"],
+  ] as const) {
     assert.deepEqual(
       CommandPolicy.resolveMessageDispatch(projection, {
+        createdBy,
         dispatchMode: { type: "start_immediately" },
         deliveryIntent,
         text,
@@ -234,6 +239,40 @@ it.each([
       expected,
     );
   }
+});
+
+it("ignores automatic steering intent only for user messages", () => {
+  const projection = dispatchProjection(baseCapabilities);
+  assert.deepEqual(
+    CommandPolicy.resolveMessageDispatch(projection, {
+      createdBy: "user",
+      dispatchMode: { type: "start_immediately" },
+      deliveryIntent: "auto",
+      text: "follow up",
+      attachments: [],
+    }),
+    { type: "start_immediately" },
+  );
+  assert.deepEqual(
+    CommandPolicy.resolveMessageDispatch(projection, {
+      createdBy: "agent",
+      dispatchMode: { type: "start_immediately" },
+      deliveryIntent: "auto",
+      text: "follow up",
+      attachments: [],
+    }),
+    { type: "steer_active", targetRunId: activeRunId },
+  );
+  assert.deepEqual(
+    CommandPolicy.resolveMessageDispatch(projection, {
+      createdBy: "user",
+      dispatchMode: { type: "start_immediately" },
+      deliveryIntent: "steer",
+      text: "follow up",
+      attachments: [],
+    }),
+    { type: "steer_active", targetRunId: activeRunId },
+  );
 });
 
 it.each(["/compact", " /LOGOUT "])("queues a steer sent while %s runs", (text) => {

@@ -136,6 +136,7 @@ import {
 import { CheckpointServiceV2 } from "./CheckpointService.ts";
 import {
   CommandPolicyV2,
+  effectiveDeliveryIntent,
   followUpOwnerRun,
   goalCommandStopsActiveRun,
   isActiveRun,
@@ -927,6 +928,7 @@ function mayStartSubagentFollowup(
       command.notification.source.kind !== "monitor" || command.notification.outcome !== "updated"
     );
   return (
+    command.continuesDelegatedWork === true ||
     command.createdBy === "user" ||
     command.creationSource === "mcp" ||
     command.usageLimitContinuationOfRunId !== undefined
@@ -7738,6 +7740,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
+    const deliveryIntent = effectiveDeliveryIntent(command);
     const keepRunIds = [
       command.manualContinuationOfRunId,
       command.restartContinuationOfRunId,
@@ -7759,7 +7762,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             keepMessageId: command.messageId,
             ...(command.createdBy === "user" &&
             command.dispatchMode.type === "start_immediately" &&
-            (command.deliveryIntent === undefined || command.deliveryIntent === "auto") &&
+            deliveryIntent === undefined &&
             command.notification === undefined &&
             keepRunIds.length === 0
               ? { omitOlderCompletedRuns: true }
@@ -8091,7 +8094,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let dispatchMode =
       goalCommand === null
         ? resolveMessageDispatch(projection, command)
-        : resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent);
+        : resolveMessageDispatchIntent(projection, command.dispatchMode, deliveryIntent);
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);
@@ -8120,7 +8123,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // text the agent never receives, and like any user send it releases the
     // hold; an explicit steer still fails below.
     if (
-      command.deliveryIntent === "auto" &&
+      deliveryIntent === "auto" &&
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") &&
       (yield* stopReachedRun(command, command.threadId, dispatchMode.targetRunId))
     ) {
@@ -8130,7 +8133,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // (e.g. behind /compact), or the agent receives them out of send order. A message it
     // explicitly queued as a later turn is no such barrier.
     if (
-      command.deliveryIntent === "auto" &&
+      deliveryIntent === "auto" &&
       command.createdBy === "agent" &&
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
     ) {
@@ -8196,15 +8199,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       | { readonly runId: RunId; readonly reason: string; readonly skipsHeldQueue?: true }
       | undefined;
     if (goalCommand !== null) {
-      // A goal command never joins a running turn. One that starts or ends goal
-      // work stops the run and goes first in the queue; the rest wait. A send
-      // that asked to be queued (no delivery intent) only queues, and a run
-      // that is only finishing or running background work is never stopped.
+      // A goal command never joins a running turn; starting or ending goal work
+      // stops a live run and queues first unless the send explicitly queued
+      // (`queue_after_active` without delivery intent).
       const resolvedMode = dispatchMode;
       const target =
         resolvedMode.type === "steer_active" || resolvedMode.type === "restart_active"
           ? projection.runs.find((run) => run.id === resolvedMode.targetRunId)
-          : resolvedMode.type === "queue_after_active" && command.deliveryIntent !== undefined
+          : resolvedMode.type === "start_immediately" ||
+              (resolvedMode.type === "queue_after_active" && deliveryIntent !== undefined)
             ? projection.runs.findLast(isLiveRun)
             : undefined;
       if (target !== undefined) {
@@ -10863,10 +10866,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (row) => row.id === message.runId,
       );
     if (run === undefined || run.delegatedTaskId !== undefined) return;
-    // A wake continues the follow-up whose run started the held work, else the latest, while it
-    // is open, as it continues the original task.
+    // A wake or flagged resume continues an open follow-up instead of opening a second one.
     const latestFollowupId =
-      command.notification === undefined
+      command.notification === undefined && command.continuesDelegatedWork !== true
         ? undefined
         : yield* Effect.gen(function* () {
             const records = yield* projectionStore

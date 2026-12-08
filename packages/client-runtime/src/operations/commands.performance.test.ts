@@ -190,7 +190,7 @@ const makeSupervisor = Effect.fn("CommandPerformance.makeSupervisor")(function* 
 });
 
 describe("routine command transport budget", () => {
-  it.effect("dispatches an implicit-auto message without a full projection round trip", () =>
+  it.effect("dispatches a default start message without a full projection round trip", () =>
     Effect.gen(function* () {
       const projection = makeLargeProjection();
       const projectionRequests: unknown[] = [];
@@ -265,9 +265,9 @@ describe("routine command transport budget", () => {
       expect(projectionResponseBytes.value).toBe(0);
       expect(command).toMatchObject({
         type: "message.dispatch",
-        deliveryIntent: "auto",
         dispatchMode: { type: "start_immediately" },
       });
+      expect(command.deliveryIntent).toBeUndefined();
       expect(currentRpcJsonBytes).toBeLessThanOrEqual(MAX_CURRENT_SEND_RPC_JSON_BYTES);
       expect(currentRpcJsonBytes / formerRpcJsonBytes).toBeLessThanOrEqual(0.000_06);
     }).pipe(Effect.provide(layerTestRandom)),

@@ -1438,7 +1438,7 @@ describe("planComposerTurn", () => {
     resumeCompactionTokens: null,
     keepFullHistory: false,
     phase: "ready" as const,
-    dispatchMode: "auto" as const,
+    dispatchMode: "start" as const,
     freshContext: false,
   };
 
@@ -1479,7 +1479,7 @@ describe("planComposerTurn", () => {
     for (const messageText of ["/COMPACT", "/compact keep the API notes", "/compact\n  tests"]) {
       expect(planComposerTurn({ ...stale, messageText })).toMatchObject({
         compactBeforeSend: false,
-        turnDispatchMode: "auto",
+        turnDispatchMode: "start",
         shouldQueueBehindActiveRun: false,
       });
     }

@@ -3,8 +3,8 @@ import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 
 import { parseCodexFeedbackCommand } from "./threadFeedback.ts";
 
-export type ComposerDispatchMode = "auto" | "queue" | "steer" | "restart";
-export type ActiveTurnComposerAction = Exclude<ComposerDispatchMode, "auto">;
+export type ComposerDispatchMode = "start" | "queue" | "steer" | "restart";
+export type ActiveTurnComposerAction = Exclude<ComposerDispatchMode, "start">;
 
 export function resolveComposerDispatchMode(input: {
   readonly running: boolean;
@@ -13,7 +13,7 @@ export function resolveComposerDispatchMode(input: {
   /** False while the active turn cannot take steering input, such as an explicit /compact. */
   readonly canSteer?: boolean;
 }): ComposerDispatchMode {
-  if (!input.running) return "auto";
+  if (!input.running) return "start";
   if (input.canSteer === false) return "queue";
   const defaultAction = input.activeTurnDefault ?? "queue";
   if (input.alternateModifier) return defaultAction === "queue" ? "steer" : "queue";

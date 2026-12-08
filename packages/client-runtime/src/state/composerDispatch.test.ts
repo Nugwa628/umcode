@@ -12,8 +12,20 @@ it("queues a running-turn follow-up by default and steers on the alternate", () 
   expect(resolveComposerDispatchMode(running)).toBe("queue");
   expect(resolveComposerDispatchMode({ ...running, alternateModifier: true })).toBe("steer");
   expect(resolveComposerDispatchMode({ ...running, activeTurnDefault: "steer" })).toBe("steer");
-  expect(resolveComposerDispatchMode({ running: false, alternateModifier: false })).toBe("auto");
+  expect(resolveComposerDispatchMode({ ...running, activeTurnDefault: "restart" })).toBe("restart");
+  expect(resolveComposerDispatchMode({ ...running, canSteer: false })).toBe("queue");
   expect(alternateComposerDispatchAction()).toBe("steer");
+});
+
+it("starts an idle thread immediately regardless of modifier or default", () => {
+  expect(resolveComposerDispatchMode({ running: false, alternateModifier: false })).toBe("start");
+  expect(
+    resolveComposerDispatchMode({
+      running: false,
+      alternateModifier: true,
+      activeTurnDefault: "steer",
+    }),
+  ).toBe("start");
 });
 
 it("blocks steering for explicit compaction, and for automatic compaction unless the provider takes steers then", () => {

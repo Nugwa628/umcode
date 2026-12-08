@@ -2040,8 +2040,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       const steerMessageId = MessageId.make("runtime-delivery-intent-auto");
       yield* orchestrator.dispatch({
         type: "message.dispatch",
-        createdBy: "user",
-        creationSource: "web",
+        createdBy: "agent",
+        creationSource: "mcp",
         commandId: steerCommandId,
         threadId,
         messageId: steerMessageId,

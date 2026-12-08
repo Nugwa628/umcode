@@ -2823,7 +2823,7 @@ it.effect("keeps a held commentary draft before the steer when turn end flushes 
   }),
 );
 
-it.effect.each(["auto", "deferred", "promote-edited"] as const)(
+it.effect.each(["steer", "deferred", "promote-edited"] as const)(
   "rejects expanded steering input before commit: %s",
   (delivery) =>
     Effect.scoped(
@@ -2901,7 +2901,7 @@ it.effect.each(["auto", "deferred", "promote-edited"] as const)(
             text,
             attachments: [],
             dispatchMode: { type: "start_immediately" },
-            deliveryIntent: delivery === "deferred" ? "steer" : "auto",
+            deliveryIntent: "steer",
             createdBy: "user",
             creationSource: "mobile",
           };
@@ -2947,7 +2947,7 @@ it.effect.each(["auto", "deferred", "promote-edited"] as const)(
           assert.deepEqual(steered, []);
           assert.deepEqual(interrupted, []);
           assert.lengthOf(started, 1);
-          if (delivery === "auto") {
+          if (delivery === "steer") {
             yield* orchestrator.dispatch({
               type: "message.dispatch",
               commandId: CommandId.make("large-context-steer"),
@@ -2957,7 +2957,7 @@ it.effect.each(["auto", "deferred", "promote-edited"] as const)(
               context,
               attachments: [],
               dispatchMode: { type: "start_immediately" },
-              deliveryIntent: "auto",
+              deliveryIntent: "steer",
               createdBy: "user",
               creationSource: "mobile",
             });
@@ -3887,7 +3887,12 @@ const goalHarness = Effect.fn("goalHarness")(function* (name: string, nativeGoal
     true,
     nativeGoals,
   );
-  const send = (id: string, text: string, delivery: "queue" | "auto", freshContext = false) =>
+  const send = (
+    id: string,
+    text: string,
+    delivery: "queue" | "auto" | "start",
+    freshContext = false,
+  ) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       yield* orchestrator.dispatch({
@@ -3901,7 +3906,9 @@ const goalHarness = Effect.fn("goalHarness")(function* (name: string, nativeGoal
         ...(freshContext ? { freshContext } : {}),
         ...(delivery === "queue"
           ? { dispatchMode: { type: "queue_after_active" } }
-          : { dispatchMode: { type: "start_immediately" }, deliveryIntent: "auto" }),
+          : delivery === "start"
+            ? { dispatchMode: { type: "start_immediately" } }
+            : { dispatchMode: { type: "start_immediately" }, deliveryIntent: "auto" }),
         createdBy: "user",
         creationSource: "web",
       });
@@ -4546,45 +4553,48 @@ it.effect("stops a turn that is still starting when a goal is sent into it", () 
   }),
 );
 
-it.effect("stops the running turn when a goal clear ends the goal driving it", () =>
-  Effect.gen(function* () {
-    const { events, layer, startFirstTurn, send, read, steered } =
-      yield* goalHarness("goal-clear-active");
-    yield* Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const threadId = yield* startFirstTurn;
-      const providerThread = (yield* orchestrator.getThreadProjection(threadId))
-        .providerThreads[0]!;
-      const goalSeen = yield* orchestrator.streamDomainEvents.pipe(
-        Stream.filter(
-          (event) =>
-            event.type === "provider-thread.updated" && event.payload.goal?.status === "active",
-        ),
-        Stream.take(1),
-        Stream.runDrain,
-        Effect.forkScoped({ startImmediately: true }),
+it.effect.each(["start", "auto", "queue"] as const)(
+  "handles goal clear against an active goal according to delivery mode: %s",
+  (delivery) =>
+    Effect.gen(function* () {
+      const { events, layer, startFirstTurn, send, read, steered } = yield* goalHarness(
+        `goal-clear-active-${delivery}`,
       );
-      yield* Queue.offer(events, {
-        type: "provider_thread.updated",
-        driver,
-        providerThread: {
-          ...providerThread,
-          goal: { objective: "all tests pass", status: "active" },
-        },
-      });
-      yield* Fiber.join(goalSeen);
-      yield* send("clear", "/goal clear", "auto");
-      yield* worker.drain();
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = yield* startFirstTurn;
+        const providerThread = (yield* orchestrator.getThreadProjection(threadId))
+          .providerThreads[0]!;
+        const goalSeen = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "provider-thread.updated" && event.payload.goal?.status === "active",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* Queue.offer(events, {
+          type: "provider_thread.updated",
+          driver,
+          providerThread: {
+            ...providerThread,
+            goal: { objective: "all tests pass", status: "active" },
+          },
+        });
+        yield* Fiber.join(goalSeen);
+        yield* send("clear", "/goal clear", delivery);
+        yield* worker.drain();
 
-      assert.deepEqual(steered, []);
-      assert.deepEqual(yield* read(threadId), {
-        queue: [],
-        started: ["first", "/goal clear"],
-        stopRequested: true,
-      });
-    }).pipe(Effect.provide(layer));
-  }),
+        assert.deepEqual(steered, []);
+        assert.deepEqual(yield* read(threadId), {
+          queue: delivery === "queue" ? ["/goal clear"] : [],
+          started: delivery === "queue" ? ["first"] : ["first", "/goal clear"],
+          stopRequested: delivery !== "queue",
+        });
+      }).pipe(Effect.provide(layer));
+    }),
 );
 
 it.effect("a side chat that opens with /goal gets its context on the next question", () =>
