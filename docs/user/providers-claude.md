@@ -28,7 +28,8 @@ Add a second Claude instance in **Settings → Providers** (or **Add Claude acco
 
 ## Steering, usage limits, and tasks
 
-- **Steering**: Steered messages wait until Claude finishes its active tool calls, then enter the same turn (or queue for the next turn if Claude exits or drops them).
+- **Steering**: Steered messages enter the same turn once Claude's current step ends (or queue for the next turn if Claude exits or drops them). Running subagents and Bash commands move to the background so a steer doesn't wait for them.
+- **Interrupt & send**: With a Claude Code version that supports it, your message reaches Claude right away in the same turn. Claude stops its current step, and background commands and subagents keep running. Older versions stop the turn and start a new one.
 - **Usage limits**: Mid-turn limit hits display the window and reset time; Claude holds the turn until reset, or you can stop and resume later.
 - **Task lists**: Add `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` in the instance's **Environment → Variables** to show Claude's task list progress in web and desktop threads.
 - **Auto mode**: Uses Claude Code's native auto mode (disabled if `disableAutoMode` is set in Claude's managed, user, or project settings). See [Permission modes](./permission-modes.md).

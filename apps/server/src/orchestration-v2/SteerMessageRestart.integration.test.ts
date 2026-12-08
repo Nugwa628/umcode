@@ -7,11 +7,13 @@ import {
   CommandId,
   EventId,
   MessageId,
+  NodeId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProjectId,
   ProviderInstanceId,
   type RunId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -61,7 +63,23 @@ const cases = [
   "ignores a steer whose turn ended",
   "refuses an automatic delivery",
   "refuses to interrupt a compaction",
+  "keeps a delegated wake through a steer restart",
+  "keeps a delegated wake through a composer restart",
+  "sends a composer restart into the turn when Claude can send it now",
+  "restarts for a command even when Claude can send it now",
+  "delivers the later unread steer now when Claude can",
+  "restarts when an unread steer has not reached the live turn yet",
+  "spares background work Claude still runs when a restart settles",
+  "spares background work reported only with includeSubagents on restart settle",
+  "settles background work Claude no longer runs when a restart settles",
 ] as const;
+
+const sendsNow = new Set<(typeof cases)[number]>([
+  "sends a composer restart into the turn when Claude can send it now",
+  "restarts for a command even when Claude can send it now",
+  "delivers the later unread steer now when Claude can",
+  "restarts when an unread steer has not reached the live turn yet",
+]);
 
 it.effect.each(cases)("steer-message.restart %s", (testCase) =>
   Effect.gen(function* () {
@@ -69,6 +87,7 @@ it.effect.each(cases)("steer-message.restart %s", (testCase) =>
     const cwd = yield* checkpointWorkspace(name);
     const processes: Array<Queue.Queue<SDKMessage, Cause.Done>> = [];
     const offers: SDKUserMessage[] = [];
+    const sentNow: Array<string | undefined> = [];
     let interrupts = 0;
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
       instanceId: modelSelection.instanceId,
@@ -101,6 +120,7 @@ it.effect.each(cases)("steer-message.restart %s", (testCase) =>
               reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
               listPermissionRules: Effect.die("unexpected permission rules read"),
               stopTask: () => Effect.void,
+              sendNow: (uuid: string) => Effect.sync(() => void sentNow.push(uuid)),
               interrupt: Effect.suspend(() => {
                 interrupts += 1;
                 return Queue.shutdown(sdkMessages);
@@ -114,6 +134,24 @@ it.effect.each(cases)("steer-message.restart %s", (testCase) =>
         assertComplete: Effect.void,
       },
     });
+    const probeRequiresSubagents =
+      testCase === "spares background work reported only with includeSubagents on restart settle";
+    const testedAdapter: typeof adapter = probeRequiresSubagents
+      ? {
+          ...adapter,
+          openSession: (input) =>
+            adapter.openSession(input).pipe(
+              Effect.map((runtime) => ({
+                ...runtime,
+                hasPendingBackgroundWorkForThread: (providerThread, options) =>
+                  options?.includeSubagents === true
+                    ? (runtime.hasPendingBackgroundWorkForThread?.(providerThread, options) ??
+                      Effect.succeed(false))
+                    : Effect.succeed(false),
+              })),
+            ),
+        }
+      : adapter;
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
@@ -138,13 +176,14 @@ it.effect.each(cases)("steer-message.restart %s", (testCase) =>
         dispatchMode:
           | { readonly type: "start_immediately" | "queue_after_active" }
           | { readonly type: "steer_active" | "restart_active"; readonly targetRunId: RunId },
+        text = `Message ${id}`,
       ) =>
         orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make(id),
           threadId,
           messageId: MessageId.make(id),
-          text: `Message ${id}`,
+          text,
           attachments: [],
           dispatchMode,
           ...(dispatchMode.type === "restart_active" ? { deliveryIntent: "restart" as const } : {}),
@@ -208,6 +247,24 @@ it.effect.each(cases)("steer-message.restart %s", (testCase) =>
       yield* worker.drain();
       yield* Fiber.join(running);
       const parent = (yield* projection).runs[0]!;
+      if (sendsNow.has(testCase)) {
+        const advertised = yield* watch(
+          (event) =>
+            event.type === "provider-session.updated" &&
+            event.payload.capabilities.turns.supportsUrgentSteer === true,
+        );
+        yield* Queue.offer(
+          processes.at(-1)!,
+          frame({
+            type: "system",
+            subtype: "init",
+            uuid: "init-send-now",
+            session_id: sessionId,
+            capabilities: ["interrupt_send_now_v1"],
+          }),
+        );
+        yield* Fiber.join(advertised);
+      }
       yield* send("before", { type: "queue_after_active" });
       const steerA = yield* steerItemPending(MessageId.make("steerA"));
       yield* send("steerA", { type: "steer_active", targetRunId: parent.id });
@@ -417,6 +474,329 @@ it.effect.each(cases)("steer-message.restart %s", (testCase) =>
         ]);
       });
 
+      if (
+        testCase === "keeps a delegated wake through a steer restart" ||
+        testCase === "keeps a delegated wake through a composer restart"
+      ) {
+        const run = (yield* projection).runs.find((candidate) => candidate.id === parent.id)!;
+        const driver = (yield* projection).providerThreads[0]!.driver;
+        const wakeId = MessageId.make("wake");
+        const task = (id: string, status: "running" | "completed") => ({
+          id: NodeId.make(id),
+          threadId,
+          runId: parent.id,
+          parentNodeId: parent.rootNodeId!,
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId: parent.providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: `Run ${id}`,
+          title: id,
+          model: null,
+          completionWake: "always" as const,
+          ...(status === "completed"
+            ? { completionDelivery: { state: "claimed" as const, observedByRunId: null } }
+            : {}),
+          status,
+          result: status === "completed" ? "done" : null,
+          startedAt: now,
+          completedAt: status === "completed" ? now : null,
+          updatedAt: now,
+        });
+        const finished = task("task:finished", "completed");
+        const runningTask = task("task:running", "running");
+        const runningSubagentItemId = TurnItemId.make("item:task:running");
+        yield* writeFixture([
+          {
+            id: EventId.make("fixture-delegated-cohort"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              ...run,
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: { generation: 1, messageId: wakeId, taskIds: [finished.id] },
+              },
+            },
+          },
+          ...[finished, runningTask].map((payload) => ({
+            id: EventId.make(`fixture-${payload.id}`),
+            type: "subagent.updated" as const,
+            threadId,
+            runId: parent.id,
+            nodeId: payload.id,
+            occurredAt: now,
+            payload,
+          })),
+          {
+            id: EventId.make("fixture-item-task-running"),
+            type: "turn-item.updated" as const,
+            threadId,
+            runId: parent.id,
+            nodeId: runningTask.id,
+            occurredAt: now,
+            payload: {
+              id: runningSubagentItemId,
+              threadId,
+              runId: parent.id,
+              nodeId: runningTask.id,
+              providerThreadId: parent.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 99,
+              status: "running" as const,
+              title: runningTask.title,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              type: "subagent" as const,
+              subagentId: runningTask.id,
+              origin: "app_owned" as const,
+              driver,
+              providerInstanceId: parent.providerInstanceId,
+              childThreadId: null,
+              prompt: runningTask.prompt,
+              result: null,
+            },
+          },
+        ]);
+        if (testCase === "keeps a delegated wake through a steer restart") {
+          yield* restart("restart", "steerA");
+          yield* runNext("steerA");
+        } else {
+          yield* send("instead", { type: "restart_active", targetRunId: parent.id });
+          yield* runNext("instead");
+        }
+        assert.equal(interrupts, 1);
+        const restarted = yield* projection;
+        assert.equal(
+          restarted.runs.find((candidate) => candidate.id === parent.id)?.status,
+          "interrupted",
+        );
+        assert.deepEqual(
+          restarted.runs.find((candidate) => candidate.id === parent.id)?.delegatedCompletion,
+          {
+            disposition: "open",
+            nextGeneration: 2,
+            delivery: { generation: 1, messageId: wakeId, taskIds: [finished.id] },
+          },
+        );
+        assert.equal(
+          restarted.subagents.find((candidate) => candidate.id === NodeId.make("task:running"))
+            ?.status,
+          "running",
+        );
+        assert.equal(
+          restarted.turnItems.find((candidate) => candidate.id === runningSubagentItemId)?.status,
+          "running",
+        );
+        // The finished task's queued wake still reaches the parent thread.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("wake"),
+          threadId,
+          messageId: wakeId,
+          text: "",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+          delegatedCompletion: { parentRunId: parent.id, generation: 1, taskIds: [finished.id] },
+        });
+        assert.isTrue(
+          (yield* projection).runs.some((candidate) => candidate.userMessageId === wakeId),
+        );
+        return;
+      }
+
+      if (testCase === "sends a composer restart into the turn when Claude can send it now") {
+        yield* send("instead", { type: "restart_active", targetRunId: parent.id });
+        yield* worker.drain();
+        assert.deepEqual(yield* queuedOrder, [[MessageId.make("before"), false]]);
+        assert.include(offeredText(offers.at(-1)), "Message instead");
+        assert.deepEqual(sentNow, [offers.at(-1)?.uuid]);
+        const instead = yield* userItem("instead");
+        assert.equal(instead?.runId, parent.id);
+        assert.equal(instead?.type === "user_message" ? instead.inputIntent : null, "steer");
+        assert.isFalse(
+          (yield* projection).turnItems.some((item) => item.type === "run_interrupt_request"),
+        );
+        assert.equal(interrupts, 0);
+        return;
+      }
+
+      if (testCase === "restarts for a command even when Claude can send it now") {
+        yield* send("command", { type: "restart_active", targetRunId: parent.id }, "/review");
+        assert.deepEqual(yield* queuedOrder, [
+          [MessageId.make("command"), false],
+          [MessageId.make("steerA"), false],
+          [MessageId.make("before"), false],
+        ]);
+        yield* runNext("command");
+        assert.equal(interrupts, 1);
+        assert.deepEqual(sentNow, []);
+        return;
+      }
+
+      if (testCase === "delivers the later unread steer now when Claude can") {
+        yield* sendSteerB;
+        yield* restart("restart", "steerB");
+        yield* worker.drain();
+        assert.deepEqual(sentNow, [offers[2]?.uuid]);
+        assert.deepEqual(yield* queuedOrder, [[MessageId.make("before"), false]]);
+        // Claude still holds both steers, in the order they were sent.
+        for (const id of ["steerA", "steerB"]) {
+          const item = yield* userItem(id);
+          assert.equal(item?.status, "pending");
+          assert.equal(item?.type === "user_message" ? item.inputIntent : null, "steer");
+        }
+        assert.deepEqual(
+          offers.slice(1).map((offer) => offeredText(offer).includes("Message steerA")),
+          [true, false],
+        );
+        assert.equal(interrupts, 0);
+        return;
+      }
+
+      if (testCase === "restarts when an unread steer has not reached the live turn yet") {
+        // Inject a pending steer message + item that has no provider-turn.steer effect on the active turn.
+        const current = yield* projection;
+        const steerAMessage = current.messages.find(
+          (message) => message.id === MessageId.make("steerA"),
+        )!;
+        const steerAItem = (yield* userItem("steerA"))!;
+        const unsentId = MessageId.make("steerUnsent");
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        yield* writeFixture([
+          {
+            id: EventId.make("fixture-unsent-steer-msg"),
+            type: "message.updated" as const,
+            threadId,
+            runId: parent.id,
+            occurredAt: now,
+            payload: {
+              ...steerAMessage,
+              id: unsentId,
+              text: "Message steerUnsent",
+            },
+          },
+          {
+            id: EventId.make("fixture-unsent-steer-item"),
+            type: "turn-item.updated" as const,
+            threadId,
+            runId: parent.id,
+            occurredAt: now,
+            payload: {
+              ...steerAItem,
+              id: idAllocator.derive.userTurnItem({ messageId: unsentId }),
+              ordinal: steerAItem.ordinal + 1,
+              status: "pending" as const,
+              ...(steerAItem.type === "user_message"
+                ? {
+                    messageId: unsentId,
+                    text: "Message steerUnsent",
+                    inputIntent: "steer" as const,
+                  }
+                : {}),
+            },
+          },
+        ]);
+        yield* restart("restart", "steerUnsent");
+        assert.deepEqual(sentNow, []);
+        yield* runNext("steerUnsent");
+        assert.equal(interrupts, 1);
+        assert.include(offeredText(offers.at(-1)), "Message steerUnsent");
+        return;
+      }
+
+      if (
+        testCase === "spares background work Claude still runs when a restart settles" ||
+        testCase ===
+          "spares background work reported only with includeSubagents on restart settle" ||
+        testCase === "settles background work Claude no longer runs when a restart settles"
+      ) {
+        const stillRuns =
+          testCase !== "settles background work Claude no longer runs when a restart settles";
+        if (stillRuns) {
+          const listed = yield* watch(
+            (event) =>
+              event.type === "provider-thread.updated" &&
+              (event.payload.pendingBackgroundTasks?.length ?? 0) > 0,
+          );
+          yield* Queue.offer(
+            processes.at(-1)!,
+            frame({
+              type: "system",
+              subtype: "task_started",
+              task_id: "task-dev-server",
+              tool_use_id: "toolu-dev-server",
+              description: "Dev server",
+              is_backgrounded: true,
+              task_type: "local_bash",
+              uuid: "task-started-dev-server",
+              session_id: sessionId,
+            }),
+          );
+          yield* Fiber.join(listed);
+        }
+        const turn = (yield* projection).providerTurns.find(
+          (candidate) => candidate.status === "running",
+        )!;
+        const driver = (yield* projection).providerThreads[0]!.driver;
+        const command = (id: string, nativeId: string, ordinal: number) => ({
+          id: EventId.make(`fixture-${id}`),
+          type: "turn-item.updated" as const,
+          threadId,
+          runId: parent.id,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(id),
+            threadId,
+            runId: parent.id,
+            nodeId: parent.rootNodeId,
+            providerThreadId: turn.providerThreadId,
+            providerTurnId: turn.id,
+            nativeItemRef: { driver, nativeId, strength: "strong" as const },
+            parentItemId: null,
+            ordinal,
+            status: "running" as const,
+            title: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "command_execution" as const,
+            input: id,
+          },
+        });
+        yield* writeFixture([
+          // Claude Bash turn items carry tool_use_id while pendingBackgroundTasks keys by task_id.
+          command("item:dev-server", "toolu-dev-server", 100),
+          command("item:build", "toolu-build", 101),
+        ]);
+        yield* orchestrator.dispatch({
+          type: "thread.background-work.settle",
+          commandId: CommandId.make("restart-settle"),
+          threadId,
+          providerThreadId: turn.providerThreadId,
+          providerTurnId: turn.id,
+          restart: true,
+        });
+        const settled = yield* projection;
+        const statusOf = (id: string) =>
+          settled.turnItems.find((item) => item.id === TurnItemId.make(id))?.status;
+        // Only work the live provider still lists survives; the stopped turn's other work ended.
+        assert.equal(statusOf("item:dev-server"), stillRuns ? "running" : "interrupted");
+        assert.equal(statusOf("item:build"), "interrupted");
+        return;
+      }
+
       if (testCase === "refuses a steer Stop reached before dropping it") {
         yield* orchestrator.dispatch({
           type: "thread.stop",
@@ -528,7 +908,7 @@ it.effect.each(cases)("steer-message.restart %s", (testCase) =>
       Effect.provide(
         ProviderReplayHarness.layerWithRegistry(
           { name },
-          ProviderAdapterRegistry.layerSingle(adapter),
+          ProviderAdapterRegistry.layerSingle(testedAdapter),
           { runEffectWorker: false },
         ),
       ),

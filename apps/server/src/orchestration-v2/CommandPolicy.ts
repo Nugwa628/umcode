@@ -197,6 +197,32 @@ export function providerSwitchWaitsForTurn(
   );
 }
 
+/** A steer whose attachments the running turn cannot take restarts the turn instead. */
+export function steerAttachmentsNeedRestart(
+  turns: OrchestrationV2ProviderCapabilities["turns"],
+  attachments: ReadonlyArray<ChatAttachment>,
+): boolean {
+  return attachments.length > 0 && turns.activeSteeringAcceptsAttachments === false;
+}
+
+/**
+ * Whether a restart can instead steer and cut the current step natively, keeping the turn's
+ * subagents and background work. Anything that needs a new turn still restarts.
+ */
+export function steersUrgently(input: {
+  readonly turns: OrchestrationV2ProviderCapabilities["turns"];
+  readonly message: { readonly text: string; readonly attachments: ReadonlyArray<ChatAttachment> };
+  readonly selectionMustApplyNow: boolean;
+}): boolean {
+  return (
+    input.turns.supportsUrgentSteer === true &&
+    input.turns.supportsActiveSteering &&
+    !isSlashCommand(input.message) &&
+    !input.selectionMustApplyNow &&
+    !steerAttachmentsNeedRestart(input.turns, input.message.attachments)
+  );
+}
+
 export function providerTurnCapabilities(
   projection: OrchestrationV2ThreadProjection,
   run: OrchestrationV2Run,

@@ -275,6 +275,59 @@ it("ignores automatic steering intent only for user messages", () => {
   );
 });
 
+const urgentTurns = {
+  ...ClaudeProviderCapabilitiesV2.turns,
+  supportsUrgentSteer: true,
+  activeSteeringAcceptsAttachments: false,
+};
+const image = {
+  type: "image" as const,
+  id: "urgent-steer-image",
+  name: "image.png",
+  mimeType: "image/png",
+  sizeBytes: 10,
+};
+it.each([
+  { name: "a plain restart", turns: urgentTurns, text: "do this instead", expected: true },
+  {
+    name: "a provider without send-now",
+    turns: ClaudeProviderCapabilitiesV2.turns,
+    text: "do this instead",
+    expected: false,
+  },
+  { name: "a slash command", turns: urgentTurns, text: "/review", expected: false },
+  {
+    name: "a selection that must apply now",
+    turns: urgentTurns,
+    text: "do this instead",
+    selectionMustApplyNow: true,
+    expected: false,
+  },
+  {
+    name: "attachments the running turn cannot take",
+    turns: urgentTurns,
+    text: "look at this",
+    attachments: [image],
+    expected: false,
+  },
+  {
+    name: "attachments the running turn takes",
+    turns: { ...urgentTurns, activeSteeringAcceptsAttachments: true },
+    text: "look at this",
+    attachments: [image],
+    expected: true,
+  },
+])("steers urgently for $name only when nothing needs a new turn", (scenario) => {
+  assert.equal(
+    CommandPolicy.steersUrgently({
+      turns: scenario.turns,
+      message: { text: scenario.text, attachments: scenario.attachments ?? [] },
+      selectionMustApplyNow: scenario.selectionMustApplyNow ?? false,
+    }),
+    scenario.expected,
+  );
+});
+
 it.each(["/compact", " /LOGOUT "])("queues a steer sent while %s runs", (text) => {
   const projection = dispatchProjection(baseCapabilities);
   const maintenance = {

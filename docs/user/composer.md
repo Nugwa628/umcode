@@ -41,7 +41,7 @@ Choose your default follow-up behavior in **Settings → Chat → Follow-up beha
 
 - **Queue**: Holds the message on the server for the next turn.
 - **Steer**: Injects the message into the running turn (when supported by the agent).
-- **Interrupt & send**: Stops the turn now and starts a new one with your message. Running commands and subagents are cancelled.
+- **Interrupt & send**: Stops the turn now and starts a new one with your message. The agent's running commands and subagents are cancelled; tasks it delegated to other threads keep running and still report back. With a recent Claude Code, Claude instead reads your message right away in the same turn: it stops its current step but keeps commands and subagents running. A slash command, a model or provider change, or attachments Claude can't take mid-turn still start a new turn.
 
 Shortcuts while a turn is running:
 
@@ -59,7 +59,7 @@ Shortcuts while a turn is running:
 
 - **Edit most recently queued message**: `Option+Up` (macOS) or `Alt+Up` (Windows/Linux) at the start of the composer (`thread.editQueuedMessage`).
 
-A steer labeled **Steer · waiting to be read** has not reached the agent yet; it reads the steer after its current step. Choose **Interrupt & deliver** on that label to deliver it now, along with any other unread steers behind it, in order. **Stop** discards unread steers.
+A steer labeled **Steer · waiting to be read** has not reached the agent yet; it reads the steer after its current step. Choose **Interrupt & deliver** on that label to deliver it now, along with any other unread steers behind it, in order. With a recent Claude Code, the turn keeps running and only Claude's current step stops. **Stop** discards unread steers.
 
 While an approval request is pending, the send button reads **Decline & send** (or **Decline with feedback** when the approval supports feedback). Sending explicitly declines the request and redirects the waiting turn with your message.
 

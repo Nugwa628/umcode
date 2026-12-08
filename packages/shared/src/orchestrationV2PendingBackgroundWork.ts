@@ -236,7 +236,7 @@ function pendingTaskFromTurnItem(
   }
 }
 
-function nativeTaskIdFromTurnItem(item: PendingBackgroundWorkTurnItem): string {
+export function nativeTaskIdFromTurnItem(item: PendingBackgroundWorkTurnItem): string {
   const nativeId = item.nativeItemRef?.nativeId;
   if (typeof nativeId === "string" && nativeId.length > 0) {
     return nativeId;

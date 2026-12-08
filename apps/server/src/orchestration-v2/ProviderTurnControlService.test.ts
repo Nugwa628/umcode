@@ -547,3 +547,117 @@ it.effect("steers with an empty appContext when the thread has no MCP app model 
     assert.deepEqual("appContext" in steered[0]! ? steered[0].appContext : undefined, []);
   }),
 );
+
+const controlFixture = Effect.fnUntraced(function* (input: {
+  readonly name: string;
+  readonly turnStatus: "running" | "completed";
+  readonly runtime: Partial<ProviderAdapter.ProviderAdapterV2SessionRuntime>;
+}) {
+  const now = yield* DateTime.now;
+  const threadId = ThreadId.make(`thread:${input.name}`);
+  const sessionId = ProviderSessionId.make(`provider-session:${input.name}`);
+  const providerTurnId = ProviderTurnId.make(`provider-turn:${input.name}`);
+  const attemptId = RunAttemptId.make(`run-attempt:${input.name}`);
+  const providerThread = {
+    id: ProviderThreadId.make(`provider-thread:${input.name}`),
+    driver,
+    providerInstanceId,
+    providerSessionId: sessionId,
+  } as OrchestrationV2ProviderThread;
+  const projection = makeProjection({ now, threadId, providerThread, providerTurnId, attemptId });
+  const providerTurn = { ...projection.providerTurns[0]!, status: input.turnStatus };
+  const runtime = {
+    instanceId: providerInstanceId,
+    driver,
+    providerSessionId: sessionId,
+    ...input.runtime,
+  } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+  const layer = ProviderTurnControlService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerProjectionStore(() =>
+          Effect.succeed({
+            providerThread,
+            providerTurn,
+            attempt: projection.attempts[0],
+            message: undefined,
+            run: undefined,
+          }),
+        ),
+        layerSessions(sessionId, runtime),
+        Layer.mock(EventSink.EventSinkV2)({}),
+        McpAppModelContext.layerEmpty,
+      ),
+    ),
+  );
+  return {
+    target: {
+      threadId,
+      providerSessionId: sessionId,
+      providerThreadId: providerThread.id,
+      providerTurnId,
+    },
+    layer,
+  };
+});
+
+it.effect.each([
+  { name: "a Stop asks the adapter to restart its runtime", restart: undefined, expected: true },
+  {
+    name: "a queued restart keeps the runtime and settled work",
+    restart: true,
+    expected: undefined,
+  },
+])("$name", ({ restart, expected }) =>
+  Effect.gen(function* () {
+    const interrupts: Array<ProviderAdapter.ProviderAdapterV2InterruptInput> = [];
+    const { target, layer } = yield* controlFixture({
+      name: "restart-grade-interrupt",
+      turnStatus: "completed",
+      runtime: { interruptTurn: (input) => Effect.sync(() => void interrupts.push(input)) },
+    });
+    yield* Effect.gen(function* () {
+      const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+      yield* control.interrupt({ ...target, ...(restart === undefined ? {} : { restart }) });
+    }).pipe(Effect.provide(layer));
+    assert.equal(interrupts.length, 1);
+    assert.equal(interrupts[0]!.requestRuntimeRestart, expected);
+  }),
+);
+
+it.effect("urges an unread steer only while its turn runs on a session that supports it", () =>
+  Effect.gen(function* () {
+    const messageId = MessageId.make("message:urge");
+    const urged: Array<ProviderAdapter.ProviderAdapterV2UrgeSteerInput> = [];
+    const urgeSteer = (input: ProviderAdapter.ProviderAdapterV2UrgeSteerInput) =>
+      Effect.sync(() => void urged.push(input));
+    const urge = (fixture: Effect.Success<ReturnType<typeof controlFixture>>) =>
+      Effect.gen(function* () {
+        const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+        yield* control.urgeSteer({ ...fixture.target, messageId });
+      }).pipe(Effect.provide(fixture.layer));
+
+    const running = yield* controlFixture({
+      name: "urge-running",
+      turnStatus: "running",
+      runtime: { urgeSteer },
+    });
+    yield* urge(running);
+    assert.deepEqual(
+      urged.map((input) => [input.providerTurnId, input.messageId]),
+      [[running.target.providerTurnId, messageId]],
+    );
+
+    yield* urge(
+      yield* controlFixture({
+        name: "urge-ended",
+        turnStatus: "completed",
+        runtime: { urgeSteer },
+      }),
+    );
+    yield* urge(
+      yield* controlFixture({ name: "urge-unsupported", turnStatus: "running", runtime: {} }),
+    );
+    assert.equal(urged.length, 1);
+  }),
+);

@@ -645,6 +645,14 @@ export interface ProviderAdapterV2SteerInput {
   readonly modelSelection?: ModelSelection;
   /** The thread's MCP app notes; the adapter sends those the agent has not seen yet. */
   readonly appContext?: ProviderAdapterV2TurnInput["appContext"];
+  /** Deliver now by cutting the current step natively; set only when `supportsUrgentSteer`. */
+  readonly urgent?: boolean;
+}
+
+export interface ProviderAdapterV2UrgeSteerInput {
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly providerTurnId: ProviderTurnId;
+  readonly messageId: MessageId;
 }
 
 export interface ProviderAdapterV2InterruptInput {
@@ -839,6 +847,10 @@ export interface ProviderAdapterV2SessionRuntime {
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
   readonly steerTurn: (
     input: ProviderAdapterV2SteerInput,
+  ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** Delivers an already-steered message now; a no-op once the agent read it or the turn ended. */
+  readonly urgeSteer?: (
+    input: ProviderAdapterV2UrgeSteerInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
   /** Applies a thread's new selection to its running process where the provider can; otherwise it waits for the next turn. */
   readonly applyModelSelection?: (input: {

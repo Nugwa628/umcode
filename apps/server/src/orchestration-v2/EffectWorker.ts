@@ -292,6 +292,7 @@ export const layerExecutor: Layer.Layer<
                 providerSessionId: request.providerSessionId,
                 providerThreadId: request.providerThreadId,
                 providerTurnId: request.providerTurnId,
+                ...(request.restart === true ? { restart: true } : {}),
                 ...(request.subagent === undefined
                   ? {}
                   : {
@@ -352,6 +353,7 @@ export const layerExecutor: Layer.Layer<
                           threadId: effect.threadId,
                           providerThreadId: request.providerThreadId,
                           providerTurnId: request.providerTurnId,
+                          ...(request.restart === true ? { restart: true } : {}),
                         }),
                 ),
                 Effect.mapError(
@@ -375,6 +377,7 @@ export const layerExecutor: Layer.Layer<
                 ...(effect.request.modelSelection === undefined
                   ? {}
                   : { modelSelection: effect.request.modelSelection }),
+                ...(effect.request.urgent === true ? { urgent: true } : {}),
               })
               .pipe(
                 Effect.tap(() =>
@@ -488,6 +491,27 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          case "provider-turn.urge-steer": {
+            const request = effect.request;
+            return providerTurnControl
+              .urgeSteer({
+                threadId: effect.threadId,
+                providerSessionId: request.providerSessionId,
+                providerThreadId: request.providerThreadId,
+                providerTurnId: request.providerTurnId,
+                messageId: request.messageId,
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationEffectExecutionError({
+                      effectId: effect.id,
+                      effectType: request.type,
+                      cause,
+                    }),
+                ),
+              );
+          }
           case "provider-turn.restart":
             return providerTurnControl
               .interruptAndAwaitTerminal({

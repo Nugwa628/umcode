@@ -3,6 +3,7 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  MessageId,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -92,6 +93,7 @@ function layerExecutorFor(input: {
   readonly threads?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
   readonly continueAfterRestart?: boolean;
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
+  readonly urgeSteer?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["urgeSteer"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2["Service"]["respond"];
 }) {
@@ -102,6 +104,7 @@ function layerExecutorFor(input: {
       ProviderTurnControlService.ProviderTurnControlServiceV2.of({
         interrupt: input.interrupt ?? (() => Effect.void),
         steer: () => Effect.void,
+        urgeSteer: input.urgeSteer ?? (() => Effect.void),
         applyModelSelection: () => Effect.void,
         applyThreadTitle: () => Effect.void,
         interruptAndAwaitTerminal: (request) =>
@@ -232,6 +235,79 @@ it.effect.each([
       });
     }).pipe(Effect.provide(layer));
     assert.deepEqual(yield* Ref.get(events), dispatched);
+  }),
+);
+
+it.effect(
+  "keeps a queued restart's settled work by forwarding restart to the stop and its settle",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const layer = layerExecutorFor({
+        events,
+        interrupt: (request) =>
+          Ref.update(events, (current) => [...current, `interrupt:restart=${request.restart}`]),
+        threads: {
+          dispatch: (command) =>
+            Ref.update(events, (current) => [
+              ...current,
+              command.type === "thread.background-work.settle"
+                ? `${command.type}:restart=${command.restart}`
+                : command.type,
+            ]).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          request: {
+            type: "provider-turn.interrupt",
+            providerSessionId: oldSessionId,
+            providerThreadId,
+            providerTurnId,
+            restart: true,
+          },
+        });
+      }).pipe(Effect.provide(layer));
+      assert.deepEqual(yield* Ref.get(events), [
+        "interrupt:restart=true",
+        "thread.background-work.settle:restart=true",
+      ]);
+    }),
+);
+
+it.effect("delivers an unread steer now through the process-bound urge-steer effect", () =>
+  Effect.gen(function* () {
+    assert.include(EffectOutbox.PROCESS_BOUND_EFFECT_TYPES, "provider-turn.urge-steer");
+    const now = yield* DateTime.now;
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const messageId = MessageId.make("message:urgent");
+    const layer = layerExecutorFor({
+      events,
+      urgeSteer: (request) =>
+        Ref.update(events, (current) => [
+          ...current,
+          `urge:${request.providerSessionId}:${request.providerTurnId}:${request.messageId}`,
+        ]),
+    });
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* executor.execute({
+        ...restartEffect(now, { type: "detach" }),
+        request: {
+          type: "provider-turn.urge-steer",
+          providerSessionId: oldSessionId,
+          providerThreadId,
+          providerTurnId,
+          messageId,
+        },
+      });
+    }).pipe(Effect.provide(layer));
+    assert.deepEqual(yield* Ref.get(events), [
+      `urge:${oldSessionId}:${providerTurnId}:${messageId}`,
+    ]);
   }),
 );
 
