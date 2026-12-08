@@ -12,6 +12,7 @@ import { statusLayer, statusNoteFor } from "./status.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
 import { upsertTodo } from "./todos.ts";
+import { noteTreeEvent } from "./treeCache.ts";
 
 const ROOT = "thread:hold-root";
 const LEAD = "thread:hold-lead";
@@ -407,3 +408,27 @@ it.effect(
     }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots([ROOT]), quiet.layer)));
   },
 );
+
+it.effect("holds read each shell once while warm and again after that thread's event", () => {
+  const phase3 = world();
+  const reads: Array<string> = [];
+  phase3.shellGate = (id) => Effect.sync(() => void reads.push(id));
+  return Effect.gen(function* () {
+    yield* tree;
+    const first = yield* computeHolds(ROOT);
+    expect(reads.toSorted()).toEqual([LEAD, LEAF, ROOT].toSorted());
+    expect(first.running.map((item) => item.kind)).toContain("background_task");
+
+    phase3.idle(LEAD, { pendingBackgroundTasks: [] });
+    reads.length = 0;
+    expect((yield* computeHolds(ROOT)).running.map((item) => item.kind)).toContain(
+      "background_task",
+    );
+    expect(reads).toEqual([]);
+
+    noteTreeEvent({ type: "run.updated", threadId: LEAD, payload: {} } as never);
+    const fresh = yield* computeHolds(ROOT);
+    expect(reads).toEqual([LEAD]);
+    expect(fresh.running.map((item) => item.kind)).not.toContain("background_task");
+  }).pipe(provide(phase3));
+});

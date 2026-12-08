@@ -492,6 +492,38 @@ it.effect("expires only unbound remote leases", () =>
   ),
 );
 
+it.effect("reads pending unpark notes of many threads in one query", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const unpark = (threadId: string, todoId: string) =>
+        store.enqueueOutbox({
+          commandId: `cmd-${threadId}-${todoId}`,
+          messageId: `msg-${threadId}-${todoId}`,
+          threadId,
+          kind: "unpark",
+          dedupeKey: `unpark:${threadId}:${todoId}:1`,
+          subjectId: todoId,
+          fromRevision: 1,
+          title: todoId,
+          text: "unpark",
+          createdBy: "user",
+        });
+      yield* unpark("a", "x");
+      yield* unpark("b", "y");
+      yield* unpark("c", "z");
+      yield* store.markOutbox("cmd-b-y", { _tag: "Sent", delivery: "queued" });
+      const rows = yield* store.todos.pendingUnparksForThreads(["a", "b", "c"]);
+      expect(rows.map((row) => [row.threadId, row.subjectId])).toEqual([
+        ["a", "x"],
+        ["c", "z"],
+      ]);
+      expect(yield* store.todos.pendingUnparksForThreads([])).toEqual([]);
+      expect(yield* store.todos.pendingUnparks("a")).toEqual([rows[0]]);
+    }),
+  ),
+);
+
 it.effect("dedupes an outbox note by its key and marks delivery", () =>
   inMemory(
     Effect.gen(function* () {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { beforeEach, describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -10,9 +10,11 @@ import { turnsUsage } from "../../workflows/driver.ts";
 import { resetLiveRolesForTests, setProviders } from "../roles/cache.ts";
 import { layerMemory, OrchStore } from "../store.ts";
 import { fakeProvider } from "../testkit.ts";
+import { resetTreeCacheForTests } from "../treeCache.ts";
 import {
   burnRetainedForTests,
   invalidateThreadBurn,
+  noteBurnEvent,
   resetBurnForTests,
   threadBurn,
   threadBurnOf,
@@ -38,6 +40,9 @@ const records = (
 });
 
 const SHELL = { instanceId: "claudeAgent", model: "claude-sonnet" };
+
+// Burn reads its fallback selection through the shell-facts cache.
+beforeEach(() => resetTreeCacheForTests());
 
 describe("threadBurnOf", () => {
   it("attributes turns through attempt and run, and falls back to the shell for a null attempt", () => {
@@ -273,3 +278,59 @@ it("retains nothing for threads that never read burn", () => {
   for (let index = 0; index < 1000; index++) invalidateThreadBurn(`standard-${index}`, undefined);
   expect(burnRetainedForTests()).toEqual({ cache: 0, inFlight: 0 });
 });
+
+it.effect(
+  "follows run, attempt and turn events in place and re-reads only for an unknown attempt",
+  () =>
+    Effect.gen(function* () {
+      resetBurnForTests();
+      const reads: Array<string> = [];
+      const live = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (id) =>
+          Effect.succeed({
+            ...McpToolAccessTestkit.liveThreadShell(id),
+            modelSelection: SHELL,
+          } as never),
+        getThreadRecords: (id) => {
+          reads.push(id);
+          return Effect.succeed(
+            records(
+              [done("t1", "a1", 100)],
+              [["r1", "claudeAgent", "claude-opus"]],
+              [["a1", "r1"]],
+            ) as never,
+          );
+        },
+      });
+      const event = (type: string, payload: object) =>
+        ({ type, threadId: "thread", payload }) as never;
+      yield* Effect.gen(function* () {
+        expect((yield* threadBurn("thread")).tokens).toBe(100);
+        noteBurnEvent(
+          event("run.created", {
+            id: "r2",
+            modelSelection: { instanceId: "codex", model: "gpt-5" },
+          }),
+          "root",
+        );
+        noteBurnEvent(event("run-attempt.created", { id: "a2", runId: "r2" }), "root");
+        noteBurnEvent(event("provider-turn.updated", done("t2", "a2", 50)), "root");
+        const updated = yield* threadBurn("thread");
+        expect(updated.tokens).toBe(150);
+        expect(updated.byModel).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ providerInstanceId: "codex", model: "gpt-5", tokens: 50 }),
+            expect.objectContaining({ model: "claude-opus", tokens: 100 }),
+          ]),
+        );
+        noteBurnEvent(event("provider-turn.updated", done("t1", "a1", 120)), "root");
+        expect((yield* threadBurn("thread")).tokens).toBe(170);
+        expect(reads).toEqual(["thread"]);
+
+        noteBurnEvent(event("provider-turn.updated", done("t3", "a-unknown", 5)), "root");
+        expect(burnRetainedForTests().cache).toBe(0);
+        expect((yield* threadBurn("thread")).tokens).toBe(100);
+        expect(reads).toEqual(["thread", "thread"]);
+      }).pipe(Effect.provide(live));
+    }),
+);

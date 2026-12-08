@@ -9,10 +9,14 @@ import {
   makeThreadCache,
   nativeProgressCache,
   noteTreeEvent,
+  readShellFacts,
+  readShellFactsMany,
   resetTreeCache,
   resetTreeCacheForTests,
   shellFactsCache,
   shellFactsOf,
+  subagentKey,
+  subagentStatusCache,
   treeCacheRetainedForTests,
   type NodeShellFacts,
   type UnitCount,
@@ -21,11 +25,17 @@ import {
 const sampleFacts: NodeShellFacts = {
   title: "Worker",
   providerInstanceId: "claudeAgent",
+  modelInstanceId: "claudeAgent",
   model: "claude-sonnet",
   status: "running",
   activityRunStatus: "running",
+  activeRunId: "run-1",
+  deleted: false,
   pendingRequestKind: null,
+  pendingRequest: null,
   activeBackground: 0,
+  backgroundTasks: [],
+  watchedPullRequests: [],
 };
 
 const sampleProgress: UnitCount = { done: 2, total: 5 };
@@ -297,31 +307,214 @@ describe("shellFactsOf", () => {
     const base = {
       title: "Lead",
       providerInstanceId: "claudeAgent",
-      modelSelection: { model: "claude-opus" },
+      modelSelection: { instanceId: "claudeAgent", model: "claude-opus" },
       status: "running",
       activityRunStatus: "waiting",
+      activeRunId: "run-1",
+      deletedAt: null,
       pendingRuntimeRequest: null,
-      pendingBackgroundTasks: [{ id: "bg-1" }, { id: "bg-2" }],
+      pendingBackgroundTasks: [
+        { taskId: "outliving:bg-1", kind: "command", command: "vp test" },
+        { taskId: "bg-2", kind: "subagent", description: "child" },
+        { taskId: "bg-3", kind: "monitor", description: "tail logs" },
+      ],
+      pullRequests: [
+        { url: "https://x/pull/1", number: 1, watch: { since: "now" } },
+        { url: "https://x/pull/2", number: 2 },
+      ],
     };
 
     expect(shellFactsOf(base as never)).toEqual({
       title: "Lead",
       providerInstanceId: "claudeAgent",
+      modelInstanceId: "claudeAgent",
       model: "claude-opus",
       status: "running",
       activityRunStatus: "waiting",
+      activeRunId: "run-1",
+      deleted: false,
       pendingRequestKind: null,
-      activeBackground: 2,
+      pendingRequest: null,
+      activeBackground: 3,
+      backgroundTasks: [
+        { taskId: "outliving:bg-1", kind: "command", title: "vp test", identity: "bg-1" },
+        { taskId: "bg-3", kind: "monitor", title: "tail logs", identity: "bg-3" },
+      ],
+      watchedPullRequests: [{ url: "https://x/pull/1", number: 1 }],
     });
 
+    const bare = { ...base, pendingBackgroundTasks: [], pullRequests: [] };
+    const [one, two] = [shellFactsOf(bare as never), shellFactsOf(bare as never)];
+    expect(one.backgroundTasks).toBe(two.backgroundTasks);
+    expect(one.watchedPullRequests).toBe(two.watchedPullRequests);
+
     expect(
-      shellFactsOf({ ...base, pendingRuntimeRequest: { kind: "user_input" } } as never)
-        .pendingRequestKind,
-    ).toBe("user_input");
+      shellFactsOf({
+        ...base,
+        pendingRuntimeRequest: { id: "req-1", kind: "user_input" },
+      } as never),
+    ).toMatchObject({
+      pendingRequestKind: "user_input",
+      pendingRequest: { id: "req-1", kind: "user_input" },
+    });
 
     expect(
       shellFactsOf({ ...base, pendingRuntimeRequest: { kind: "command_approval" } } as never)
         .pendingRequestKind,
     ).toBe("approval");
   });
+});
+
+describe("readShellFactsMany", () => {
+  const shellOf = (id: string, over: Record<string, unknown> = {}) => ({
+    id,
+    title: id,
+    providerInstanceId: "claudeAgent",
+    modelSelection: { instanceId: "claudeAgent", model: "claude-sonnet" },
+    status: "idle",
+    activityRunStatus: null,
+    activeRunId: null,
+    deletedAt: null,
+    archivedAt: null,
+    pendingRuntimeRequest: null,
+    pendingBackgroundTasks: [],
+    pullRequests: [],
+    ...over,
+  });
+
+  const fakeThreads = (input: {
+    readonly known: ReadonlySet<string>;
+    readonly archived?: ReadonlySet<string>;
+    readonly gate?: Effect.Effect<void>;
+    readonly snapshot?: false | "fails";
+  }) => {
+    const batches: Array<ReadonlyArray<string>> = [];
+    const singles: Array<string> = [];
+    const shell = (id: string) =>
+      shellOf(
+        id,
+        input.archived?.has(id) === true ? { archivedAt: "2026-12-01T00:00:00.000Z" } : {},
+      );
+    const threads = {
+      getThreadShell: (id: string) =>
+        Effect.sync(() => {
+          singles.push(id);
+          return input.known.has(id) ? shell(id) : null;
+        }),
+      ...(input.snapshot === false
+        ? {}
+        : {
+            getShellSnapshot: ({ threadIds }: { readonly threadIds: ReadonlyArray<string> }) =>
+              (input.gate ?? Effect.void).pipe(
+                Effect.andThen(
+                  Effect.suspend(() => {
+                    batches.push([...threadIds]);
+                    if (input.snapshot === "fails") return Effect.fail({ _tag: "Unavailable" });
+                    const shells = threadIds.filter((id) => input.known.has(id)).map(shell);
+                    return Effect.succeed({
+                      threads: shells.filter((s) => s.archivedAt === null),
+                      archivedThreads: shells.filter((s) => s.archivedAt !== null),
+                    });
+                  }),
+                ),
+              ),
+          }),
+    };
+    return { threads: threads as never, batches, singles };
+  };
+
+  it.effect(
+    "batches misses in chunks, serves warm reads from cache and re-reads after an event",
+    () =>
+      Effect.gen(function* () {
+        resetTreeCacheForTests();
+        const ids = Array.from({ length: 599 }, (_, index) => `t-${index}`);
+        const fake = fakeThreads({ known: new Set(ids), archived: new Set(["t-7"]) });
+        const cold = yield* readShellFactsMany(fake.threads, [...ids, "missing"]);
+        expect(fake.batches.map((batch) => batch.length)).toEqual([250, 250, 100]);
+        expect(fake.singles).toEqual([]);
+        expect(cold.get("t-7")?.title).toBe("t-7");
+        expect(cold.get("missing")).toBeNull();
+
+        yield* readShellFactsMany(fake.threads, [...ids, "missing"]);
+        expect(fake.batches.slice(3)).toEqual([["missing"]]);
+
+        noteTreeEvent(eventFor("t-5", "run.updated"));
+        yield* readShellFactsMany(fake.threads, [...ids, "missing"]);
+        expect(fake.batches.slice(4)).toEqual([["t-5", "missing"]]);
+        expect(fake.singles).toEqual([]);
+      }),
+  );
+
+  it.effect("never caches a batch an event overtook, and joins concurrent reads", () =>
+    Effect.gen(function* () {
+      resetTreeCacheForTests();
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let gated = true;
+      const fake = fakeThreads({
+        known: new Set(["a", "b"]),
+        gate: Effect.suspend(() => {
+          if (!gated) return Effect.void;
+          gated = false;
+          return Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)));
+        }),
+      });
+      const leader = yield* Effect.forkChild(readShellFactsMany(fake.threads, ["a", "b"]));
+      yield* Deferred.await(started);
+      const joiner = yield* Effect.forkChild(readShellFacts(fake.threads as never, "b"), {
+        startImmediately: true,
+      });
+      noteTreeEvent(eventFor("a", "run.updated"));
+      yield* Deferred.succeed(release, undefined);
+      expect((yield* Fiber.join(leader)).get("a")?.title).toBe("a");
+      expect((yield* Fiber.join(joiner))?.title).toBe("b");
+      expect(fake.batches).toEqual([["a", "b"]]);
+      expect(fake.singles).toEqual([]);
+      expect(treeCacheRetainedForTests().shell).toEqual({ entries: 1, inFlight: 0 });
+
+      yield* readShellFactsMany(fake.threads, ["a", "b"]);
+      expect(fake.batches).toEqual([["a", "b"], ["a"]]);
+    }),
+  );
+
+  it.effect("falls back to one read per thread when the batch read fails or is missing", () =>
+    Effect.gen(function* () {
+      resetTreeCacheForTests();
+      const failing = fakeThreads({ known: new Set(["a"]), snapshot: "fails" });
+      const facts = yield* readShellFactsMany(failing.threads, ["a", "gone"]);
+      expect(facts.get("a")?.title).toBe("a");
+      expect(facts.get("gone")).toBeNull();
+      expect(failing.singles).toEqual(["a", "gone"]);
+
+      resetTreeCacheForTests();
+      const plain = fakeThreads({ known: new Set(["a"]), snapshot: false });
+      yield* readShellFactsMany(plain.threads, ["a", "a"]);
+      yield* readShellFactsMany(plain.threads, ["a"]);
+      expect(plain.singles).toEqual(["a"]);
+    }),
+  );
+});
+
+describe("subagentStatusCache", () => {
+  it.effect("subagent.updated drops only that owner's task status", () =>
+    Effect.gen(function* () {
+      resetTreeCacheForTests();
+      yield* subagentStatusCache.get(
+        subagentKey("owner", "task-1"),
+        Effect.succeed("running"),
+        () => true,
+      );
+      yield* subagentStatusCache.get(
+        subagentKey("other", "task-1"),
+        Effect.succeed("running"),
+        () => true,
+      );
+      noteTreeEvent(eventFor("owner", "subagent.updated", { id: "task-1", status: "completed" }));
+      expect(subagentStatusCache.peek(subagentKey("owner", "task-1"))).toBeUndefined();
+      expect(subagentStatusCache.peek(subagentKey("other", "task-1"))?.value).toBe("running");
+      resetTreeCache();
+      expect(subagentStatusCache.retained()).toEqual({ entries: 0, inFlight: 0 });
+    }),
+  );
 });

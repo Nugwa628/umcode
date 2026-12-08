@@ -279,7 +279,10 @@ const toPromotionView = (row: PromotionRow): PromotionView => ({
   updatedAt: row.updatedAt,
 });
 
-const summaryOf = Effect.fn("orchestration.http.summary")(function* (rootThreadId: string) {
+const summaryOf = Effect.fn("orchestration.http.summary")(function* (
+  rootThreadId: string,
+  holdsTotal?: number | null,
+) {
   const store = yield* OrchStore;
   const jobs = yield* Effect.serviceOption(WorkflowsJobStore);
   const active = yield* store.activeCount(rootThreadId);
@@ -290,10 +293,13 @@ const summaryOf = Effect.fn("orchestration.http.summary")(function* (rootThreadI
       if (cachedMembership(job.callerThreadId)?.rootThreadId === rootThreadId) activeScripts += 1;
     }
   }
-  const holds = yield* computeHolds(rootThreadId).pipe(
-    Effect.map((view) => view.total),
-    Effect.orElseSucceed(() => undefined),
-  );
+  const holds =
+    holdsTotal !== undefined
+      ? (holdsTotal ?? undefined)
+      : yield* computeHolds(rootThreadId).pipe(
+          Effect.map((view) => view.total),
+          Effect.orElseSucceed(() => undefined),
+        );
   const binding = yield* store.getAChatBinding(rootThreadId);
   const listener = binding === null ? undefined : listenerStatusOf(binding).state;
   return {
@@ -314,7 +320,9 @@ const modesOf = Effect.fn("orchestration.http.modes")(function* () {
   )).flat();
   rows.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
   const members = rows.slice(0, MODES_MEMBER_LIMIT);
-  const summaries = yield* Effect.forEach(roots, (root) => summaryOf(root.threadId));
+  const summaries = yield* Effect.forEach(roots, (root) => summaryOf(root.threadId), {
+    concurrency: 4,
+  });
   const roles = yield* loadRoles();
   return {
     version: ORCH_API_VERSION,
@@ -638,18 +646,16 @@ const todosAndFlags = Effect.fn("orchestration.http.todosAndFlags")(function* (
     if (!rows.has(key)) rows.set(key, row);
   }
   const undelivered: Array<UndeliveredUnpark> = [];
-  for (const listId of listIds) {
-    for (const row of yield* store.todos.pendingUnparks(listId)) {
-      if (row.subjectId === null || row.title === null || row.fromRevision === null) continue;
-      undelivered.push({
-        threadId: ThreadId.make(row.threadId),
-        todoId: row.subjectId,
-        title: row.title,
-        fromRevision: row.fromRevision,
-        attempts: row.attempts,
-        error: publicNotifyError(row.lastError),
-      });
-    }
+  for (const row of yield* store.todos.pendingUnparksForThreads(listIds)) {
+    if (row.subjectId === null || row.title === null || row.fromRevision === null) continue;
+    undelivered.push({
+      threadId: ThreadId.make(row.threadId),
+      todoId: row.subjectId,
+      title: row.title,
+      fromRevision: row.fromRevision,
+      attempts: row.attempts,
+      error: publicNotifyError(row.lastError),
+    });
   }
   return {
     todos: [...rows.values()].map((row) => todoView(row, recheck)),
@@ -697,60 +703,70 @@ const opsRoute = (services: Services) =>
           name === "plan" || name === "questions"
             ? sections !== undefined && sections.has(name)
             : sections === undefined || sections.has(name);
-        const tree = wants("tree")
-          ? yield* buildTree({
-              rootThreadId: membership.rootThreadId,
-              scopeThreadId: membership.rootThreadId,
-              focus: "all",
-              progress: true,
-            }).pipe(Effect.mapError(internal("Could not read the tree.")))
-          : undefined;
-        const summary = wants("summary")
-          ? yield* summaryOf(membership.rootThreadId).pipe(
-              Effect.mapError(internal("Could not read the summary.")),
-            )
-          : undefined;
-        const roles = wants("roles")
-          ? yield* computeRootRoles(membership.rootThreadId).pipe(
-              Effect.mapError(internal("Could not read the roles.")),
-            )
-          : undefined;
-        const burn = wants("burn")
-          ? yield* treeBurn(membership.rootThreadId).pipe(
-              Effect.mapError(internal("Could not read the burn.")),
-            )
-          : undefined;
-        const lists =
-          wants("todos") || wants("flags")
-            ? yield* todosAndFlags(membership.rootThreadId, threadId).pipe(
-                Effect.mapError(internal("Could not read the todos.")),
-              )
-            : undefined;
+        const rootThreadId = membership.rootThreadId;
+        const skip = Effect.undefined;
+        // Holds feed the summary too, so one computation serves both sections.
         const holds = wants("holds")
-          ? yield* computeHolds(membership.rootThreadId).pipe(
+          ? yield* computeHolds(rootThreadId).pipe(
               Effect.mapError(internal("Could not read the holds.")),
             )
-          : undefined;
-        const achat = wants("achat")
-          ? yield* readAChatInfo(membership.rootThreadId).pipe(
-              Effect.mapError(internal("Could not read the Agent Chat binding.")),
-            )
-          : undefined;
-        const plan = wants("plan")
-          ? yield* store.plans
-              .getPlanView(membership.rootThreadId)
-              .pipe(Effect.mapError(internal("Could not read the plan.")))
-          : undefined;
-        const questions = wants("questions")
-          ? (yield* store.questions
-              .openForRoot(membership.rootThreadId, QUESTION_OPEN_PER_ROOT)
-              .pipe(Effect.mapError(internal("Could not read the questions.")))).map(viewOf)
-          : undefined;
-        const promotion = wants("mode")
-          ? yield* store
-              .getPromotion(membership.rootThreadId)
-              .pipe(Effect.mapError(internal("Could not read the promotion.")))
-          : null;
+          : wants("summary")
+            ? yield* computeHolds(rootThreadId).pipe(Effect.orElseSucceed(() => undefined))
+            : undefined;
+        const { tree, summary, roles, burn, lists, achat, plan, questions, promotion } =
+          yield* Effect.all(
+            {
+              tree: wants("tree")
+                ? buildTree({
+                    rootThreadId,
+                    scopeThreadId: rootThreadId,
+                    focus: "all",
+                    progress: true,
+                  }).pipe(Effect.mapError(internal("Could not read the tree.")))
+                : skip,
+              summary: wants("summary")
+                ? summaryOf(rootThreadId, holds?.total ?? null).pipe(
+                    Effect.mapError(internal("Could not read the summary.")),
+                  )
+                : skip,
+              roles: wants("roles")
+                ? computeRootRoles(rootThreadId).pipe(
+                    Effect.mapError(internal("Could not read the roles.")),
+                  )
+                : skip,
+              burn: wants("burn")
+                ? treeBurn(rootThreadId).pipe(Effect.mapError(internal("Could not read the burn.")))
+                : skip,
+              lists:
+                wants("todos") || wants("flags")
+                  ? todosAndFlags(rootThreadId, threadId).pipe(
+                      Effect.mapError(internal("Could not read the todos.")),
+                    )
+                  : skip,
+              achat: wants("achat")
+                ? readAChatInfo(rootThreadId).pipe(
+                    Effect.mapError(internal("Could not read the Agent Chat binding.")),
+                  )
+                : skip,
+              plan: wants("plan")
+                ? store.plans
+                    .getPlanView(rootThreadId)
+                    .pipe(Effect.mapError(internal("Could not read the plan.")))
+                : skip,
+              questions: wants("questions")
+                ? store.questions.openForRoot(rootThreadId, QUESTION_OPEN_PER_ROOT).pipe(
+                    Effect.map((rows) => rows.map(viewOf)),
+                    Effect.mapError(internal("Could not read the questions.")),
+                  )
+                : skip,
+              promotion: wants("mode")
+                ? store
+                    .getPromotion(rootThreadId)
+                    .pipe(Effect.mapError(internal("Could not read the promotion.")))
+                : Effect.succeed(null),
+            },
+            { concurrency: 4 },
+          );
         return ok({
           version: ORCH_API_VERSION,
           ...(wants("mode") ? { mode: toModeView(mode) } : {}),
@@ -762,7 +778,7 @@ const opsRoute = (services: Services) =>
           ...(lists !== undefined && wants("todos")
             ? { todos: lists.todos, undelivered: lists.undelivered }
             : {}),
-          ...(holds === undefined ? {} : { holds }),
+          ...(holds !== undefined && wants("holds") ? { holds } : {}),
           ...(lists !== undefined && wants("flags") ? { flags: lists.flags } : {}),
           ...(wants("achat") ? { achat: achat ?? null } : {}),
           ...(plan === undefined ? {} : { plan }),

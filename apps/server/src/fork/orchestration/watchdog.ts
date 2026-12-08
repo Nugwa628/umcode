@@ -1,13 +1,5 @@
-import {
-  NodeId,
-  ThreadId,
-  type OrchestrationV2ThreadShell,
-  type OrchestrationV2TurnItemStatus,
-} from "@t3tools/contracts";
-import {
-  backgroundWorkIdentity,
-  isPullRequestWatchTask,
-} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { NodeId, ThreadId, type OrchestrationV2TurnItemStatus } from "@t3tools/contracts";
+import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,6 +15,7 @@ import { providerSnapshot } from "./roles/cache.ts";
 import { OrchStore, type MemberRow, type ModeRow } from "./store.ts";
 import type { TodoRow } from "./todoStore.ts";
 import { publishTodoChange } from "./todos.ts";
+import { readShellFactsMany, type NodeShellFacts } from "./treeCache.ts";
 
 const TICK = Duration.seconds(60);
 const ANTIGRAVITY_FLOOR_MS = 30 * 60_000;
@@ -50,6 +43,11 @@ export const noteActivity = (threadId: string, atMs: number): void => {
     clears.add(threadId);
     wakeClears?.();
   }
+};
+
+/** Shell-only changes (provider threads, cancelled background work, PR links) that move live work without counting as activity. */
+export const noteLiveWorkDirty = (threadId: string): void => {
+  liveWorkDirty.add(threadId);
 };
 
 export const resetWatchdogForTests = (): void => {
@@ -189,18 +187,12 @@ const LiveWorkSchema = Schema.Struct({
 type LiveWork = typeof LiveWorkSchema.Type;
 const encodeLiveWork = Schema.encodeSync(Schema.fromJsonString(LiveWorkSchema));
 
-const liveWorkOf = (shell: OrchestrationV2ThreadShell | null): LiveWork | null => {
-  if (shell === null || shell.deletedAt !== null) return null;
+const liveWorkOf = (facts: NodeShellFacts | null): LiveWork | null => {
+  if (facts === null || facts.deleted) return null;
   const work: LiveWork = {
-    run: shell.activeRunId !== null,
-    tasks: (shell.pendingBackgroundTasks ?? [])
-      .filter((task) => BACKGROUND_KINDS.has(task.kind))
-      .map(backgroundWorkIdentity)
-      .sort(),
-    prs: (shell.pullRequests ?? [])
-      .filter((pr) => pr.watch !== undefined)
-      .map((pr) => pr.url)
-      .sort(),
+    run: facts.activeRunId !== null,
+    tasks: facts.backgroundTasks.map((task) => task.identity).sort(),
+    prs: facts.watchedPullRequests.map((pr) => pr.url).sort(),
   };
   return work.run || work.tasks.length > 0 || work.prs.length > 0 ? work : null;
 };
@@ -211,11 +203,10 @@ export const refreshLiveWork = Effect.fn("OrchWatchdog.refreshLiveWork")(functio
 ) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  for (const threadId of threadIds) {
-    const shell = yield* threads
-      .getThreadShell(ThreadId.make(threadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    const work = liveWorkOf(shell);
+  const ids = [...new Set(threadIds)];
+  const shells = yield* readShellFactsMany(threads, ids);
+  for (const threadId of ids) {
+    const work = liveWorkOf(shells.get(threadId) ?? null);
     const value = work === null ? null : encodeLiveWork(work);
     if ((liveWorkWritten.get(threadId) ?? null) === value) continue;
     if (value === null) yield* store.deleteMeta(`${LIVE_WORK_PREFIX}${threadId}`);
@@ -353,22 +344,18 @@ export const recheckScan = Effect.fn("OrchWatchdog.recheckScan")(function* (boot
     const running = new Map<string, boolean>();
     const lost = new Map<string, string>();
     const lostRun = new Set<string>();
+    const shells = yield* readShellFactsMany(threads, listIds);
     for (const threadId of listIds) {
       seen.add(threadId);
-      const shell = yield* threads
-        .getThreadShell(ThreadId.make(threadId))
-        .pipe(Effect.orElseSucceed(() => null));
+      const facts = shells.get(threadId) ?? null;
       const prior = before.get(threadId);
-      const now = liveWorkOf(shell);
+      const now = liveWorkOf(facts);
       const gone = prior === undefined ? null : vanishedWork(prior, now);
       if (gone !== null) lost.set(threadId, gone);
       if (prior?.run === true && now?.run !== true) lostRun.add(threadId);
-      if (shell === null || shell.deletedAt !== null) continue;
-      for (const pr of shell.pullRequests ?? []) if (pr.watch !== undefined) watched.add(pr.url);
-      running.set(
-        threadId,
-        shell.activeRunId !== null || (shell.pendingBackgroundTasks?.length ?? 0) > 0,
-      );
+      if (facts === null || facts.deleted) continue;
+      for (const pr of facts.watchedPullRequests) watched.add(pr.url);
+      running.set(threadId, facts.activeRunId !== null || facts.activeBackground > 0);
     }
     const open = new Set(
       (yield* store.todos.openFlags(listIds)).flatMap((flag) =>

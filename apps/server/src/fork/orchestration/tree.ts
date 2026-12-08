@@ -13,7 +13,13 @@ import { liveRoleView } from "./roles/store.ts";
 import type { QuestionRow } from "./questionStore.ts";
 import { OrchStore, type MemberRow } from "./store.ts";
 import type { FlagRow } from "./todoStore.ts";
-import { shellFactsCache, shellFactsOf, type NodeShellFacts } from "./treeCache.ts";
+import {
+  readManyCached,
+  readShellFactsMany,
+  subagentKey,
+  subagentStatusCache,
+  type NodeShellFacts,
+} from "./treeCache.ts";
 import { threadBurn } from "./usage/burn.ts";
 import {
   QUESTION_OPEN_PER_ROOT,
@@ -134,38 +140,22 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
         questioned: new Set([...asked.keys(), ...toAnswer.keys()]),
       })
     : wanted;
-  const owners = new Map<string, ReadonlyMap<string, string>>();
-  const records = new Map<string, string>();
+  const owners = new Map<string, Set<string>>();
   for (const id of picked) {
     const row = byThread.get(id);
     if (row === undefined || row.taskId === null) continue;
-    const taskIds = owners.get(row.parentThreadId);
-    owners.set(
-      row.parentThreadId,
-      new Map([...(taskIds ?? []), [row.taskId, row.threadId] as const]),
-    );
+    const taskIds = owners.get(row.parentThreadId) ?? new Set<string>();
+    taskIds.add(row.taskId);
+    owners.set(row.parentThreadId, taskIds);
   }
-  yield* Effect.forEach(
-    owners,
-    ([owner, tasks]) =>
-      threads
-        .getThreadRecords(ThreadId.make(owner), ["subagents"], {
-          subagentIds: [...tasks.keys()].map((task) => NodeId.make(task)),
-        })
-        .pipe(
-          Effect.map(({ subagents }) => {
-            for (const task of subagents) records.set(task.id, task.status);
-          }),
-          Effect.ignore,
-        ),
-    { concurrency: 8, discard: true },
-  );
+  const records = yield* readTaskStatuses(threads, owners);
+  const shells = yield* readShellFactsMany(threads, picked);
   const marks = yield* treeMarks(picked);
   const rawNodes = yield* Effect.forEach(
     picked,
     (id) =>
       nodeOf(
-        threads,
+        shells.get(id) ?? null,
         id,
         byThread.get(id) ?? null,
         request.rootThreadId,
@@ -355,17 +345,45 @@ const treeFlagOf = (flag: FlagRow, nowMs: number): TreeFlag => {
   };
 };
 
-const readShellFacts = (threads: Threads, threadId: string) =>
-  shellFactsCache.get(
-    threadId,
-    Effect.suspend(() =>
-      threads.getThreadShell(ThreadId.make(threadId)).pipe(
-        Effect.map((shell) => (shell === null ? null : shellFactsOf(shell))),
-        Effect.orElseSucceed(() => null),
+/** Each picked task's status by task id, from the subagent cache and one records read per owner for the misses. */
+const readTaskStatuses = Effect.fn("OrchTree.taskStatuses")(function* (
+  threads: Threads,
+  owners: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+  const statuses = new Map<string, string>();
+  yield* Effect.forEach(
+    owners,
+    ([owner, tasks]) =>
+      readManyCached(
+        subagentStatusCache,
+        [...tasks].map((task) => subagentKey(owner, task)),
+        (misses) =>
+          threads
+            .getThreadRecords(ThreadId.make(owner), ["subagents"], {
+              subagentIds: misses.map((key) => NodeId.make(key.slice(owner.length + 1))),
+            })
+            .pipe(
+              Effect.map(
+                ({ subagents }) =>
+                  new Map(
+                    subagents.map((task) => [subagentKey(owner, task.id), task.status] as const),
+                  ),
+              ),
+              Effect.orElseSucceed(() => new Map<string, string>()),
+            ),
+        () => true,
+        () => Effect.undefined,
+      ).pipe(
+        Effect.map((found) => {
+          for (const [key, status] of found) {
+            if (status !== undefined) statuses.set(key.slice(owner.length + 1), status);
+          }
+        }),
       ),
-    ),
-    (value) => value !== null,
+    { concurrency: 8, discard: true },
   );
+  return statuses;
+});
 
 const resolveNodeStatus = (input: {
   readonly taskStatus: string | undefined;
@@ -389,7 +407,7 @@ const resolveNodeStatus = (input: {
 };
 
 const nodeOf = Effect.fn("OrchTree.node")(function* (
-  threads: Threads,
+  facts: NodeShellFacts | null,
   threadId: string,
   row: MemberRow | null,
   rootThreadId: string,
@@ -398,7 +416,6 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
   questionsToAnswer: number,
 ) {
   const id = ThreadId.make(threadId);
-  const facts = yield* readShellFacts(threads, threadId);
   if (facts === null) return null;
   const usage = yield* threadBurn(threadId);
   const status = resolveNodeStatus({

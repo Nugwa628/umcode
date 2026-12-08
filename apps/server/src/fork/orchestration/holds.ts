@@ -7,10 +7,10 @@ import { WorkflowsJobStore } from "../workflows/store.ts";
 import { OrchStore } from "./store.ts";
 import { isOpenTodo } from "./todoStore.ts";
 import { recheckKey, recheckSet } from "./todos.ts";
+import { readShellFactsMany } from "./treeCache.ts";
 import { TODO_OPEN_LIMIT, type HoldItem, type HoldsView } from "./wire.ts";
 
 const RUNNING_STATUSES: ReadonlySet<string> = new Set(["running", "starting"]);
-const BACKGROUND_KINDS: ReadonlySet<string> = new Set(["command", "monitor", "background_task"]);
 const OPEN_JOB_STATES: ReadonlySet<string> = new Set([
   "admitted",
   "running",
@@ -48,54 +48,51 @@ export const computeHolds = Effect.fn("OrchHolds.compute")(function* (rootThread
   const running: Array<HoldItem> = [];
   const waiting: Array<HoldItem> = [];
 
+  const shells = yield* readShellFactsMany(threads, listIds);
   for (const threadId of listIds) {
-    const shell = yield* threads
-      .getThreadShell(tid(threadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    if (shell === null || shell.deletedAt !== null) continue;
+    const facts = shells.get(threadId) ?? null;
+    if (facts === null || facts.deleted) continue;
     if (
       threadId !== rootThreadId &&
-      shell.activeRunId !== null &&
-      RUNNING_STATUSES.has(shell.status)
+      facts.activeRunId !== null &&
+      RUNNING_STATUSES.has(facts.status)
     ) {
       running.push({
         id: `working:${threadId}`,
         section: "running",
         kind: "descendant_working",
-        title: shell.title,
+        title: facts.title,
         detail: null,
         threadId: tid(threadId),
       });
     }
-    for (const task of shell.pendingBackgroundTasks ?? []) {
-      if (!BACKGROUND_KINDS.has(task.kind)) continue;
+    for (const task of facts.backgroundTasks) {
       running.push({
         id: `bg:${threadId}:${task.taskId}`,
         section: "running",
         kind: "background_task",
-        title: task.description ?? task.command ?? task.kind,
+        title: task.title,
         detail: task.kind,
         threadId: tid(threadId),
       });
     }
-    if (shell.pendingRuntimeRequest !== null) {
+    if (facts.pendingRequest !== null) {
       waiting.push({
-        id: `request:${threadId}:${shell.pendingRuntimeRequest.id}`,
+        id: `request:${threadId}:${facts.pendingRequest.id}`,
         section: "waiting",
         kind: "pending_request",
-        title: shell.title,
-        detail: shell.pendingRuntimeRequest.kind,
+        title: facts.title,
+        detail: facts.pendingRequest.kind,
         threadId: tid(threadId),
       });
     }
-    for (const pr of shell.pullRequests ?? []) {
-      if (pr.watch === undefined) continue;
+    for (const pr of facts.watchedPullRequests) {
       waiting.push({
         id: `pr:${threadId}:${pr.url}`,
         section: "waiting",
         kind: "watched_pr",
         title: `PR #${pr.number}`,
-        detail: shell.title,
+        detail: facts.title,
         threadId: tid(threadId),
         url: pr.url,
       });

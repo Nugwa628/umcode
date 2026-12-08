@@ -13,6 +13,7 @@ import { resetLiveRolesForTests, setProviders } from "./roles/cache.ts";
 import { OrchStore, OrchStoreError, type MemberRow } from "./store.ts";
 import { fakeProvider, layerWithRoots } from "./testkit.ts";
 import { afterAgentWrite, logTodo, recheckKey, recheckSet, upsertTodo } from "./todos.ts";
+import { noteTreeEvent, resetTreeCacheForTests } from "./treeCache.ts";
 import {
   clearQuietFlags,
   evaluateQuiet,
@@ -20,8 +21,14 @@ import {
   quietNoteText,
   recheckScan,
   refreshLiveWork,
-  resetWatchdogForTests,
+  resetWatchdogForTests as resetWatchdogState,
 } from "./watchdog.ts";
+
+// Tests mutate fake shells without events and treat this reset as a restart, which empties the tree cache too.
+const resetWatchdogForTests = () => {
+  resetWatchdogState();
+  resetTreeCacheForTests();
+};
 
 const ROOT = "thread:dog-root";
 const CHILD = "thread:dog-child";
@@ -561,5 +568,35 @@ it.effect("an ACP snapshot whose item is gone as well reports the lost backgroun
     expect(yield* recheckMessages(store)).toEqual([
       `Recheck "Owned work": background work on its owner ${linkOf(CHILD)} did not survive the restart.`,
     ]);
+  }).pipe(provide(world));
+});
+
+it.effect("refreshLiveWork and recheckScan read shells through the cache until an event", () => {
+  const world = new Phase3World().idle(ROOT).working(CHILD, {
+    pendingBackgroundTasks: [{ kind: "command", taskId: "bg-build" }] as never,
+  });
+  const reads: Array<string> = [];
+  world.shellGate = (id) => Effect.sync(() => void reads.push(id));
+  return Effect.gen(function* () {
+    resetWatchdogForTests();
+    const store = yield* OrchStore;
+    yield* member(CHILD, ROOT, ROOT, { taskId: null });
+    yield* refreshLiveWork([ROOT, CHILD]);
+    expect(reads.toSorted()).toEqual([CHILD, ROOT].toSorted());
+
+    reads.length = 0;
+    yield* refreshLiveWork([ROOT, CHILD]);
+    expect(yield* recheckScan("boot-cached")).toBe(0);
+    expect(reads).toEqual([]);
+
+    world.working(CHILD, { pendingBackgroundTasks: [] });
+    noteTreeEvent({ type: "provider-thread.updated", threadId: CHILD, payload: {} } as never);
+    yield* refreshLiveWork([CHILD]);
+    expect(reads).toEqual([CHILD]);
+    expect(JSON.parse((yield* store.getMeta(`live_work:${CHILD}`))!)).toEqual({
+      run: true,
+      tasks: [],
+      prs: [],
+    });
   }).pipe(provide(world));
 });

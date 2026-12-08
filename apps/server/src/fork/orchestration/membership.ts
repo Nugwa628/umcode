@@ -84,8 +84,8 @@ import {
 } from "./store.ts";
 import { dropDeletedThread } from "./todos.ts";
 import { noteTreeEvent, resetTreeCache } from "./treeCache.ts";
-import { invalidateThreadBurn } from "./usage/burn.ts";
-import { noteActivity } from "./watchdog.ts";
+import { noteBurnEvent, resetBurnCache } from "./usage/burn.ts";
+import { noteActivity, noteLiveWorkDirty } from "./watchdog.ts";
 import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
 
 export { membershipOf, type Membership } from "./membershipCache.ts";
@@ -856,6 +856,12 @@ const ACTIVITY_EVENTS: ReadonlySet<string> = new Set([
   "run.updated",
 ]);
 
+const LIVE_WORK_EVENTS: ReadonlySet<string> = new Set([
+  "provider-thread.updated",
+  "run.background-work-cancelled",
+  "thread.pull-request-link-updated",
+]);
+
 const TREE_EVENTS: ReadonlySet<string> = new Set([
   "run.created",
   "run.updated",
@@ -1000,6 +1006,10 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   const event = stored.event;
   // Every card fact changes through an event for its thread.
   noteTreeEvent(event);
+  noteBurnEvent(event, cachedMembership(event.threadId)?.rootThreadId);
+  if (LIVE_WORK_EVENTS.has(event.type) && cachedMembership(event.threadId) !== undefined) {
+    noteLiveWorkDirty(event.threadId);
+  }
   const at = DateTime.formatIso(event.occurredAt);
   const publish = (message: Parameters<typeof Bus.publish>[0]) =>
     defer(Effect.sync(() => Bus.publish(message)));
@@ -1200,9 +1210,6 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   }
   if (changesTreeNode(event)) {
     const member = cachedMembership(event.threadId);
-    if (event.type === "provider-turn.updated") {
-      invalidateThreadBurn(event.threadId, member?.rootThreadId);
-    }
     if (member !== undefined) pingTree(member.rootThreadId, event.type === "run.updated");
     return false;
   }
@@ -1568,6 +1575,7 @@ export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequenc
   for (;;) {
     const ended = yield* Effect.gen(function* () {
       resetTreeCache();
+      resetBurnCache();
       const cursor = yield* persistedCursor;
       seen = Math.max(seen, cursor);
       flushed = cursor;

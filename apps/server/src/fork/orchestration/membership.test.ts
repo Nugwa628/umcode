@@ -63,6 +63,7 @@ import {
   resetTreeCacheForTests,
   shellFactsCache,
   treeCacheRetainedForTests,
+  type NodeShellFacts,
 } from "./treeCache.ts";
 
 const rootMode = {
@@ -854,14 +855,20 @@ it.effect("does not ping on assistant streaming or non-user messages", () => {
 it.effect("drops cached card facts and native progress on stored events", () => {
   const world = new FakeWorld();
   world.add("root");
-  const sampleFacts = {
+  const sampleFacts: NodeShellFacts = {
     title: "Worker",
     providerInstanceId: "p1",
+    modelInstanceId: "p1",
     model: "m1",
     status: "idle",
     activityRunStatus: null,
+    activeRunId: null,
+    deleted: false,
     pendingRequestKind: null,
+    pendingRequest: null,
     activeBackground: 0,
+    backgroundTasks: [],
+    watchedPullRequests: [],
   };
   const sampleProgress = { done: 1, total: 3 };
   return Effect.gen(function* () {

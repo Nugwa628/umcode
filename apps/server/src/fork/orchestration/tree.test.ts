@@ -336,6 +336,11 @@ it.effect("shows an open blocking question as waiting and counts what a parent m
       openQuestion: null,
     });
     fake.threads.get("lead")!.tasks[0]!.status = "completed";
+    noteTreeEvent({
+      type: "subagent.updated",
+      threadId: "lead",
+      payload: { id: "task-leaf", status: "completed" },
+    } as never);
     yield* store.questions.cancelAsked(["leaf"], "test", "all");
     yield* seed("q-block", true);
     yield* store.markEnded("leaf", "2026-01-01T00:00:00.000Z");
@@ -607,6 +612,50 @@ it.effect("caches card facts until the thread's next event", () => {
     const third = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
     expect(third.nodes.find((node) => node.threadId === "lead")?.title).toBe("Renamed lead");
     expect(leadReads).toBe(2);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("caches subagent statuses until the owner's subagent.updated", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "lead", "task-lead");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "lead",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-lead",
+      source: "delegate",
+    });
+    const subagentReads = () =>
+      fake.calls.filter((call) => call === "getThreadRecords:root:subagents").length;
+    const statusOf = (tree: {
+      readonly nodes: ReadonlyArray<{ threadId: string; status: string }>;
+    }) => tree.nodes.find((node) => node.threadId === "lead")?.status;
+
+    expect(
+      statusOf(yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" })),
+    ).toBe("working");
+    expect(subagentReads()).toBe(1);
+
+    fake.threads.get("root")!.tasks[0]!.status = "completed";
+    expect(
+      statusOf(yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" })),
+    ).toBe("working");
+    expect(subagentReads()).toBe(1);
+
+    noteTreeEvent({
+      type: "subagent.updated",
+      threadId: ThreadId.make("root"),
+      payload: { id: "task-lead", status: "completed" },
+    } as never);
+    expect(
+      statusOf(yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" })),
+    ).toBe("completed");
+    expect(subagentReads()).toBe(2);
   }).pipe(Effect.provide(env(fake)));
 });
 

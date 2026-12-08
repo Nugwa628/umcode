@@ -23,6 +23,7 @@ import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
+import { WorkflowsJobStore } from "../workflows/store.ts";
 import { barrierOver, lowerBarrier } from "./admission.ts";
 import * as Bus from "./bus.ts";
 import { rememberCancelRunner } from "./cancel.ts";
@@ -929,6 +930,38 @@ it.live("ops lists an unpark note that has not been delivered yet", () => {
       )).json) as any;
       expect(holdsOnly.undelivered).toBeUndefined();
     }),
+  );
+});
+
+it.live("ops computes holds once when it serves both the summary and holds sections", () => {
+  const fake = world();
+  let openJobsCalls = 0;
+  const jobs = Layer.mock(WorkflowsJobStore)({
+    openJobs: () => Effect.sync(() => ((openJobsCalls += 1), [])),
+  });
+  return run(
+    fake,
+    (client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* upsertTodo(store, ROOT, { id: "a", title: "A" });
+        const ops = (yield* (yield* client.get(
+          `/api/fork/orchestration/threads/${ROOT}/ops?sections=summary,holds`,
+        )).json) as any;
+        expect(ops.summary.holds).toBe(ops.holds.total);
+        expect(ops.holds.total).toBeGreaterThan(0);
+        expect(openJobsCalls).toBe(2);
+        openJobsCalls = 0;
+        const summaryOnly = (yield* (yield* client.get(
+          `/api/fork/orchestration/threads/${ROOT}/ops?sections=summary`,
+        )).json) as any;
+        expect(summaryOnly.summary.holds).toBe(ops.holds.total);
+        expect(summaryOnly.holds).toBeUndefined();
+        expect(openJobsCalls).toBe(2);
+      }),
+    [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    new FakeRouting(),
+    jobs as Layer.Layer<never>,
   );
 });
 
