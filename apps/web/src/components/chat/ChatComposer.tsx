@@ -284,6 +284,8 @@ import type { PendingApproval, PendingUserInput } from "../../session-logic";
 import {
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
+  type ActiveTurnComposerAction,
+  type ApprovalRedirect,
   type ComposerDispatchMode,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { parseCodexFeedbackCommand } from "@t3tools/client-runtime/state/threads";
@@ -442,6 +444,7 @@ export interface ChatComposerProps {
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
   canSteer: boolean;
+  canRestart?: boolean;
   bannerItems: readonly ComposerBannerStackItem[];
   resumeCompactionTokens: number | null;
   keepFullHistory: boolean;
@@ -597,6 +600,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     sendDisabledReason: externalSendDisabledReason,
     isPreparingWorktree,
     canSteer,
+    canRestart = false,
     environmentUnavailable,
     activePendingApproval: incomingPendingApproval,
     pendingApprovals,
@@ -1327,13 +1331,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
 
   const isComposerApprovalState = activePendingApproval !== null;
-  // A send declines the approvals shown here to redirect the agent, so it steers the waiting
-  // turn instead of queueing behind it. Approvals the typing guard holds stay unseen and pending.
-  const followUpBehavior = pendingApprovals.some(
+  const shownApprovals = pendingApprovals.filter(
     (approval) => !heldRequestIds.has(approval.requestId),
-  )
-    ? "steer"
-    : settings.followUpBehavior;
+  );
+  // A send declines the shown approvals and steers the waiting turn; queueing behind it would deadlock.
+  const approvalRedirect: ApprovalRedirect | null =
+    shownApprovals.length === 0
+      ? null
+      : shownApprovals[0]?.supportsFeedback
+        ? "feedback"
+        : "decline";
+  const followUpBehavior = settings.followUpBehavior;
+  const resolveDispatch = (alternateModifier: boolean, interrupt = false) =>
+    resolveComposerDispatchMode({
+      running: phase === "running" || phase === "connecting",
+      alternateModifier,
+      interrupt: interrupt && canRestart,
+      approvalRedirect: approvalRedirect !== null,
+      activeTurnDefault: followUpBehavior,
+      canSteer,
+    });
   const composerSuggestionsVisible = composerMenuOpen;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
@@ -2398,14 +2415,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       event?.preventDefault();
       const queuedOwnerKey = attachmentTargetKey;
       const capturedDraftTarget = composerDraftTarget;
-      const resolvedDispatchMode =
-        dispatchMode ??
-        resolveComposerDispatchMode({
-          running: phase === "running" || phase === "connecting",
-          alternateModifier: false,
-          activeTurnDefault: followUpBehavior,
-          canSteer,
-        });
+      const resolvedDispatchMode = dispatchMode ?? resolveDispatch(false);
       const capturedDetachedSend =
         questionAttachmentTarget === null ? (captureDetachedSend?.() ?? null) : null;
       const capturedSendContext =
@@ -2512,17 +2522,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       event,
       onSend: (sendEvent) => {
         providerInputRejectedRef.current = false;
-        onSend(
-          sendEvent,
-          dispatchMode ??
-            resolveComposerDispatchMode({
-              running: phase === "running" || phase === "connecting",
-              alternateModifier: false,
-              activeTurnDefault: followUpBehavior,
-              canSteer,
-            }),
-          submissionIntent,
-        );
+        onSend(sendEvent, dispatchMode ?? resolveDispatch(false), submissionIntent);
         return !providerInputRejectedRef.current;
       },
     });
@@ -2559,42 +2559,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       event.stopImmediatePropagation();
       submitComposer(
         undefined,
-        resolveComposerDispatchMode({
-          running: phase === "running" || phase === "connecting",
-          alternateModifier: intent === "alternate",
-          canSteer,
-          activeTurnDefault: followUpBehavior,
-        }),
-        intent,
+        resolveDispatch(intent === "alternate", intent === "interrupt"),
+        intent === "interrupt" ? undefined : intent,
       );
     },
   });
   const handleSubmitMessage = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
     const running = phase === "running" || phase === "connecting";
-    const alternateModifier = isMacPlatform(navigator.platform) ? event.metaKey : event.ctrlKey;
+    const interrupt = running && event.altKey;
+    const alternateModifier =
+      !event.altKey && (isMacPlatform(navigator.platform) ? event.metaKey : event.ctrlKey);
     submitComposer(
       event,
-      resolveComposerDispatchMode({
-        running,
-        alternateModifier,
-        activeTurnDefault: followUpBehavior,
-        canSteer,
-      }),
+      resolveDispatch(alternateModifier, interrupt),
       running && alternateModifier ? "alternate" : undefined,
     );
   };
   const handleSubmitMessageStable = useStableCallback(handleSubmitMessage);
+  const submitComposerWithMode = (mode: ActiveTurnComposerAction) =>
+    submitComposer(undefined, mode);
+  const submitComposerWithModeStable = useStableCallback(submitComposerWithMode);
   const submitCitationAndSend = () => {
-    return submitComposer(
-      undefined,
-      resolveComposerDispatchMode({
-        running: phase === "running" || phase === "connecting",
-        alternateModifier: false,
-        activeTurnDefault: followUpBehavior,
-        canSteer,
-      }),
-    );
+    return submitComposer(undefined, resolveDispatch(false));
   };
   const submitCitationAndSendStable = useStableCallback(submitCitationAndSend);
   // A question or another thread took the editor while a citation comment was
@@ -2705,6 +2692,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       routeKind,
       phase,
       canSteer,
+      canRestart,
+      approvalRedirect,
       followUpBehavior,
       isSoftwareKeyboardOpen,
       isLiteralPendingAnswer,
@@ -4348,6 +4337,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     runId={activeThread?.runtime?.activeRunId ?? null}
                     followUpBehavior={followUpBehavior}
                     canSteer={canSteer}
+                    canRestart={canRestart}
+                    approvalRedirect={approvalRedirect}
                     alternateShortcutLabel={shortcutLabelForCommand(
                       keybindings,
                       "composer.sendAlternate",
@@ -4363,6 +4354,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         },
                       },
                     )}
+                    interruptShortcutLabel={shortcutLabelForCommand(
+                      keybindings,
+                      "composer.sendInterrupt",
+                      {
+                        context: {
+                          composerFocus: true,
+                          draftThreadRoute: routeKind === "draft",
+                          turnRunning: true,
+                          composerRequiresModifier: composerRequiresModifier(
+                            settings.sendShortcut,
+                            prompt,
+                          ),
+                        },
+                      },
+                    )}
+                    onSubmitWithMode={submitComposerWithModeStable}
                     voiceInputActive={voiceInputActive}
                     isSendBusy={isSendBusy}
                     isSendHeld={composerSendHeld}

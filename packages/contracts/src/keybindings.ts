@@ -92,6 +92,7 @@ export const STATIC_KEYBINDING_COMMANDS = [
   "themeEditor.toggle",
   "composer.stash",
   "composer.sendAlternate",
+  "composer.sendInterrupt",
   "composer.sendBackground",
   "composer.sendAndNewThread",
   "composer.dictation",

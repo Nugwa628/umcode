@@ -2,6 +2,7 @@ import "~/index.css";
 
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 
 vi.mock("~/hooks/useSettings", () => ({
@@ -216,4 +217,229 @@ it("previews Steer only for the modifier that sends the alternate action on macO
   await press("keydown", "Meta");
   await expect.element(screen.getByRole("button", { name: "Steer message" })).toBeVisible();
   await press("keyup", "Meta");
+});
+
+it.each([
+  [
+    "decline",
+    "Decline & send",
+    "Declines the pending request and sends this message to the agent now",
+  ],
+  [
+    "feedback",
+    "Decline with feedback",
+    "Declines the pending request with this message as feedback",
+  ],
+] as const)(
+  "labels the send button for an approval redirect (%s) over queue and steer",
+  async (approvalRedirect, label, tooltip) => {
+    const props = {
+      ...setup(),
+      followUpBehavior: "queue" as const,
+      hasSendableContent: true,
+      canRestart: true,
+      approvalRedirect,
+    };
+    await using screen = await render(<ComposerPrimaryActions {...props} />);
+    const send = screen.getByRole("button", { name: label });
+    await expect.element(send).toBeVisible();
+    await send.hover();
+    await expect.element(screen.getByText(tooltip)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Queue message" }).query()).toBeNull();
+  },
+);
+
+it("previews Interrupt & send while Alt is held, only where a restart is possible", async () => {
+  const props = { ...setup(), followUpBehavior: "queue" as const, hasSendableContent: true };
+  await using screen = await render(<ComposerPrimaryActions {...props} canRestart />);
+  const press = (type: "keydown" | "keyup", key: string) =>
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true }));
+    });
+  await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeVisible();
+  await press("keydown", "Alt");
+  const send = screen.getByRole("button", { name: "Interrupt & send" });
+  await expect.element(send).toBeVisible();
+  expect(send.element().querySelector("svg.lucide-zap")).not.toBeNull();
+  await press("keyup", "Alt");
+  await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeVisible();
+
+  await screen.rerender(<ComposerPrimaryActions {...props} canRestart={false} />);
+  await press("keydown", "Alt");
+  await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeVisible();
+  await press("keyup", "Alt");
+
+  await screen.rerender(
+    <ComposerPrimaryActions {...props} canRestart approvalRedirect="decline" />,
+  );
+  await press("keydown", "Alt");
+  await expect.element(screen.getByRole("button", { name: "Decline & send" })).toBeVisible();
+  await press("keyup", "Alt");
+});
+
+it("hints how to interrupt and send in the tooltip when a restart is possible", async () => {
+  const props = {
+    ...setup(),
+    followUpBehavior: "queue" as const,
+    hasSendableContent: true,
+    canRestart: true,
+    interruptShortcutLabel: "Alt+Enter",
+  };
+  await using screen = await render(<ComposerPrimaryActions {...props} />);
+  await screen.getByRole("button", { name: "Queue message" }).hover();
+  await expect.element(page.getByText("Click to queue", { exact: false })).toBeVisible();
+  await expect
+    .element(
+      page.getByText(
+        /Alt-click or Alt\+Enter to interrupt and send|⌥-click or Alt\+Enter to interrupt and send/,
+      ),
+    )
+    .toBeVisible();
+});
+
+it.each([
+  {
+    name: "steer and restart",
+    canSteer: true,
+    canRestart: true,
+    items: ["Steer", "Queue", "Interrupt & send"],
+  },
+  { name: "steer only", canSteer: true, canRestart: false, items: ["Steer", "Queue"] },
+  {
+    name: "restart only",
+    canSteer: false,
+    canRestart: true,
+    items: ["Queue", "Interrupt & send"],
+  },
+] as const)(
+  "opens a send mode menu on right click with $name",
+  async ({ canSteer, canRestart, items }) => {
+    const onSubmitWithMode = vi.fn();
+    const props = {
+      ...setup(),
+      followUpBehavior: "queue" as const,
+      hasSendableContent: true,
+      canSteer,
+      canRestart,
+      interruptShortcutLabel: "Alt+Enter",
+      onSubmitWithMode,
+    };
+    await using screen = await render(<ComposerPrimaryActions {...props} />);
+    await screen.getByRole("button", { name: /message|send/i }).click({ button: "right" });
+    for (const item of items) {
+      await expect
+        .element(page.getByRole("menuitem", { name: new RegExp(`^${item}`) }))
+        .toBeVisible();
+    }
+    expect(page.getByRole("menuitem").elements()).toHaveLength(items.length);
+    await page.getByRole("menuitem", { name: new RegExp(`^${items.at(-1)}`) }).click();
+    expect(onSubmitWithMode).toHaveBeenCalledWith(
+      items.at(-1) === "Interrupt & send" ? "restart" : "queue",
+    );
+    expect(props.onSubmitMessage).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { name: "an approval redirect", overrides: { approvalRedirect: "decline" as const } },
+  { name: "an empty draft", overrides: { hasSendableContent: false } },
+  { name: "an edited queued message", overrides: { isEditingQueuedMessage: true } },
+  { name: "no running turn", overrides: { isRunning: false } },
+])("offers no send mode menu for $name", async ({ overrides }) => {
+  const props = {
+    ...setup(),
+    canInterrupt: false,
+    hasSendableContent: true,
+    canRestart: true,
+    onSubmitWithMode: vi.fn(),
+    ...overrides,
+  };
+  await using _screen = await render(<ComposerPrimaryActions {...props} />);
+  const send = document.querySelector<HTMLButtonElement>("button[type=submit]");
+  expect(send).not.toBeNull();
+  const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+  await act(() => {
+    send?.dispatchEvent(event);
+  });
+  expect(event.defaultPrevented).toBe(false);
+  expect(page.getByRole("menuitem").query()).toBeNull();
+});
+
+it.each([
+  ["decline", "Decline & send"],
+  ["feedback", "Decline with feedback"],
+] as const)(
+  "labels an approval redirect (%s) even when the provider cannot steer",
+  async (approvalRedirect, label) => {
+    const props = {
+      ...setup(),
+      hasSendableContent: true,
+      canSteer: false,
+      canRestart: true,
+      approvalRedirect,
+    };
+    await using screen = await render(<ComposerPrimaryActions {...props} />);
+    const send = screen.getByRole("button", { name: label });
+    await expect.element(send).toBeVisible();
+    expect(send.element().querySelector("svg.lucide-corner-up-right")).not.toBeNull();
+    expect(send.element().querySelector("svg.lucide-list-plus")).toBeNull();
+    expect(screen.getByRole("button", { name: "Queue message" }).query()).toBeNull();
+  },
+);
+
+it("hints how to interrupt and send when the provider cannot steer but can restart", async () => {
+  const props = {
+    ...setup(),
+    hasSendableContent: true,
+    canSteer: false,
+    canRestart: true,
+    interruptShortcutLabel: "Alt+Enter",
+  };
+  await using screen = await render(<ComposerPrimaryActions {...props} />);
+  await screen.getByRole("button", { name: "Queue message" }).hover();
+  await expect.element(page.getByText("Queue message", { exact: true })).toBeVisible();
+  await expect
+    .element(
+      page.getByText(
+        /Alt-click or Alt\+Enter to interrupt and send|⌥-click or Alt\+Enter to interrupt and send/,
+      ),
+    )
+    .toBeVisible();
+  expect(page.getByText("Click to queue", { exact: false }).query()).toBeNull();
+});
+
+it("does not reopen the send menu on a later turn after it was open when the turn ended", async () => {
+  const props = {
+    ...setup(),
+    followUpBehavior: "queue" as const,
+    hasSendableContent: true,
+    canRestart: true,
+    onSubmitWithMode: vi.fn(),
+  };
+  await using screen = await render(<ComposerPrimaryActions {...props} />);
+  await screen.getByRole("button", { name: /message|send/i }).click({ button: "right" });
+  await expect.element(page.getByRole("menuitem", { name: /^Queue/ })).toBeVisible();
+  await screen.rerender(
+    <ComposerPrimaryActions {...props} isRunning={false} canInterrupt={false} />,
+  );
+  await screen.rerender(<ComposerPrimaryActions {...props} />);
+  await expect.element(screen.getByRole("button", { name: /message|send/i })).toBeVisible();
+  expect(page.getByRole("menuitem").query()).toBeNull();
+});
+
+it("closes the send menu when choosing a mode clears the draft", async () => {
+  const onSubmitWithMode = vi.fn();
+  const props = {
+    ...setup(),
+    followUpBehavior: "queue" as const,
+    hasSendableContent: true,
+    onSubmitWithMode,
+  };
+  await using screen = await render(<ComposerPrimaryActions {...props} />);
+  await screen.getByRole("button", { name: /message|send/i }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: /^Queue/ }).click();
+  expect(onSubmitWithMode).toHaveBeenCalledWith("queue");
+  await screen.rerender(<ComposerPrimaryActions {...props} hasSendableContent={false} />);
+  await screen.rerender(<ComposerPrimaryActions {...props} />);
+  expect(page.getByRole("menuitem").query()).toBeNull();
 });

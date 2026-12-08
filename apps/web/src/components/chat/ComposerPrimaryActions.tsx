@@ -1,6 +1,8 @@
 import {
+  Fragment,
   memo,
   useEffect,
+  useRef,
   useState,
   type MouseEventHandler,
   type PointerEventHandler,
@@ -14,6 +16,7 @@ import {
   PlayIcon,
   CornerUpRightIcon,
   ListPlusIcon,
+  ZapIcon,
 } from "lucide-react";
 import { useEnvironmentIdentificationMode } from "~/hooks/useSettings";
 import type { MessageResolver } from "~/i18n/messages";
@@ -22,12 +25,15 @@ import { cn, isMacPlatform } from "~/lib/utils";
 import { useShortcutModifierState } from "../../shortcutModifierState";
 import { StageBackdropButtonArt, useSidebarStageBackdropVariant } from "../SidebarStageBackdrop";
 import { Button } from "../ui/button";
+import { Menu, MenuItem, MenuPopup, MenuShortcut } from "../ui/menu";
 import { Spinner } from "../ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   alternateComposerDispatchAction,
   resolveComposerDispatchMode,
+  type ActiveTurnComposerAction,
+  type ApprovalRedirect,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 
 interface PendingActionState {
@@ -49,7 +55,14 @@ interface ComposerPrimaryActionsProps {
   runId?: string | null;
   followUpBehavior?: "queue" | "steer";
   canSteer?: boolean;
+  /** The provider can stop the turn and deliver this message as a new one. */
+  canRestart?: boolean;
+  /** A shown approval makes a send decline it and steer the waiting turn. */
+  approvalRedirect?: ApprovalRedirect | null;
   alternateShortcutLabel?: string | null;
+  interruptShortcutLabel?: string | null;
+  /** Sends with an explicit mode; the send button's context menu offers it. */
+  onSubmitWithMode?: ((mode: ActiveTurnComposerAction) => void) | undefined;
   /** Dictation is running; Send finishes it and submits once the transcript lands. */
   voiceInputActive?: boolean;
   isSendBusy: boolean;
@@ -242,7 +255,11 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   runId = null,
   followUpBehavior = "queue",
   canSteer = true,
+  canRestart = false,
+  approvalRedirect = null,
   alternateShortcutLabel = null,
+  interruptShortcutLabel = null,
+  onSubmitWithMode,
   voiceInputActive = false,
   isSendBusy,
   isSendHeld = false,
@@ -270,12 +287,34 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     : undefined;
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
   const shortcutModifiers = useShortcutModifierState();
+  const sendButtonRef = useRef<HTMLButtonElement>(null);
+  const showsSendMenu =
+    isRunning &&
+    hasSendableContent &&
+    !isEditingQueuedMessage &&
+    approvalRedirect === null &&
+    (canSteer || canRestart) &&
+    onSubmitWithMode !== undefined;
+  const [sendMenuOpen, setSendMenuOpen] = useState(false);
+  const [prevShowsSendMenu, setPrevShowsSendMenu] = useState(showsSendMenu);
+  if (prevShowsSendMenu !== showsSendMenu) {
+    setPrevShowsSendMenu(showsSendMenu);
+    if (!showsSendMenu && sendMenuOpen) setSendMenuOpen(false);
+  }
+  const isInterrupting =
+    isRunning &&
+    canRestart &&
+    approvalRedirect === null &&
+    !isEditingQueuedMessage &&
+    shortcutModifiers.altKey;
   const isQueuing =
     !isEditingQueuedMessage &&
     resolveComposerDispatchMode({
       running: isRunning,
       activeTurnDefault: followUpBehavior,
       canSteer,
+      approvalRedirect: approvalRedirect !== null,
+      interrupt: isInterrupting,
       alternateModifier: isMacPlatform(navigator.platform)
         ? shortcutModifiers.metaKey
         : shortcutModifiers.ctrlKey,
@@ -391,17 +430,24 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       : null;
   const compactsBeforeSend = compactTokens !== null && !keepFullHistory;
 
+  const redirectsApproval = isRunning && approvalRedirect !== null;
   const submitLabel = showResume
     ? gt`Resume thread`
     : isEditingQueuedMessage
       ? gt`Update queued message`
-      : compactsBeforeSend
-        ? gt`Compact and send`
-        : isQueuing
-          ? gt`Queue message`
-          : isRunning
-            ? gt`Steer message`
-            : gt`Submit message`;
+      : redirectsApproval
+        ? approvalRedirect === "feedback"
+          ? gt`Decline with feedback`
+          : gt`Decline & send`
+        : compactsBeforeSend
+          ? gt`Compact and send`
+          : isInterrupting
+            ? gt`Interrupt & send`
+            : isQueuing
+              ? gt`Queue message`
+              : isRunning
+                ? gt`Steer message`
+                : gt`Submit message`;
   const submitStatus = isEnvironmentUnavailable
     ? gt`Environment disconnected`
     : isSendHeld
@@ -423,13 +469,32 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       : alternateShortcutLabel
         ? gt`Click to queue, ${{ modifier }}-click or ${{ shortcut: alternateShortcutLabel }} to steer`
         : gt`Click to queue, ${{ modifier }}-click to steer`;
-  const submitTooltip =
+  const altModifier = isMacPlatform(navigator.platform) ? "⌥" : "Alt";
+  const interruptTooltip = interruptShortcutLabel
+    ? gt`${{ modifier: altModifier }}-click or ${{ shortcut: interruptShortcutLabel }} to interrupt and send`
+    : gt`${{ modifier: altModifier }}-click to interrupt and send`;
+  const showsInterruptHint =
+    isRunning && !isEditingQueuedMessage && approvalRedirect === null && canRestart;
+  const submitTooltip: ReactNode =
     submitStatus ??
-    (compactsBeforeSend
-      ? gt`Summarize ${{ tokens: compactTokens }} tokens of history, then send`
-      : isRunning && !isEditingQueuedMessage && canSteer
-        ? dispatchTooltip
-        : submitLabel);
+    (redirectsApproval ? (
+      approvalRedirect === "feedback" ? (
+        gt`Declines the pending request with this message as feedback`
+      ) : (
+        gt`Declines the pending request and sends this message to the agent now`
+      )
+    ) : compactsBeforeSend ? (
+      gt`Summarize ${{ tokens: compactTokens }} tokens of history, then send`
+    ) : showsInterruptHint ? (
+      <>
+        <div>{canSteer ? dispatchTooltip : submitLabel}</div>
+        <div>{interruptTooltip}</div>
+      </>
+    ) : isRunning && !isEditingQueuedMessage && canSteer && approvalRedirect === null ? (
+      dispatchTooltip
+    ) : (
+      submitLabel
+    ));
 
   const isBusyOrHeld = isSendBusy || isSendHeld;
   const sendButton = (
@@ -458,6 +523,15 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       }
       aria-label={submitStatus ?? submitLabel}
       aria-busy={isBusyOrHeld || undefined}
+      ref={sendButtonRef}
+      onContextMenu={
+        showsSendMenu
+          ? (event) => {
+              event.preventDefault();
+              setSendMenuOpen(true);
+            }
+          : undefined
+      }
     >
       {stageBackdropVariant ? (
         <span className="pointer-events-none absolute inset-0 -z-10" aria-hidden="true">
@@ -470,7 +544,9 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         <PlayIcon className="size-4 fill-current" aria-hidden="true" />
       ) : isEditingQueuedMessage ? (
         <CheckIcon className="size-4" aria-hidden="true" />
-      ) : isRunning && isQueuing ? (
+      ) : isInterrupting ? (
+        <ZapIcon className="size-4" aria-hidden="true" />
+      ) : isRunning && isQueuing && !redirectsApproval ? (
         <ListPlusIcon className="size-4" aria-hidden="true" />
       ) : isRunning ? (
         <CornerUpRightIcon className="size-4" aria-hidden="true" />
@@ -488,11 +564,61 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     </button>
   );
 
+  const sendMenuItem = (
+    mode: ActiveTurnComposerAction,
+    icon: ReactNode,
+    label: string,
+    shortcut: string | null,
+  ) => (
+    <MenuItem
+      key={mode}
+      onClick={() => {
+        setSendMenuOpen(false);
+        onSubmitWithMode?.(mode);
+      }}
+    >
+      {icon}
+      {label}
+      {shortcut ? <MenuShortcut>{shortcut}</MenuShortcut> : null}
+    </MenuItem>
+  );
   const submit = (
-    <Tooltip key="submit">
-      <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
-      <TooltipPopup>{submitTooltip}</TooltipPopup>
-    </Tooltip>
+    <Fragment key="submit">
+      <Tooltip>
+        <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
+        <TooltipPopup>{submitTooltip}</TooltipPopup>
+      </Tooltip>
+      {showsSendMenu ? (
+        <Menu open={sendMenuOpen} onOpenChange={setSendMenuOpen}>
+          <MenuPopup anchor={sendButtonRef} side="top" align="end">
+            {canSteer
+              ? sendMenuItem(
+                  "steer",
+                  <CornerUpRightIcon aria-hidden="true" />,
+                  gt`Steer`,
+                  alternateAction === "steer" ? alternateShortcutLabel : null,
+                )
+              : null}
+            {canSteer || canRestart
+              ? sendMenuItem(
+                  "queue",
+                  <ListPlusIcon aria-hidden="true" />,
+                  gt`Queue`,
+                  alternateAction === "queue" ? alternateShortcutLabel : null,
+                )
+              : null}
+            {canRestart
+              ? sendMenuItem(
+                  "restart",
+                  <ZapIcon aria-hidden="true" />,
+                  gt`Interrupt & send`,
+                  interruptShortcutLabel,
+                )
+              : null}
+          </MenuPopup>
+        </Menu>
+      ) : null}
+    </Fragment>
   );
   if (compactTokens === null || hideCompactToggle) {
     return withStopButton(

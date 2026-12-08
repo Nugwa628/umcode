@@ -6,8 +6,10 @@ import {
   deriveThreadQueueWorkflowState,
   getUserQueuedThreadRuns,
   resolveLatestMergeBackRun,
+  threadCanRestart,
   threadCanSteer,
   threadSupportsProviderHandoff,
+  unreadSteerInterruptible,
 } from "./threadWorkflows.ts";
 
 const capabilities = (input?: {
@@ -67,6 +69,129 @@ describe("thread workflows", () => {
       ).toBe(expected);
     },
   );
+
+  const restartProjection = (input: {
+    readonly turns?: Parameters<typeof capabilities>[0];
+    readonly stopRequested?: boolean;
+    readonly runStatus?: string;
+    readonly runMessageText?: string;
+    readonly item?: { readonly status: string; readonly inputIntent: string };
+    readonly steerMessage?: object | null;
+    readonly thread?: object;
+  }) =>
+    ({
+      thread: {
+        id: "thread",
+        activeProviderThreadId: "provider-thread",
+        archivedAt: null,
+        deletedAt: null,
+        ...input.thread,
+      },
+      runs: [
+        {
+          id: "active",
+          status: input.runStatus ?? "running",
+          providerThreadId: "provider-thread",
+          userMessageId: "run-message",
+        },
+      ],
+      providerThreads: [{ id: "provider-thread", providerSessionId: "session" }],
+      providerSessions: [
+        {
+          id: "session",
+          status: "running",
+          capabilities: capabilities(
+            input.turns ?? { interrupt: true, queued: true, restartSteer: false },
+          ),
+        },
+      ],
+      messages: [
+        { id: "run-message", role: "user", text: input.runMessageText ?? "do it" },
+        ...(input.steerMessage === null
+          ? []
+          : [{ id: "steer", role: "user", text: "steer", ...input.steerMessage }]),
+      ],
+      turnItems: [
+        {
+          id: "steer-item",
+          type: "user_message",
+          messageId: "steer",
+          runId: "active",
+          ...(input.item ?? { status: "pending", inputIntent: "steer" }),
+        },
+        ...(input.stopRequested ? [{ runId: "active", type: "run_interrupt_request" }] : []),
+      ],
+    }) as unknown as OrchestrationV2ThreadProjection;
+
+  it.each([
+    ["queued messages with interrupt", { interrupt: true, queued: true }, false, false, true],
+    ["interrupt restart steering", { interrupt: true, restartSteer: true }, false, false, true],
+    ["no interrupt", { queued: true, restartSteer: true }, false, false, false],
+    ["no restart path", { interrupt: true }, false, false, false],
+    ["explicit compaction", { interrupt: true, queued: true }, true, false, false],
+    ["a run Stop has reached", { interrupt: true, queued: true }, false, true, false],
+  ] as const)(
+    "gates composer restart for %s",
+    (_, turns, compactCommandIsActive, stopRequested, expected) => {
+      const projection = restartProjection({ turns, stopRequested });
+      expect(
+        threadCanRestart(projection, { compactCommandIsActive, activeRunId: "active" as never }),
+      ).toBe(expected);
+    },
+  );
+
+  it("does not restart without a projection or session", () => {
+    expect(threadCanRestart(null, { compactCommandIsActive: false, activeRunId: undefined })).toBe(
+      false,
+    );
+    expect(
+      threadCanRestart(
+        { ...restartProjection({}), providerSessions: [] },
+        { compactCommandIsActive: false, activeRunId: "active" as never },
+      ),
+    ).toBe(false);
+  });
+
+  it.each([
+    ["a pending steer", {}, true],
+    [
+      "a promoted queued steer",
+      { item: { status: "pending", inputIntent: "promoted_queued_to_steer" } },
+      true,
+    ],
+    ["a completed steer", { item: { status: "completed", inputIntent: "steer" } }, false],
+    ["a cancelled steer", { item: { status: "cancelled", inputIntent: "steer" } }, false],
+    ["a queued turn", { item: { status: "pending", inputIntent: "queued_turn" } }, false],
+    ["a stopped run", { stopRequested: true }, false],
+    ["a compaction run", { runMessageText: "/compact" }, false],
+    ["a run that is not running", { runStatus: "waiting" }, false],
+    ["a provider without restart", { turns: { interrupt: true } }, false],
+    ["a delegated completion", { steerMessage: { delegatedCompletion: {} } }, false],
+    ["a notification", { steerMessage: { notification: {} } }, false],
+    ["a message missing from the projection", { steerMessage: null }, false],
+    ["an archived thread", { thread: { archivedAt: "2026-01-01T00:00:00.000Z" } }, false],
+    ["a deleted thread", { thread: { deletedAt: "2026-01-01T00:00:00.000Z" } }, false],
+  ] as const)("reports an unread steer as interruptible for %s", (_, input, expected) => {
+    expect(unreadSteerInterruptible(restartProjection(input), "steer" as never)).toBe(expected);
+  });
+
+  it("requires queued messages to interrupt an unread steer but not to restart the composer", () => {
+    const projection = restartProjection({
+      turns: { interrupt: true, restartSteer: true, queued: false },
+    });
+    expect(unreadSteerInterruptible(projection, "steer" as never)).toBe(false);
+    expect(
+      threadCanRestart(projection, {
+        compactCommandIsActive: false,
+        activeRunId: "active" as never,
+      }),
+    ).toBe(true);
+  });
+
+  it("does not report an unknown message or missing projection as interruptible", () => {
+    expect(unreadSteerInterruptible(restartProjection({}), "other" as never)).toBe(false);
+    expect(unreadSteerInterruptible(null, "steer" as never)).toBe(false);
+  });
 
   it("skips message history classification when no runs are queued", () => {
     let metadataReads = 0;

@@ -6,14 +6,22 @@ import { parseCodexFeedbackCommand } from "./threadFeedback.ts";
 export type ComposerDispatchMode = "start" | "queue" | "steer" | "restart";
 export type ActiveTurnComposerAction = Exclude<ComposerDispatchMode, "start">;
 
+export type ApprovalRedirect = "decline" | "feedback";
+
 export function resolveComposerDispatchMode(input: {
   readonly running: boolean;
   readonly alternateModifier: boolean;
   readonly activeTurnDefault?: ActiveTurnComposerAction;
   /** False while the active turn cannot take steering input, such as an explicit /compact. */
   readonly canSteer?: boolean;
+  /** An unheld approval is shown: a send declines it and redirects the waiting turn. */
+  readonly approvalRedirect?: boolean;
+  /** The user picked Interrupt & send. */
+  readonly interrupt?: boolean;
 }): ComposerDispatchMode {
   if (!input.running) return "start";
+  if (input.approvalRedirect === true) return input.canSteer === false ? "queue" : "steer";
+  if (input.interrupt === true) return "restart";
   if (input.canSteer === false) return "queue";
   const defaultAction = input.activeTurnDefault ?? "queue";
   if (input.alternateModifier) return defaultAction === "queue" ? "steer" : "queue";

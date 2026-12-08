@@ -74,9 +74,11 @@ export function resolveLatestMergeBackRun(projection: Projection): Run | null {
   return hasNewerActiveRun ? null : latestProviderFinishedRun;
 }
 
-function resolveThreadProviderSession(projection: Projection): ProviderSession | null {
-  const activeRun = resolveActiveThreadRun(projection);
-  const providerThreadId = activeRun?.providerThreadId ?? projection.thread.activeProviderThreadId;
+function resolveThreadProviderSession(
+  projection: Projection,
+  run: Run | null = resolveActiveThreadRun(projection),
+): ProviderSession | null {
+  const providerThreadId = run?.providerThreadId ?? projection.thread.activeProviderThreadId;
   const activeProviderThread =
     providerThreadId === null
       ? null
@@ -113,6 +115,13 @@ function supportsSteering(turns: OrchestrationV2ProviderCapabilities["turns"]): 
   );
 }
 
+function supportsRestart(turns: OrchestrationV2ProviderCapabilities["turns"]): boolean {
+  return (
+    turns.supportsInterrupt &&
+    (turns.supportsSteeringByInterruptRestart || turns.supportsQueuedMessages)
+  );
+}
+
 /** The server rejects a steer into a run that Stop has reached, though the run still reads as running. */
 export function runStopRequested(
   projection: Pick<Projection, "turnItems"> | null | undefined,
@@ -144,6 +153,55 @@ export function threadCanSteer(
     run: projection?.runs.find((run) => run.id === input.activeRunId),
     messages: projection?.messages,
   });
+}
+
+export function threadCanRestart(
+  projection: Projection | null,
+  input: {
+    readonly compactCommandIsActive: boolean;
+    readonly activeRunId: Run["id"] | null | undefined;
+  },
+): boolean {
+  if (projection === null || input.compactCommandIsActive) return false;
+  const turns = resolveThreadProviderSession(projection)?.capabilities.turns;
+  if (turns === undefined || !supportsRestart(turns)) return false;
+  return !runStopRequested(projection, input.activeRunId);
+}
+
+/** A steer the agent has not read yet can still be delivered by restarting its run. */
+export function unreadSteerInterruptible(
+  projection: Projection | null | undefined,
+  messageId: Message["id"],
+): boolean {
+  if (projection == null) return false;
+  if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) return false;
+  const message = projection.messages.find((candidate) => candidate.id === messageId);
+  if (
+    message === undefined ||
+    message.delegatedCompletion !== undefined ||
+    message.notification !== undefined
+  ) {
+    return false;
+  }
+  const item = projection.turnItems.find(
+    (candidate) => candidate.type === "user_message" && candidate.messageId === messageId,
+  );
+  if (
+    item?.type !== "user_message" ||
+    item.status !== "pending" ||
+    (item.inputIntent !== "steer" && item.inputIntent !== "promoted_queued_to_steer")
+  ) {
+    return false;
+  }
+  const run = projection.runs.find((candidate) => candidate.id === item.runId);
+  if (run === undefined || run.status !== "running" || runStopRequested(projection, run.id)) {
+    return false;
+  }
+  const runMessage = projection.messages.find((message) => message.id === run.userMessageId);
+  if (runMessage !== undefined && isCompactionCommandMessage(runMessage)) return false;
+  const turns = resolveThreadProviderSession(projection, run)?.capabilities.turns;
+  // The server re-dispatches the steer as a queued turn, so queued-message support is required.
+  return turns !== undefined && turns.supportsInterrupt && turns.supportsQueuedMessages;
 }
 
 export function threadSupportsProviderHandoff(projection: Projection | null | undefined): boolean {

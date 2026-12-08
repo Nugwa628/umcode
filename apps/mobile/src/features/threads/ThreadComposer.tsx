@@ -101,6 +101,7 @@ import { Menu } from "../../components/ui/Menu";
 import {
   composerRunsDraftLocally,
   type ActiveTurnComposerAction,
+  type ApprovalRedirect,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import {
@@ -177,6 +178,9 @@ export interface ThreadComposerProps {
   } | null;
   readonly followUpBehavior: FollowUpBehavior;
   readonly canSteerActiveTurn: boolean;
+  readonly canRestartActiveTurn: boolean;
+  /** Set while sending declines the shown approval; names the send action. */
+  readonly approvalRedirect: ApprovalRedirect | null;
   readonly hidden: boolean;
   readonly editorRef?: RefObject<ComposerEditorHandle | null>;
   readonly onChangeDraftMessage: (value: string) => void;
@@ -207,13 +211,13 @@ const COMPOSER_ATTACHMENT_ENTERING =
 const FOLLOW_UP_ACTION_LABEL = {
   queue: msg({ context: "verb, send after the current turn" })`Queue`,
   steer: msg("Steer now"),
-  restart: msg("Restart turn"),
+  restart: msg("Interrupt & send"),
 } as const;
 
 const FOLLOW_UP_ACTION_SUBTITLE = {
   queue: msg("Run after the current turn"),
-  steer: msg("Interrupt what the agent is doing"),
-  restart: msg("Start the turn over with this message"),
+  steer: msg("Delivered between the agent's steps"),
+  restart: msg("Stop the current turn and start over with this message"),
 } as const;
 
 function SendActionButton(props: {
@@ -239,14 +243,11 @@ function SendActionButton(props: {
   if (!presentation.offersFollowUpChoice || presentation.action === null || props.disabled) {
     return button;
   }
-  const actions = [presentation.action, presentation.alternate].filter(
-    (action): action is ActiveTurnComposerAction => action !== null,
-  );
   return (
     <Menu
       accessibilityLabel={gt`Choose how to send this message`}
       shouldOpenOnLongPress
-      actions={actions.map((action) => ({
+      actions={presentation.menuActions.map((action) => ({
         id: action,
         title: m(FOLLOW_UP_ACTION_LABEL[action]),
         subtitle: m(FOLLOW_UP_ACTION_SUBTITLE[action]),
@@ -401,6 +402,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       editingQueuedMessage: queuedEdit !== null,
       running: props.activeThreadBusy && !draftRunsLocally,
       canSteer: props.canSteerActiveTurn,
+      canRestart: props.canRestartActiveTurn,
+      approvalRedirect: props.approvalRedirect,
       followUpBehavior: props.followUpBehavior,
       deliveryDeferred:
         !draftRunsLocally &&

@@ -8,6 +8,10 @@ import { Menu, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerControl, ComposerControlIcon } from "./ComposerControl";
 import { focusRequestedPermission, useComposerMenuProps } from "./composerEventScope";
+import type {
+  ActiveTurnComposerAction,
+  ApprovalRedirect,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import { ComposerPrimaryActions } from "./ComposerPrimaryActions";
 import { resolveModelPickerSelectedModel } from "./ModelPickerContent";
 import { ProviderModelPicker } from "./ProviderModelPicker";
@@ -208,7 +212,11 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
   runId: string | null;
   followUpBehavior: "queue" | "steer";
   canSteer: boolean;
+  canRestart?: boolean;
+  approvalRedirect?: ApprovalRedirect | null;
   alternateShortcutLabel: string | null;
+  interruptShortcutLabel?: string | null;
+  onSubmitWithMode?: (mode: ActiveTurnComposerAction) => void;
   voiceInputActive?: boolean;
   isSendBusy: boolean;
   isSendHeld?: boolean;
@@ -238,7 +246,11 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
         runId={props.runId}
         followUpBehavior={props.followUpBehavior}
         canSteer={props.canSteer}
+        canRestart={props.canRestart ?? false}
+        approvalRedirect={props.approvalRedirect ?? null}
         alternateShortcutLabel={props.alternateShortcutLabel}
+        interruptShortcutLabel={props.interruptShortcutLabel ?? null}
+        onSubmitWithMode={props.onSubmitWithMode}
         voiceInputActive={props.voiceInputActive ?? false}
         isSendBusy={props.isSendBusy}
         isSendHeld={props.isSendHeld ?? false}

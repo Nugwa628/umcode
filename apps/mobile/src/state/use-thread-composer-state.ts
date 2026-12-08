@@ -9,6 +9,7 @@ import { compactBeforeSendTokens } from "@t3tools/client-runtime/state/context-w
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
 import {
   runStopRequested,
+  threadCanRestart,
   threadSteersDuringCompaction,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
@@ -432,6 +433,10 @@ export function useThreadComposerState(input: {
     queueWorkflow?.canPromoteToSteer === true &&
     !compactionBlocksSteer &&
     !runStopRequested(selectedThreadProjection?.projection, activeRunId);
+  const canRestartActiveTurn = threadCanRestart(selectedThreadProjection?.projection ?? null, {
+    compactCommandIsActive,
+    activeRunId,
+  });
   // A stop or a restart holds the queue, completion wakes included, until it
   // is resumed; the queue sheet lists only the user's own messages.
   const queueHeld = queueWorkflow?.isHeld === true;
@@ -865,11 +870,15 @@ export function useThreadComposerState(input: {
 
     // Resolve at send time because outbox delivery may be delayed.
     // An approval redirect must steer the waiting turn instead of queueing behind it.
-    const activeTurnDefault = beforeDispatch !== undefined ? "steer" : followUpBehavior;
     const followUpAction = resolveComposerDispatchMode({
       running: activeThreadBusy,
-      alternateModifier: followUpOverride !== undefined && followUpOverride !== activeTurnDefault,
-      activeTurnDefault,
+      alternateModifier:
+        followUpOverride !== undefined &&
+        followUpOverride !== "restart" &&
+        followUpOverride !== followUpBehavior,
+      interrupt: followUpOverride === "restart" && canRestartActiveTurn,
+      approvalRedirect: beforeDispatch !== undefined,
+      activeTurnDefault: followUpBehavior,
       canSteer: canSteerActiveTurn,
     });
     const setupRunning = [selectedThreadActivityRun?.status, selectedThreadRuntime?.status].some(
@@ -1066,6 +1075,7 @@ export function useThreadComposerState(input: {
     composerDraftKey,
     followUpBehavior,
     canSteerActiveTurn,
+    canRestartActiveTurn,
     queueHeld,
     resumableRunId,
     canResume,

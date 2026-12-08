@@ -1,6 +1,7 @@
 import {
   alternateComposerDispatchAction,
   type ActiveTurnComposerAction,
+  type ApprovalRedirect,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { msg, type Msg } from "gt-react-native";
 
@@ -18,6 +19,7 @@ export interface ComposerSendPresentation {
     | "arrow.turn.left.up";
   readonly action: ActiveTurnComposerAction | null;
   readonly alternate: ActiveTurnComposerAction | null;
+  readonly menuActions: ReadonlyArray<ActiveTurnComposerAction>;
   readonly offersFollowUpChoice: boolean;
 }
 
@@ -32,6 +34,8 @@ export function resolveComposerSendPresentation(
     readonly editingQueuedMessage: boolean;
     readonly running: boolean;
     readonly canSteer: boolean;
+    readonly canRestart: boolean;
+    readonly approvalRedirect: ApprovalRedirect | null;
     readonly followUpBehavior: FollowUpBehavior;
     readonly deliveryDeferred: boolean;
   },
@@ -43,6 +47,7 @@ export function resolveComposerSendPresentation(
       icon: "checkmark",
       action: null,
       alternate: null,
+      menuActions: [],
       offersFollowUpChoice: false,
     };
   }
@@ -54,16 +59,37 @@ export function resolveComposerSendPresentation(
       icon: input.deliveryDeferred ? "tray.and.arrow.up" : "arrow.up",
       action: null,
       alternate: null,
+      menuActions: [],
+      offersFollowUpChoice: false,
+    };
+  }
+  if (input.approvalRedirect !== null) {
+    return {
+      label: resolve(
+        input.approvalRedirect === "feedback"
+          ? msg("Decline with feedback")
+          : msg("Decline & send"),
+      ),
+      icon: "arrow.turn.left.up",
+      action: input.canSteer ? "steer" : "queue",
+      alternate: null,
+      menuActions: [],
       offersFollowUpChoice: false,
     };
   }
   const action: ActiveTurnComposerAction = input.canSteer ? input.followUpBehavior : "queue";
-  const alternate = alternateComposerDispatchAction(action);
+  const alternate = input.canSteer ? alternateComposerDispatchAction(action) : null;
+  const menuActions = [
+    action,
+    ...(alternate === null ? [] : [alternate]),
+    ...(input.canRestart ? (["restart"] as const) : []),
+  ];
   return {
     label: resolve(ACTION_LABEL[action]),
     icon: action === "steer" ? "arrow.turn.left.up" : "list.number",
     action,
-    alternate: input.canSteer ? alternate : null,
-    offersFollowUpChoice: input.canSteer,
+    alternate,
+    menuActions,
+    offersFollowUpChoice: menuActions.length > 1,
   };
 }

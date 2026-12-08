@@ -41,10 +41,12 @@ Choose your default follow-up behavior in **Settings → Chat → Follow-up beha
 
 - **Queue**: Holds the message on the server for the next turn.
 - **Steer**: Injects the message into the running turn (when supported by the agent).
+- **Interrupt & send**: Stops the turn now and starts a new one with your message. Running commands and subagents are cancelled.
 
 Shortcuts while a turn is running:
 
 - **Opposite action**: `Cmd+Enter` (macOS) or `Ctrl+Enter` (Windows/Linux) uses the non-default action. If your send shortcut already requires `Cmd/Ctrl+Enter`, add `Shift`. On mobile, long-press the send button or use `Cmd/Ctrl+Return` on a hardware keyboard.
+- **Interrupt & send**: `Option+Enter` (macOS) or `Alt+Enter` (Windows/Linux), remappable as `composer.sendInterrupt`. On web and desktop you can also `Option`/`Alt`-click or right-click the send button. On mobile, long-press the send button.
 - **Steer oldest queued message**: `Cmd+Shift+Enter` (macOS) or `Ctrl+Shift+Enter` (Windows/Linux) sends the first queued message as a steer without touching your current draft. Remap `thread.steerQueuedMessage` in **Settings → Keybindings**, or add a rule in your [keybindings file](./keybindings.md#edit-the-configuration-file) to trigger it on `mod+enter` when the composer is empty:
 
 ```json
@@ -56,6 +58,10 @@ Shortcuts while a turn is running:
 ```
 
 - **Edit most recently queued message**: `Option+Up` (macOS) or `Alt+Up` (Windows/Linux) at the start of the composer (`thread.editQueuedMessage`).
+
+A steer labeled **Steer · waiting to be read** has not reached the agent yet; it reads the steer after its current step. Choose **Interrupt & deliver** on that label to deliver it now, along with any other unread steers behind it, in order. **Stop** discards unread steers.
+
+While an approval request is pending, the send button reads **Decline & send** (or **Decline with feedback** when the approval supports feedback). Sending explicitly declines the request and redirects the waiting turn with your message.
 
 Slash commands (such as `/compact` or `/context`) wait for the current turn to finish rather than steering into it. [Goal](#goals) commands are the exception.
 

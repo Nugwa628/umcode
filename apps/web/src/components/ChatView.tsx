@@ -118,6 +118,7 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   getUserQueuedThreadRuns,
+  threadCanRestart,
   threadCanSteer,
   threadSupportsProviderHandoff,
 } from "@t3tools/client-runtime/state/thread-workflows";
@@ -1721,6 +1722,10 @@ export default function ChatView(props: ChatViewProps) {
   const canSteer = threadCanSteer(serverProjection, {
     compactCommandIsActive,
     compactionRunning,
+    activeRunId: activeRuntime?.activeRunId,
+  });
+  const canRestart = threadCanRestart(serverProjection, {
+    compactCommandIsActive,
     activeRunId: activeRuntime?.activeRunId,
   });
   const isWorking = deriveTimelineWorking({
@@ -4076,6 +4081,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 phase={phase}
                                 canSteer={canSteer}
+                                canRestart={canRestart}
                                 canInterrupt={canInterruptRunningThread}
                                 isSendBusy={
                                   (isSendBusy && !sendQueuesBehindSetup) ||

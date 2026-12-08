@@ -7,6 +7,8 @@ const idle = {
   editingQueuedMessage: false,
   running: false,
   canSteer: false,
+  canRestart: false,
+  approvalRedirect: null,
   followUpBehavior: "queue",
   deliveryDeferred: false,
 } as const;
@@ -38,5 +40,58 @@ describe("resolveComposerSendPresentation", () => {
     expect(presentation.action).toBe("queue");
     expect(presentation.alternate).toBeNull();
     expect(presentation.offersFollowUpChoice).toBe(false);
+  });
+
+  it("offers steer, queue and restart as the running choices", () => {
+    const running = { ...idle, running: true, canSteer: true, followUpBehavior: "steer" } as const;
+    const withRestart = resolveComposerSendPresentation({ ...running, canRestart: true });
+    expect(withRestart.menuActions).toEqual(["steer", "queue", "restart"]);
+    expect(withRestart.offersFollowUpChoice).toBe(true);
+
+    const withoutRestart = resolveComposerSendPresentation(running);
+    expect(withoutRestart.menuActions).toEqual(["steer", "queue"]);
+    expect(withoutRestart.offersFollowUpChoice).toBe(true);
+  });
+
+  it("offers restart beside queue when the provider cannot steer", () => {
+    const running = { ...idle, running: true, canSteer: false } as const;
+    const presentation = resolveComposerSendPresentation({ ...running, canRestart: true });
+    expect(presentation.action).toBe("queue");
+    expect(presentation.menuActions).toEqual(["queue", "restart"]);
+    expect(presentation.offersFollowUpChoice).toBe(true);
+    expect(resolveComposerSendPresentation(running).menuActions).toEqual(["queue"]);
+  });
+
+  it("names the approval redirect and hides the choice menu", () => {
+    const running = {
+      ...idle,
+      running: true,
+      canSteer: true,
+      canRestart: true,
+      followUpBehavior: "queue",
+    } as const;
+    const decline = resolveComposerSendPresentation({ ...running, approvalRedirect: "decline" });
+    expect(decline.label).toBe("Decline & send");
+    expect(decline.icon).toBe("arrow.turn.left.up");
+    expect(decline.action).toBe("steer");
+    expect(decline.menuActions).toEqual([]);
+    expect(decline.offersFollowUpChoice).toBe(false);
+
+    const feedback = resolveComposerSendPresentation({ ...running, approvalRedirect: "feedback" });
+    expect(feedback.label).toBe("Decline with feedback");
+    expect(feedback.offersFollowUpChoice).toBe(false);
+  });
+
+  it("queues an approval redirect when the running turn cannot be steered", () => {
+    const running = { ...idle, running: true, canSteer: false } as const;
+    const decline = resolveComposerSendPresentation({ ...running, approvalRedirect: "decline" });
+    expect(decline.label).toBe("Decline & send");
+    expect(decline.action).toBe("queue");
+    expect(decline.menuActions).toEqual([]);
+    expect(decline.offersFollowUpChoice).toBe(false);
+
+    const feedback = resolveComposerSendPresentation({ ...running, approvalRedirect: "feedback" });
+    expect(feedback.label).toBe("Decline with feedback");
+    expect(feedback.action).toBe("queue");
   });
 });

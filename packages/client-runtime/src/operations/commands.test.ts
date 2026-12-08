@@ -49,6 +49,7 @@ import {
   forkSideChat,
   interruptThreadTurn,
   promoteQueuedRun,
+  restartSteerMessage,
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
@@ -173,6 +174,27 @@ describe("V2 environment commands", () => {
       expect(commands).toEqual([
         { type: "queued-run.start", commandId: "send-selected", threadId, runId: "selected" },
         { type: "queue.resume", commandId: "resume-queue", threadId },
+      ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("restarts a delivered steer message by message id", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      yield* restartSteerMessage({
+        commandId: CommandId.make("restart-steer"),
+        threadId: ThreadId.make("thread-1"),
+        messageId: MessageId.make("message-1"),
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      expect(commands).toEqual([
+        {
+          type: "steer-message.restart",
+          commandId: "restart-steer",
+          threadId: "thread-1",
+          messageId: "message-1",
+        },
       ]);
     }).pipe(Effect.provide(layerTestRandom)),
   );

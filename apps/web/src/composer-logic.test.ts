@@ -143,6 +143,16 @@ describe("composerSubmissionIntentForKey", () => {
     },
   );
 
+  it("sends with an interrupt on Alt+Enter only while a turn is running", () => {
+    const altEnter = { ...enter, altKey: true };
+    expect(composerSubmissionIntentForKey({ ...input, isRunning: true, event: altEnter })).toBe(
+      "interrupt",
+    );
+    expect(composerSubmissionIntentForKey({ ...input, isRunning: false, event: altEnter })).toBe(
+      null,
+    );
+  });
+
   it("honors the send preference with an existing install's saved alternate binding", () => {
     const keybindings = mergeWithDefaultKeybindings(
       compileResolvedKeybindingsConfig([
