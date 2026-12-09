@@ -7,7 +7,12 @@ import {
   PLAN_NODES_V15_MIGRATION,
   PLAN_V2_MIGRATION,
 } from "./planStore.ts";
-import { GUIDELINES_V1, GUIDELINES_V18, GUIDELINES_V21 } from "./roles/shippedDefaults.ts";
+import {
+  GUIDELINES_V1,
+  GUIDELINES_V18,
+  GUIDELINES_V21,
+  GUIDELINES_V22,
+} from "./roles/shippedDefaults.ts";
 import { OrchStore } from "./store.ts";
 
 const V9_TRIGGERS = [
@@ -119,7 +124,18 @@ const V16_TN8_TRIGGER =
     statement.startsWith("CREATE TRIGGER fork_orch_plan_nodes_tn8 "),
   ) ?? "missing fork_orch_plan_nodes_tn8";
 
+export const V22_TO_V21_STATEMENTS: ReadonlyArray<string> = [
+  ...(["lead", "speccer"] as const).map(
+    (slug) =>
+      `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V21[slug])}, revision = revision - 1
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)} AND text = ${sqlText(GUIDELINES_V22[slug])}`,
+  ),
+  "PRAGMA user_version = 21",
+];
+
+/** Spreads `V22_TO_V21_STATEMENTS` first so a fresh latest file lands at v20. */
 export const V21_TO_V20_STATEMENTS: ReadonlyArray<string> = [
+  ...V22_TO_V21_STATEMENTS,
   ...(["lead", "speccer"] as const).map(
     (slug) =>
       `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V18[slug])}, revision = revision - 1

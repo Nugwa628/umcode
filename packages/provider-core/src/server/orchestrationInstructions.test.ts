@@ -342,7 +342,7 @@ describe("T3 orchestration instructions by agent policy", () => {
     const [section] = sectionsOf(TIERS.root);
     for (const part of [
       "Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`)",
-      "large read-only audit/research sweeps (>3 parallel auditors)",
+      "including large read-only audit/research sweeps",
       "delegate straight to a worker role only for one small, single-area task",
       "quick reads and triage yourself",
       "`delegate_task` only for a specific model or a linked environment",
@@ -361,6 +361,32 @@ describe("T3 orchestration instructions by agent policy", () => {
       assert.include(section, part);
     }
     assert.notInclude(section, "ask_parent");
+  });
+
+  it("sends mid-to-large tasks to a lead from root and slices them or gives a sub-lead from a lead, under the byte limit", () => {
+    const [root] = sectionsOf(TIERS.root);
+    for (const part of [
+      "A mid-to-large task (about 5+ files, several modules or layers, several steps or review rounds, or >3 parallel workers or auditors",
+      "MUST go to its own `lead`",
+      "never hand it whole to one worker (`implementer`, `high-reasoning-implementer`)",
+      "never fan out many workers from root",
+      "(about 1-4 files, one lane)",
+    ]) {
+      assert.include(root, part);
+    }
+    for (const lead of [TIERS.lead1, TIERS.leadN]) {
+      const [section] = sectionsOf(lead);
+      for (const part of [
+        "never hand a mid-to-large task (about 5+ files or across layers) whole to one implementer",
+        "narrow disjoint lanes (1-4 files each)",
+        "give a mid-to-large multi-part sub-track its own sub-`lead`",
+      ]) {
+        assert.include(section, part);
+      }
+    }
+    for (const tier of [TIERS.root, TIERS.lead1, TIERS.leadN]) {
+      for (const section of sectionsOf(tier)) assert.isBelow(bytes(section), 4000);
+    }
   });
 
   it("drops the contradicting generic bullets for every policy kind", () => {
@@ -386,7 +412,7 @@ describe("T3 orchestration instructions by agent policy", () => {
         "Slice before you delegate",
         "`t3_orch_plan`",
         '`plan_init` `workspace:{mode:"shared"}`',
-        "Never hand a whole feature to one implementer",
+        "never hand a mid-to-large task (about 5+ files or across layers) whole to one implementer",
         "`t3_orch_delegate`",
         "Message your own agents only with `t3_orch_send`, preferably your direct children",
         "with `t3_orch_send` `threadId` set to the delegate result's `childThreadId`",

@@ -125,3 +125,15 @@ export const GUIDELINES_V21: Readonly<Record<"lead" | "speccer" | "reviewer", st
     "- Reuse limit: you may be reused for at most 3 reviews in all (1 review + 2 related follow-ups), and only for work related to your previous review; if a request is unrelated, say so and let your parent delegate a fresh reviewer.",
   ].join("\n"),
 };
+
+/** Guideline text migration 22 writes over untouched `GUIDELINES_V21` lead and speccer defaults. */
+export const GUIDELINES_V22: Readonly<Record<"lead" | "speccer", string>> = {
+  lead: [
+    GUIDELINES_V21.lead,
+    "- Mid-to-large tasks: never hand a mid-to-large task (~5+ files, cross-layer, or multi-step) whole to one worker; slice it into narrow disjoint lanes (1-4 files each), or delegate a mid-to-large multi-part sub-track to its own sub-lead when depth allows.",
+  ].join("\n"),
+  speccer: [
+    GUIDELINES_V21.speccer,
+    "- Mid-to-large tracks: when a plan spans multiple independent mid-to-large features or tracks (~5+ files or cross-layer each), recommend giving each track its own `lead` rather than fanning everything straight from root or stuffing one worker.",
+  ].join("\n"),
+};

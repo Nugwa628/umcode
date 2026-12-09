@@ -20,6 +20,7 @@ import {
   GUIDELINES_V1,
   GUIDELINES_V18,
   GUIDELINES_V21,
+  GUIDELINES_V22,
   V17_ROLES,
 } from "./roles/shippedDefaults.ts";
 import { buildPlanView, PLAN_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
@@ -33,6 +34,7 @@ import {
   V17_TO_V16_STATEMENTS,
   V18_TO_V17_STATEMENTS,
   V21_TO_V20_STATEMENTS,
+  V22_TO_V21_STATEMENTS,
   V9_RESTORE_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { QUESTION_MIGRATION } from "./questionStore.ts";
@@ -46,6 +48,7 @@ import {
   OrchConflict,
   OrchStale,
   OrchStore,
+  MID_LARGE_LEAD_MIGRATION,
   REVIEWER_REUSE_MIGRATION,
   OrchStoreError,
   type AChatBindingInput,
@@ -81,7 +84,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 21 and reopens it", () =>
+it.effect("migrates a fresh file to version 22 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -97,7 +100,7 @@ it.effect("migrates a fresh file to version 21 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(21);
+    expect(KNOWN_VERSION).toBe(22);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -1816,8 +1819,8 @@ const execRaw = (filename: string, ...statements: ReadonlyArray<string>) => {
 };
 
 const SEEDED_REVISION: Readonly<Record<string, number>> = {
-  lead: 3,
-  speccer: 3,
+  lead: 4,
+  speccer: 4,
   reviewer: 2,
   "fanout-orchestrator": 2,
 };
@@ -1887,10 +1890,10 @@ it.effect("keeps a cleared default cleared when the file is reopened or migratio
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
       const store = yield* OrchStore;
-      yield* store.putRoleGuideline(null, "lead", null, 3);
+      yield* store.putRoleGuideline(null, "lead", null, 4);
     }).pipe(Effect.provide(layerFile(filename)));
     const cleared = guidelineRows(filename);
-    expect(cleared.find((row) => row.slug === "lead")).toMatchObject({ text: "", revision: 4 });
+    expect(cleared.find((row) => row.slug === "lead")).toMatchObject({ text: "", revision: 5 });
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     expect(guidelineRows(filename)).toEqual(cleared);
     execRaw(filename, ...V17_TO_V16_STATEMENTS, ...V13_DROP_STATEMENTS, "PRAGMA user_version = 11");
@@ -2573,9 +2576,53 @@ it.effect("upgrades untouched v20 reviewer guidelines and keeps owner edits and 
     const after = allGuidelineRows(filename);
     const global = (slug: string) =>
       after.find((row) => row.scope_kind === "global" && row.slug === slug);
-    expect(global("lead")).toMatchObject({ text: GUIDELINES_V21.lead, revision: 3 });
+    expect(global("lead")).toMatchObject({ text: GUIDELINES_V22.lead, revision: 4 });
     expect(global("reviewer")).toMatchObject({ text: GUIDELINES_V21.reviewer, revision: 2 });
     expect(global("speccer")).toMatchObject({ text: "my speccer rules", revision: 7 });
+    expect(after.filter((row) => row.scope_kind === "root")).toEqual(
+      before.filter((row) => row.scope_kind === "root"),
+    );
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(KNOWN_VERSION);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it("keeps every v22 guideline under the byte limit and replaces only untouched v21 defaults", () => {
+  for (const [slug, text] of Object.entries(GUIDELINES_V22)) {
+    expect(Buffer.byteLength(text, "utf8"), slug).toBeLessThan(4000);
+  }
+  expect(MID_LARGE_LEAD_MIGRATION).toHaveLength(2);
+  for (const statement of MID_LARGE_LEAD_MIGRATION) expect(statement).toContain("AND text = ");
+});
+
+it.effect("upgrades untouched v21 lead guidelines and keeps owner edits and root rows", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    execRaw(
+      filename,
+      ...V22_TO_V21_STATEMENTS,
+      `UPDATE fork_orch_role_guidelines SET text = 'my speccer rules', revision = 9 WHERE slug = 'speccer'`,
+      `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+        VALUES ('root', 'root-1', 'lead', '${GUIDELINES_V21.lead.replaceAll("'", "''")}', 3, 'kept')`,
+    );
+    const before = allGuidelineRows(filename);
+    expect(before.find((row) => row.scope_kind === "global" && row.slug === "lead")).toMatchObject({
+      text: GUIDELINES_V21.lead,
+      revision: 3,
+    });
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(21);
+
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const after = allGuidelineRows(filename);
+    const global = (slug: string) =>
+      after.find((row) => row.scope_kind === "global" && row.slug === slug);
+    expect(global("lead")).toMatchObject({ text: GUIDELINES_V22.lead, revision: 4 });
+    expect(global("speccer")).toMatchObject({ text: "my speccer rules", revision: 9 });
+    expect(global("reviewer")).toMatchObject({ text: GUIDELINES_V21.reviewer, revision: 2 });
     expect(after.filter((row) => row.scope_kind === "root")).toEqual(
       before.filter((row) => row.scope_kind === "root"),
     );
@@ -2616,8 +2663,8 @@ it.effect("migrates a fresh file to v18 with the worker part, labels, flags and 
     });
     for (const slug of ["lead", "speccer"] as const) {
       expect(guidelines.find((row) => row.slug === slug)).toMatchObject({
-        text: GUIDELINES_V21[slug],
-        revision: 3,
+        text: GUIDELINES_V22[slug],
+        revision: 4,
       });
     }
     expect(guidelines.find((row) => row.slug === "mechanical-implementer")).toMatchObject({
@@ -2687,7 +2734,7 @@ it.effect(
       const after = allGuidelineRows(filename);
       const global = (slug: string) =>
         after.find((row) => row.scope_kind === "global" && row.slug === slug);
-      expect(global("lead")).toMatchObject({ text: GUIDELINES_V21.lead, revision: 3 });
+      expect(global("lead")).toMatchObject({ text: GUIDELINES_V22.lead, revision: 4 });
       expect(global("fanout-orchestrator")).toMatchObject({
         text: GUIDELINES_V18["fanout-orchestrator"],
         revision: 2,

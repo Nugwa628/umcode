@@ -34,6 +34,7 @@ import {
   GUIDELINES_V1,
   GUIDELINES_V18,
   GUIDELINES_V21,
+  GUIDELINES_V22,
   V17_ROLES,
 } from "./roles/shippedDefaults.ts";
 import {
@@ -806,6 +807,15 @@ export const REVIEWER_REUSE_MIGRATION: ReadonlyArray<string> = (
       AND text = ${sqlText(V21_PREVIOUS[slug])}`,
 );
 
+/** Adds the mid-to-large lead rule to the shipped lead and speccer guidelines; only untouched V21 defaults are replaced. */
+export const MID_LARGE_LEAD_MIGRATION: ReadonlyArray<string> = (["lead", "speccer"] as const).map(
+  (slug) =>
+    `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V22[slug])}, revision = revision + 1,
+      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)}
+      AND text = ${sqlText(GUIDELINES_V21[slug])}`,
+);
+
 const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [
     1,
@@ -1049,6 +1059,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [19, PLAN_EXCLUSIVE_RESOURCE_MIGRATION],
   [20, NATIVE_SUBAGENT_MIGRATION],
   [21, REVIEWER_REUSE_MIGRATION],
+  [22, MID_LARGE_LEAD_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];

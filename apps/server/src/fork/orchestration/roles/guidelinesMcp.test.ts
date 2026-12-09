@@ -235,8 +235,8 @@ const revisionOf = (layer: "global" | "root", slug: string) =>
 
 const FREE_SLUGS = ROLE_CATALOG.filter((role) => role.ownedBy === null).map((role) => role.slug);
 const SEEDED_REVISION: Readonly<Record<string, number>> = {
-  lead: 3,
-  speccer: 3,
+  lead: 4,
+  speccer: 4,
   reviewer: 2,
   "fanout-orchestrator": 2,
 };
@@ -353,7 +353,7 @@ describe("t3_orch_guidelines get", () => {
         expect(got.action).toBe("get");
         expect(got.entry).toMatchObject({
           slug: "lead",
-          global: { text: lead, revision: 3, cleared: false },
+          global: { text: lead, revision: 4, cleared: false },
           root: { text: "", bytes: 0, revision: 0, cleared: false },
           builtInDefault: { text: lead, matchesGlobal: true },
         });

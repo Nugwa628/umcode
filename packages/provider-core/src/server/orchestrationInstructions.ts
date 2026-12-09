@@ -21,7 +21,7 @@ const GUIDELINES_BULLET =
   '- Role guidelines attach automatically when applicable. Inspect or refine them with `t3_orch_guidelines` (`get` first to read separate global and root revisions, then `set` with the target scope\'s `expectedRevision`); prefer `scope:"root"` for this tree and use `global` only for durable lessons.';
 
 const rootBullets: ReadonlyArray<string> = [
-  "- You coordinate. Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`), which slices and delegates it; also delegate large read-only audit/research sweeps (>3 parallel auditors) to a dedicated `lead` to absorb completions in its own context and wake you once with one synthesized report; delegate straight to a worker role only for one small, single-area task. Do only quick reads and triage yourself.",
+  "- You coordinate. Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`), which slices and delegates it. A mid-to-large task (about 5+ files, several modules or layers, several steps or review rounds, or >3 parallel workers or auditors, including large read-only audit/research sweeps) MUST go to its own `lead`, which slices it, runs the workers and wakes you once with one synthesized result; never hand it whole to one worker (`implementer`, `high-reasoning-implementer`) and never fan out many workers from root; delegate straight to a worker role only for one small, single-area task (about 1-4 files, one lane). Do only quick reads and triage yourself.",
   DELEGATE_BY_ROLE,
   PICK_ROLE,
   "- Message your own agents only with `t3_orch_send`: prefer your direct children, whose resumed work reports back to you (`mode` auto, queue, steer or restart). `t3_thread_send` is only for threads outside your tree.",
@@ -34,7 +34,7 @@ const rootBullets: ReadonlyArray<string> = [
 
 const leadBullets = (policy: AgentPolicy): ReadonlyArray<string> => [
   "- You are a lead: you own one feature or task of the tree. Do only quick reads and triage yourself.",
-  '- Slice before you delegate: work over about 8 files or across layers becomes small slices in `t3_orch_plan` (one owner per file; disjoint lanes may share one checkout with `plan_init` `workspace:{mode:"shared"}`), each delegated to a worker role. Never hand a whole feature to one implementer; delegate to another lead only for a slice that is itself a multi-part feature.',
+  '- Slice before you delegate: never hand a mid-to-large task (about 5+ files or across layers) whole to one implementer; slice it into narrow disjoint lanes (1-4 files each) in `t3_orch_plan` (one owner per file; disjoint lanes may share one checkout with `plan_init` `workspace:{mode:"shared"}`), each delegated to a worker role. When depth allows, give a mid-to-large multi-part sub-track its own sub-`lead` instead of bloating your own context.',
   DELEGATE_BY_ROLE,
   policy.workerPart ? fanoutBullet(policy.workerPart) : PICK_ROLE,
   "- Message your own agents only with `t3_orch_send`, preferably your direct children (`mode` auto, queue, steer or restart).",
