@@ -867,6 +867,7 @@ it.effect("drops cached card facts and native progress on stored events", () => 
     pendingRequestKind: null,
     pendingRequest: null,
     activeBackground: 0,
+    activeSubagents: 0,
     backgroundTasks: [],
     watchedPullRequests: [],
   };

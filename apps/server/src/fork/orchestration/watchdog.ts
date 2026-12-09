@@ -355,7 +355,10 @@ export const recheckScan = Effect.fn("OrchWatchdog.recheckScan")(function* (boot
       if (prior?.run === true && now?.run !== true) lostRun.add(threadId);
       if (facts === null || facts.deleted) continue;
       for (const pr of facts.watchedPullRequests) watched.add(pr.url);
-      running.set(threadId, facts.activeRunId !== null || facts.activeBackground > 0);
+      running.set(
+        threadId,
+        facts.activeRunId !== null || facts.activeBackground > 0 || facts.activeSubagents > 0,
+      );
     }
     const open = new Set(
       (yield* store.todos.openFlags(listIds)).flatMap((flag) =>

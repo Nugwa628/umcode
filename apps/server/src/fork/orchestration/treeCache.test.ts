@@ -34,6 +34,7 @@ const sampleFacts: NodeShellFacts = {
   pendingRequestKind: null,
   pendingRequest: null,
   activeBackground: 0,
+  activeSubagents: 0,
   backgroundTasks: [],
   watchedPullRequests: [],
 };
@@ -335,7 +336,8 @@ describe("shellFactsOf", () => {
       deleted: false,
       pendingRequestKind: null,
       pendingRequest: null,
-      activeBackground: 3,
+      activeBackground: 2,
+      activeSubagents: 1,
       backgroundTasks: [
         { taskId: "outliving:bg-1", kind: "command", title: "vp test", identity: "bg-1" },
         { taskId: "bg-3", kind: "monitor", title: "tail logs", identity: "bg-3" },
@@ -362,6 +364,45 @@ describe("shellFactsOf", () => {
       shellFactsOf({ ...base, pendingRuntimeRequest: { kind: "command_approval" } } as never)
         .pendingRequestKind,
     ).toBe("approval");
+  });
+
+  it("never counts running agents as background work", () => {
+    const shell = (pendingBackgroundTasks: ReadonlyArray<{ taskId: string; kind: string }>) =>
+      ({
+        title: "Lead",
+        providerInstanceId: "claudeAgent",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-opus" },
+        status: "running",
+        activityRunStatus: null,
+        activeRunId: null,
+        deletedAt: null,
+        pendingRuntimeRequest: null,
+        pendingBackgroundTasks,
+        pullRequests: [],
+      }) as never;
+
+    const agentsOnly = shellFactsOf(
+      shell([
+        { taskId: "delegated", kind: "subagent" },
+        { taskId: "native", kind: "subagent" },
+      ]),
+    );
+    expect(agentsOnly).toMatchObject({
+      activeBackground: 0,
+      activeSubagents: 2,
+      backgroundTasks: [],
+    });
+
+    const mixed = shellFactsOf(
+      shell([
+        { taskId: "delegated", kind: "subagent" },
+        { taskId: "c", kind: "command" },
+        { taskId: "m", kind: "monitor" },
+        { taskId: "b", kind: "background_task" },
+      ]),
+    );
+    expect(mixed).toMatchObject({ activeBackground: 3, activeSubagents: 1 });
+    expect(mixed.backgroundTasks.map((task) => task.taskId)).toEqual(["c", "m", "b"]);
   });
 });
 

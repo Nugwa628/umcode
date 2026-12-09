@@ -204,7 +204,10 @@ export interface NodeShellFacts {
   readonly deleted: boolean;
   readonly pendingRequestKind: "user_input" | "approval" | null;
   readonly pendingRequest: { readonly id: string; readonly kind: string } | null;
+  /** Commands, monitors and background tasks only; agents are never background work. */
   readonly activeBackground: number;
+  /** Running child agents, native or delegated; liveness only, never a `bg` count. */
+  readonly activeSubagents: number;
   readonly backgroundTasks: ReadonlyArray<BackgroundTaskFact>;
   readonly watchedPullRequests: ReadonlyArray<WatchedPullRequestFact>;
 }
@@ -234,29 +237,34 @@ const watchedPullRequestsOf = (shell: OrchestrationV2ThreadShell) => {
     : prs.map((pr): WatchedPullRequestFact => ({ url: pr.url, number: pr.number }));
 };
 
-export const shellFactsOf = (shell: OrchestrationV2ThreadShell): NodeShellFacts => ({
-  title: shell.title,
-  providerInstanceId: shell.providerInstanceId,
-  modelInstanceId: shell.modelSelection.instanceId,
-  model: shell.modelSelection.model ?? null,
-  status: shell.status,
-  activityRunStatus: shell.activityRunStatus ?? null,
-  activeRunId: shell.activeRunId,
-  deleted: shell.deletedAt !== null,
-  pendingRequestKind:
-    shell.pendingRuntimeRequest === null
-      ? null
-      : shell.pendingRuntimeRequest.kind === "user_input"
-        ? "user_input"
-        : "approval",
-  pendingRequest:
-    shell.pendingRuntimeRequest === null
-      ? null
-      : { id: shell.pendingRuntimeRequest.id, kind: shell.pendingRuntimeRequest.kind },
-  activeBackground: shell.pendingBackgroundTasks?.length ?? 0,
-  backgroundTasks: backgroundTasksOf(shell),
-  watchedPullRequests: watchedPullRequestsOf(shell),
-});
+export const shellFactsOf = (shell: OrchestrationV2ThreadShell): NodeShellFacts => {
+  const backgroundTasks = backgroundTasksOf(shell);
+  return {
+    title: shell.title,
+    providerInstanceId: shell.providerInstanceId,
+    modelInstanceId: shell.modelSelection.instanceId,
+    model: shell.modelSelection.model ?? null,
+    status: shell.status,
+    activityRunStatus: shell.activityRunStatus ?? null,
+    activeRunId: shell.activeRunId,
+    deleted: shell.deletedAt !== null,
+    pendingRequestKind:
+      shell.pendingRuntimeRequest === null
+        ? null
+        : shell.pendingRuntimeRequest.kind === "user_input"
+          ? "user_input"
+          : "approval",
+    pendingRequest:
+      shell.pendingRuntimeRequest === null
+        ? null
+        : { id: shell.pendingRuntimeRequest.id, kind: shell.pendingRuntimeRequest.kind },
+    activeBackground: backgroundTasks.length,
+    activeSubagents: (shell.pendingBackgroundTasks ?? []).filter((task) => task.kind === "subagent")
+      .length,
+    backgroundTasks,
+    watchedPullRequests: watchedPullRequestsOf(shell),
+  };
+};
 
 export const shellFactsCache: ThreadCache<NodeShellFacts | null> = makeThreadCache(32_768);
 export const nativeProgressCache: ThreadCache<NativeProgressEntry | null> = makeThreadCache();
