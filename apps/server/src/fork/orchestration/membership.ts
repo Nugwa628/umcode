@@ -37,6 +37,7 @@ import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import { requestBubble } from "./bubbleUp.ts";
 import * as Bus from "./bus.ts";
+import { forbidNativeSubagent, resetNativeSubagentGuard } from "./nativeSubagents.ts";
 import { retargetQuestionsOf } from "./questions.ts";
 import { enqueueFailoverNote, intakeTurnError } from "./roles/intake.ts";
 import { loadRoles } from "./roles/store.ts";
@@ -1094,6 +1095,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   }
   if (event.type === "subagent.updated") {
     const task = event.payload;
+    if (task.origin === "provider_native") yield* forbidNativeSubagent(task, defer);
     if (task.origin !== "app_owned") return false;
     const owner = membershipOf(task.threadId);
     const terminal = TERMINAL.has(task.status);
@@ -1576,6 +1578,7 @@ export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequenc
     const ended = yield* Effect.gen(function* () {
       resetTreeCache();
       resetBurnCache();
+      resetNativeSubagentGuard();
       const cursor = yield* persistedCursor;
       seen = Math.max(seen, cursor);
       flushed = cursor;

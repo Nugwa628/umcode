@@ -94,7 +94,8 @@ export type OutboxKind =
   | "parent_question"
   | "question_answer"
   | "mode_enabled"
-  | "worker_bloat";
+  | "worker_bloat"
+  | "native_subagent";
 export type OutboxState = "pending" | "sent" | "abandoned";
 export type OutboxDelivery = "started" | "queued" | "steered" | "restarted" | "inline";
 
@@ -718,6 +719,46 @@ export const FANOUT_PARTS_MIGRATION: ReadonlyArray<string> = [
   ),
 ];
 
+export const NATIVE_SUBAGENT_MIGRATION: ReadonlyArray<string> = [
+  `CREATE TABLE fork_orch_outbox_v20 (
+    command_id       TEXT PRIMARY KEY,
+    message_id       TEXT NOT NULL,
+    thread_id        TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('unpark','bubble_up','quiet','silent_exit','ancestor_cancel','failover','achat','plan_decision','parent_question','question_answer','mode_enabled','worker_bloat','native_subagent')),
+    dedupe_key       TEXT NOT NULL UNIQUE,
+    subject_id       TEXT,
+    from_revision    INTEGER,
+    title            TEXT,
+    text             TEXT NOT NULL,
+    created_by       TEXT NOT NULL CHECK (created_by IN ('user','agent')),
+    state            TEXT NOT NULL CHECK (state IN ('pending','sent','abandoned')),
+    delivery         TEXT CHECK (delivery IN ('started','queued','steered','restarted','inline')),
+    last_error       TEXT,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_at          TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    binding_revision INTEGER,
+    CHECK (kind <> 'unpark' OR (subject_id IS NOT NULL AND from_revision IS NOT NULL AND title IS NOT NULL)),
+    CHECK (kind <> 'plan_decision' OR (subject_id IS NOT NULL AND from_revision IS NOT NULL)),
+    CHECK (kind NOT IN ('parent_question','question_answer') OR subject_id IS NOT NULL)
+  )`,
+  `INSERT INTO fork_orch_outbox_v20 (
+    command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title, text,
+    created_by, state, delivery, last_error, attempts, next_at, created_at, updated_at, binding_revision
+  ) SELECT
+    command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title, text,
+    created_by, state, delivery, last_error, attempts, next_at, created_at, updated_at, binding_revision
+  FROM fork_orch_outbox`,
+  `DROP TABLE fork_orch_outbox`,
+  `ALTER TABLE fork_orch_outbox_v20 RENAME TO fork_orch_outbox`,
+  `CREATE INDEX fork_orch_outbox_pending ON fork_orch_outbox (next_at) WHERE state = 'pending'`,
+  `CREATE UNIQUE INDEX fork_orch_outbox_unpark ON fork_orch_outbox (thread_id, subject_id, from_revision) WHERE kind = 'unpark'`,
+  `CREATE INDEX fork_orch_outbox_achat_pending ON fork_orch_outbox (thread_id) WHERE kind = 'achat' AND state = 'pending'`,
+  `CREATE INDEX fork_orch_outbox_plan_pending ON fork_orch_outbox (subject_id) WHERE kind = 'plan_decision' AND state = 'pending'`,
+  `CREATE INDEX fork_orch_outbox_question_pending ON fork_orch_outbox (subject_id) WHERE kind IN ('parent_question','question_answer') AND state = 'pending'`,
+];
+
 const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [
     1,
@@ -959,6 +1000,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [17, FANOUT_ROLES_MIGRATION],
   [18, FANOUT_PARTS_MIGRATION],
   [19, PLAN_EXCLUSIVE_RESOURCE_MIGRATION],
+  [20, NATIVE_SUBAGENT_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];

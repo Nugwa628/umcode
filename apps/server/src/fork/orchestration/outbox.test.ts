@@ -666,6 +666,7 @@ const expectedDelivery: Record<OutboxKind, ReturnType<(typeof DELIVERY)[OutboxKi
   worker_bloat: { mode: "queue", continuesDelegatedWork: false },
   ancestor_cancel: { mode: "queue", continuesDelegatedWork: false },
   mode_enabled: { mode: "queue", continuesDelegatedWork: false },
+  native_subagent: { mode: "auto", continuesDelegatedWork: false },
   achat: { mode: "queue", continuesDelegatedWork: false },
 };
 

@@ -71,6 +71,7 @@ export const DELIVERY: Record<OutboxKind, (row: OutboxRow) => Delivery> = {
   worker_bloat: () => queue(false),
   ancestor_cancel: () => queue(false),
   mode_enabled: () => queue(false),
+  native_subagent: () => auto(false),
   achat: () => queue(false),
 };
 
