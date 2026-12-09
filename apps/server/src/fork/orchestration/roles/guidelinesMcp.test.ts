@@ -234,7 +234,12 @@ const revisionOf = (layer: "global" | "root", slug: string) =>
   );
 
 const FREE_SLUGS = ROLE_CATALOG.filter((role) => role.ownedBy === null).map((role) => role.slug);
-const RESEEDED_BY_V18: ReadonlySet<string> = new Set(["lead", "speccer", "fanout-orchestrator"]);
+const SEEDED_REVISION: Readonly<Record<string, number>> = {
+  lead: 3,
+  speccer: 3,
+  reviewer: 2,
+  "fanout-orchestrator": 2,
+};
 
 describe("t3_orch_guidelines list", () => {
   it.effect("lists metadata only: the wildcard first, then every live role", () =>
@@ -254,7 +259,7 @@ describe("t3_orch_guidelines list", () => {
         expect(entry.builtInDefault!.bytes, entry.slug).toBe(
           new TextEncoder().encode(defaultRoleGuideline(entry.slug)!).length,
         );
-        expect(entry.global.revision, entry.slug).toBe(RESEEDED_BY_V18.has(entry.slug) ? 2 : 1);
+        expect(entry.global.revision, entry.slug).toBe(SEEDED_REVISION[entry.slug] ?? 1);
         expect(entry.global.cleared, entry.slug).toBe(false);
         expect(entry.root).toEqual({ bytes: 0, revision: 0, cleared: false });
       }
@@ -348,7 +353,7 @@ describe("t3_orch_guidelines get", () => {
         expect(got.action).toBe("get");
         expect(got.entry).toMatchObject({
           slug: "lead",
-          global: { text: lead, revision: 2, cleared: false },
+          global: { text: lead, revision: 3, cleared: false },
           root: { text: "", bytes: 0, revision: 0, cleared: false },
           builtInDefault: { text: lead, matchesGlobal: true },
         });
@@ -807,12 +812,12 @@ describe("t3_orch_guidelines access by caller", () => {
       const reset = yield* asCaller({
         action: "reset_default",
         slug: "reviewer",
-        expectedRevision: 1,
+        expectedRevision: 2,
       });
       expect(reset.isFailure, JSON.stringify(reset.result)).toBe(!persona.globalWrite);
       if (persona.globalWrite) {
         expect(yield* revisionOf("global", "tester")).toBe(2);
-        expect(yield* revisionOf("global", "reviewer")).toBe(2);
+        expect(yield* revisionOf("global", "reviewer")).toBe(3);
       } else {
         for (const denied of [globalSet, reset]) expect(denied.code).toBe("capability_denied");
         expect(yield* rowsOf).toEqual(globalBefore);

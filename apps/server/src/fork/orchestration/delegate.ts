@@ -784,7 +784,12 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       freshReason: role?.review?.fresh?.reason ?? null,
       note: null,
     };
-    if (recorded !== null || review.freshReason !== null || role?.review?.skipCheck === true) {
+    if (
+      recorded !== null ||
+      review.subject === null ||
+      review.freshReason !== null ||
+      role?.review?.skipCheck === true
+    ) {
       return yield* dispatch({ ...at, review });
     }
     const line = {

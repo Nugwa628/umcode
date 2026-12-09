@@ -7,7 +7,7 @@ import {
   ROLE_CATALOG,
   ROLE_HINTS,
 } from "./catalog.ts";
-import { GUIDELINES_V1, GUIDELINES_V18 } from "./shippedDefaults.ts";
+import { GUIDELINES_V1, GUIDELINES_V18, GUIDELINES_V21 } from "./shippedDefaults.ts";
 import { checkGuidelineText, GUIDELINES_MAX_BYTES, renderRoleGuidelines } from "./guidelines.ts";
 
 const seededRows: ReadonlyArray<RoleGuidelineRow> = Object.entries(DEFAULT_ROLE_GUIDELINES).map(
@@ -123,9 +123,17 @@ describe("fan-out parts", () => {
     }
   });
 
-  it("ships the v18 guidelines over the frozen v1 text", () => {
-    expect(DEFAULT_ROLE_GUIDELINES["lead"]).toBe(GUIDELINES_V18.lead);
-    expect(DEFAULT_ROLE_GUIDELINES["speccer"]).toBe(GUIDELINES_V18.speccer);
+  it("ships the v18 and v21 guidelines over the frozen v1 text", () => {
+    expect(DEFAULT_ROLE_GUIDELINES["lead"]).toBe(GUIDELINES_V21.lead);
+    expect(DEFAULT_ROLE_GUIDELINES["speccer"]).toBe(GUIDELINES_V21.speccer);
+    expect(DEFAULT_ROLE_GUIDELINES["reviewer"]).toBe(GUIDELINES_V21.reviewer);
+    expect(GUIDELINES_V21.lead.startsWith(`${GUIDELINES_V18.lead}\n`)).toBe(true);
+    expect(GUIDELINES_V21.speccer.startsWith(`${GUIDELINES_V18.speccer}\n`)).toBe(true);
+    expect(GUIDELINES_V21.reviewer.startsWith(`${GUIDELINES_V1.reviewer}\n`)).toBe(true);
+    for (const text of Object.values(GUIDELINES_V21)) {
+      expect(text).toContain("3 reviews");
+      expect(text).toContain("related");
+    }
     expect(DEFAULT_ROLE_GUIDELINES["fanout-orchestrator"]).toBe(
       GUIDELINES_V18["fanout-orchestrator"],
     );
@@ -135,7 +143,7 @@ describe("fan-out parts", () => {
     expect(GUIDELINES_V18.speccer).toContain("`mechanical`");
     expect(GUIDELINES_V18["fanout-orchestrator"]).toContain("not mechanical");
     for (const slug of Object.keys(GUIDELINES_V1).filter(
-      (key) => !Object.hasOwn(GUIDELINES_V18, key),
+      (key) => !Object.hasOwn(GUIDELINES_V18, key) && !Object.hasOwn(GUIDELINES_V21, key),
     )) {
       expect(DEFAULT_ROLE_GUIDELINES[slug], slug).toBe(
         GUIDELINES_V1[slug as keyof typeof GUIDELINES_V1],

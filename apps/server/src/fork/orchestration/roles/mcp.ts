@@ -143,7 +143,7 @@ const OrchDelegateInput = Schema.Struct({
       Schema.isPattern(/^[A-Za-z0-9#._:/ -]+$/),
     ).annotate({
       description:
-        "Reviewer roles: what is reviewed, such as pr-123 or lane:auth. A running or finished reviewer of the same subject is reused with t3_orch_send; a new subject starts a new reviewer.",
+        "Reviewer roles: what is reviewed, such as pr-123 or lane:auth. Give the same subject only for a related follow-up review: its reviewer is reused with t3_orch_send, at most 3 reviews in all (1 + 2 re-checks), then a new reviewer starts. A new subject, or none, starts a new reviewer.",
     }),
   ),
   freshReview: Schema.optional(
@@ -160,7 +160,7 @@ const OrchDelegateInput = Schema.Struct({
   reviewerThreadId: Schema.optional(
     PlanThreadId.annotate({
       description:
-        "With planNodeId on a review node: send the node to this existing reviewer thread of the tree instead of a new one. Without it, a node with a reviewSlot reuses the slot's last reviewer. Rejected while another running node holds the thread, slot, or exclusiveResource.",
+        "With planNodeId on a review node: send the node to this existing reviewer thread of the tree instead of a new one. Without it, a node with a reviewSlot reuses the slot's last reviewer. A reviewer is reused for related reviews only, at most 3 reviews in all; after that the node starts a fresh one. Rejected while another running node holds the thread, slot, or exclusiveResource.",
     }),
   ),
 });

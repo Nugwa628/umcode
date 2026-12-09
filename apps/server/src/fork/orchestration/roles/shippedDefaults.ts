@@ -109,3 +109,19 @@ export const GUIDELINES_V18: Readonly<Record<"lead" | "speccer" | "fanout-orches
       "- After the wave, run one combined check, send failed lanes as a new wave, and return one short summary: lanes, files, the check and its result.",
     ].join("\n"),
   };
+
+/** Guideline text migration 21 writes over untouched `GUIDELINES_V18` (lead, speccer) and `GUIDELINES_V1` (reviewer) defaults. */
+export const GUIDELINES_V21: Readonly<Record<"lead" | "speccer" | "reviewer", string>> = {
+  lead: [
+    GUIDELINES_V18.lead,
+    "- Reviewer reuse: send re-checks to the same reviewer at most 3 reviews in all (1 review + 2 follow-ups), and only when the new review is directly related to its previous one (same work, same `subject`). A fourth or unrelated review goes to a fresh reviewer from `t3_orch_delegate`.",
+  ].join("\n"),
+  speccer: [
+    GUIDELINES_V18.speccer,
+    "- Reviewer reuse: plan review nodes may share a `reviewSlot` only when the reviews are related, and one reviewer serves at most 3 reviews (1 review + 2 follow-ups); give unrelated or later review nodes their own slot.",
+  ].join("\n"),
+  reviewer: [
+    GUIDELINES_V1.reviewer,
+    "- Reuse limit: you may be reused for at most 3 reviews in all (1 review + 2 related follow-ups), and only for work related to your previous review; if a request is unrelated, say so and let your parent delegate a fresh reviewer.",
+  ].join("\n"),
+};

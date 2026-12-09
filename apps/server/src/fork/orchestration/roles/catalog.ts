@@ -1,4 +1,4 @@
-import { GUIDELINES_V1, GUIDELINES_V18 } from "./shippedDefaults.ts";
+import { GUIDELINES_V1, GUIDELINES_V18, GUIDELINES_V21 } from "./shippedDefaults.ts";
 
 export const ROLE_GLYPH_KEYS = [
   "hammer",
@@ -222,6 +222,7 @@ export const ROLE_HINTS: Readonly<Record<string, string>> = {
 export const DEFAULT_ROLE_GUIDELINES: Readonly<Record<string, string>> = {
   ...GUIDELINES_V1,
   ...GUIDELINES_V18,
+  ...GUIDELINES_V21,
 };
 
 export const defaultRoleGuideline = (slug: string): string | null =>

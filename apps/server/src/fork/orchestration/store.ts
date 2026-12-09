@@ -30,7 +30,12 @@ import {
 import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { makeQuestionQueries, QUESTION_MIGRATION, type QuestionQueries } from "./questionStore.ts";
 import { ROLE_CATALOG } from "./roles/catalog.ts";
-import { GUIDELINES_V1, GUIDELINES_V18, V17_ROLES } from "./roles/shippedDefaults.ts";
+import {
+  GUIDELINES_V1,
+  GUIDELINES_V18,
+  GUIDELINES_V21,
+  V17_ROLES,
+} from "./roles/shippedDefaults.ts";
 import {
   makeTodoQueries,
   TODO_MIGRATION,
@@ -759,6 +764,24 @@ export const NATIVE_SUBAGENT_MIGRATION: ReadonlyArray<string> = [
   `CREATE INDEX fork_orch_outbox_question_pending ON fork_orch_outbox (subject_id) WHERE kind IN ('parent_question','question_answer') AND state = 'pending'`,
 ];
 
+/** The default text each V21 guideline replaces, by role. */
+const V21_PREVIOUS = {
+  lead: GUIDELINES_V18.lead,
+  speccer: GUIDELINES_V18.speccer,
+  reviewer: GUIDELINES_V1.reviewer,
+} as const;
+
+/** Adds the reviewer reuse limit to the shipped guidelines; only untouched previous defaults are replaced. */
+export const REVIEWER_REUSE_MIGRATION: ReadonlyArray<string> = (
+  ["lead", "speccer", "reviewer"] as const
+).map(
+  (slug) =>
+    `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V21[slug])}, revision = revision + 1,
+      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)}
+      AND text = ${sqlText(V21_PREVIOUS[slug])}`,
+);
+
 const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [
     1,
@@ -1001,6 +1024,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [18, FANOUT_PARTS_MIGRATION],
   [19, PLAN_EXCLUSIVE_RESOURCE_MIGRATION],
   [20, NATIVE_SUBAGENT_MIGRATION],
+  [21, REVIEWER_REUSE_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];

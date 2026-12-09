@@ -12,7 +12,7 @@ const fanoutBullet = (workerPart: string): string =>
   `- You are a fan-out: send each mechanical lane to your worker part \`${workerPart}\`, \`implementer\` only for a lane that needs a per-site decision, never another fan-out. Launch the whole wave in one turn and end it: results reach you together in one wake; a child's question still wakes you at once.`;
 
 const REVIEW_ROUNDS =
-  "- Review rounds: send a re-check of the same work to the reviewer that reviewed it with `t3_orch_send` `threadId` set to the delegate result's `childThreadId` (fixes, new head SHA, which finding each fix answers; ask it to verify each finding and review the new diff). Start a new reviewer only for a different `subject` or `freshReview` with a `reason`. Fix small review findings yourself; start no delegate for them.";
+  "- Review rounds: send a re-check of the same work to the reviewer that reviewed it (at most 3 reviews per reviewer: 1 + 2 related re-checks) with `t3_orch_send` `threadId` set to the delegate result's `childThreadId` (fixes, new head SHA, which finding each fix answers; ask it to verify each finding and review the new diff). Reuse a reviewer only for a review related to its previous one; start a new reviewer for an unrelated review or after its 3rd, or for a second opinion with `freshReview` with a `reason`. Fix small review findings yourself; start no delegate for them.";
 
 const RESULTS_ARRIVE =
   "- Results arrive as notes that wake you, so end your turn while delegates run: never wait or poll (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras and start no replacement.";

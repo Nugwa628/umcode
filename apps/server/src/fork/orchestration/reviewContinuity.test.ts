@@ -55,7 +55,7 @@ const input = (
 ): OrchestratorMcpDelegateTaskInput => ({ task: "Review it", role: "review", ...over }) as never;
 
 const review = (over: Partial<ReviewOptions> = {}): ReviewOptions => ({
-  subject: null,
+  subject: "pr-1",
   fresh: null,
   ...over,
 });
@@ -219,17 +219,17 @@ it.effect(
   },
 );
 
-it.effect("refuses delegate_task with the review role the same way", () => {
+it.effect("starts a fresh reviewer for delegate_task with the review role and no subject", () => {
   const fake = world();
   return Effect.gen(function* () {
     fake.child("root", "rev1", "t1");
     yield* forkDelegate(scopeOf("root"), input(), () => Effect.succeed(resultOf("t1", "rev1")));
     setTask(fake, "root", "t1", "completed");
-    const refused = yield* forkDelegate(scopeOf("root"), input(), () =>
+    fake.child("root", "rev2", "t2");
+    const next = yield* forkDelegate(scopeOf("root"), input(), () =>
       Effect.succeed(resultOf("t2", "rev2")),
-    ).pipe(Effect.flip);
-    expect(refused.message).toContain("t3_orch_send(");
-    expect(refused.message).toContain("rev1");
+    );
+    expect(next.taskId).toBe("t2");
   }).pipe(Effect.provide(env(fake)));
 });
 
@@ -359,20 +359,94 @@ it.effect("mentions a changed role route and still reuses the reviewer", () => {
   }).pipe(Effect.ensuring(Effect.sync(resetLiveRolesForTests)), Effect.provide(env(fake)));
 });
 
-it.effect("treats subjects as separate lines and null as its own line", () => {
+it.effect(
+  "treats subjects as separate lines and never ties a review without one to a reviewer",
+  () => {
+    const fake = world();
+    return Effect.gen(function* () {
+      yield* spawn(fake, "rev1", "t1", { subject: "pr-1" });
+      setTask(fake, "root", "t1", "completed");
+      const other = yield* attemptSpawn(fake, "rev2", "t2", { subject: "pr-2" });
+      expect(other.result.taskId).toBe("t2");
+      const none = yield* attemptSpawn(fake, "rev3", "t3", { subject: null });
+      expect(none.result.taskId).toBe("t3");
+      expect(none.note).toBeUndefined();
+      setTask(fake, "root", "t3", "completed");
+      const unrelated = yield* attemptSpawn(fake, "rev5", "t5", { subject: null });
+      expect(unrelated.result.taskId).toBe("t5");
+      const same = yield* attemptSpawn(fake, "rev4", "t4", { subject: "pr-1" }).pipe(Effect.flip);
+      expect(same.message).toContain('subject "pr-1"');
+      expect(same.message).toContain('"threadId":"rev1"');
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+const runOf = (ordinal: number, over: Record<string, unknown> = {}) => ({
+  id: `run-${ordinal}`,
+  ordinal,
+  status: "completed",
+  ...over,
+});
+
+const withRuns = (fake: FakeWorld, threadId: string, runs: ReadonlyArray<object>) => {
+  fake.records.set(threadId, { runs });
+};
+
+it.effect(
+  "reuses a reviewer on its subject until its third review, then starts a fresh one",
+  () => {
+    const fake = world();
+    return Effect.gen(function* () {
+      yield* spawn(fake, "rev1", "t1");
+      setTask(fake, "root", "t1", "completed");
+      for (const runs of [[runOf(1)], [runOf(1), runOf(2)]]) {
+        withRuns(fake, "rev1", runs);
+        const refused = yield* attemptSpawn(fake, "rev2", "t2").pipe(Effect.flip);
+        expect(refused.message).toContain('"threadId":"rev1"');
+      }
+      withRuns(fake, "rev1", [runOf(1), runOf(2), runOf(3)]);
+      const fresh = yield* attemptSpawn(fake, "rev2", "t2");
+      expect(fresh.result.taskId).toBe("t2");
+      expect(fresh.note).toContain("was not reused: it has reached the 3-review limit");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect("counts neither rolled-back runs nor continuations of a review as reviews", () => {
   const fake = world();
   return Effect.gen(function* () {
-    yield* spawn(fake, "rev1", "t1", { subject: "pr-1" });
+    yield* spawn(fake, "rev1", "t1");
     setTask(fake, "root", "t1", "completed");
-    const other = yield* attemptSpawn(fake, "rev2", "t2", { subject: "pr-2" });
-    expect(other.result.taskId).toBe("t2");
-    const none = yield* attemptSpawn(fake, "rev3", "t3");
-    expect(none.result.taskId).toBe("t3");
-    const same = yield* attemptSpawn(fake, "rev4", "t4", { subject: "pr-1" }).pipe(Effect.flip);
-    expect(same.message).toContain('subject "pr-1"');
-    expect(same.message).toContain('"threadId":"rev1"');
-    const again = yield* attemptSpawn(fake, "rev5", "t5").pipe(Effect.flip);
-    expect(again.message).toContain('"threadId":"rev3"');
+    withRuns(fake, "rev1", [
+      runOf(1),
+      runOf(2, { status: "rolled_back" }),
+      runOf(3, { restartContinuationOfRunId: "run-1" }),
+      runOf(4, { usageLimitContinuationOfRunId: "run-1" }),
+      runOf(5, { manualContinuationOfRunId: "run-1" }),
+      runOf(6),
+    ]);
+    const refused = yield* attemptSpawn(fake, "rev2", "t2").pipe(Effect.flip);
+    expect(refused.message).toContain('"threadId":"rev1"');
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("keeps pointing at a reviewer whose third review is still running", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    yield* spawn(fake, "rev1", "t1");
+    withRuns(fake, "rev1", [runOf(1), runOf(2), runOf(3, { status: "running" })]);
+    const refused = yield* attemptSpawn(fake, "rev2", "t2").pipe(Effect.flip);
+    expect(refused.message).toContain("is still reviewing this");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("reads a reviewer without any run records as unused", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    yield* spawn(fake, "rev1", "t1");
+    setTask(fake, "root", "t1", "completed");
+    const refused = yield* attemptSpawn(fake, "rev2", "t2").pipe(Effect.flip);
+    expect(refused.message).toContain('"threadId":"rev1"');
   }).pipe(Effect.provide(env(fake)));
 });
 
