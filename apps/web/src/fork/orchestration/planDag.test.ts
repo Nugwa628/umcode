@@ -560,6 +560,48 @@ describe("layoutPlanDag grouping", () => {
     }
   });
 
+  it("runs long bypass edges and stacked parallel corridors as flat rails around a tall wave", () => {
+    const spine = Array.from({ length: 11 }, (_, i) => `s${i}`);
+    const wave = Array.from({ length: 10 }, (_, i) => `w${i}`);
+    const edges: Array<PlanEdgeView> = [];
+    for (let i = 1; i < spine.length; i += 1) {
+      if (i === 5 || i === 6) continue;
+      edges.push(makeEdge(spine[i - 1]!, spine[i]!));
+    }
+    for (const id of wave) edges.push(makeEdge("s4", id), makeEdge(id, "s6"));
+    const bypasses = [
+      ["s0", "s10"],
+      ["s0", "s9"],
+      ["s1", "s10"],
+    ] as const;
+    for (const [from, to] of bypasses) edges.push(makeEdge(from, to));
+    const ids = [...spine.filter((id) => id !== "s5"), ...wave];
+    const plan = makePlan(
+      ids.map((id, i) => makeNode(id, i)),
+      edges,
+    );
+    const rails = (layout: PlanDagLayout, edgeId: string): Array<number> => {
+      const edge = layout.edges.find((candidate) => candidate.id === edgeId)!;
+      const tokens = edge.path.trim().split(/\s+/);
+      const crosses: Array<number> = [];
+      for (let i = 0; i < tokens.length; i += 1) {
+        if (tokens[i] !== "C") continue;
+        crosses.push(Number(tokens[i + (layout.orientation === "vertical" ? 5 : 6)]));
+      }
+      return crosses.slice(0, -1);
+    };
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, ids.length);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+      for (const [from, to] of bypasses) {
+        const corridor = rails(layout, `${from}>${to}`);
+        expect(corridor.length).toBeGreaterThanOrEqual(7);
+        expect(new Set(corridor).size).toBe(1);
+      }
+    }
+  });
+
   it("lays out zero-edge nodes in a compact shelf below the connected graph", () => {
     const ids = ["root", ...Array.from({ length: 8 }, (_, i) => `m${i}`), "gate"];
     const edges = [

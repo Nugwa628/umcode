@@ -206,6 +206,7 @@ const ORDER_SWEEPS = 8;
 const TRANSPOSE_PASSES = 6;
 const ALIGN_ROUNDS = 24;
 const ALIGN_EPSILON = 0.05;
+const FLATTEN_PASSES = 3;
 
 export type PlanDagOrientation = "horizontal" | "vertical";
 
@@ -693,8 +694,62 @@ function poolAdjacentViolators(
 const alignWeight = (a: LayerItem, b: LayerItem): number =>
   a.node === null && b.node === null ? 8 : 1;
 
+/** Snaps each multi-dummy corridor into maximal flat runs inside the live slack its layer neighbors leave, so bypass wires run as rails instead of stair-stepping. */
+function flattenDummyCorridors(
+  layers: ReadonlyArray<ReadonlyArray<LayerItem>>,
+  chains: Iterable<ReadonlyArray<LayerItem>>,
+  separation: (a: LayerItem, b: LayerItem) => number,
+): void {
+  const corridors = [...chains]
+    .filter((chain) => chain.length >= 4)
+    .toSorted((a, b) => b.length - a.length);
+  const boundsOf = (item: LayerItem) => {
+    const layer = layers[item.rank]!;
+    const before = layer[item.pos - 1];
+    const after = layer[item.pos + 1];
+    return {
+      lo:
+        before === undefined ? Number.NEGATIVE_INFINITY : before.center + separation(before, item),
+      hi: after === undefined ? Number.POSITIVE_INFINITY : after.center - separation(item, after),
+    };
+  };
+  for (let pass = 0; pass < FLATTEN_PASSES; pass += 1) {
+    for (const chain of corridors) {
+      const from = chain[0]!;
+      const to = chain[chain.length - 1]!;
+      const dummies = chain.slice(1, -1);
+      let start = 0;
+      while (start < dummies.length) {
+        const first = boundsOf(dummies[start]!);
+        let runLo = first.lo;
+        let runHi = first.hi;
+        let end = start;
+        while (end + 1 < dummies.length) {
+          const next = boundsOf(dummies[end + 1]!);
+          const nextLo = Math.max(runLo, next.lo);
+          const nextHi = Math.min(runHi, next.hi);
+          if (nextLo > nextHi) break;
+          runLo = nextLo;
+          runHi = nextHi;
+          end += 1;
+        }
+        const left = start === 0 ? from : dummies[start - 1]!;
+        const right = end === dummies.length - 1 ? to : dummies[end + 1]!;
+        const anchor = (left.center + right.center) / 2;
+        const y = Math.min(runHi, Math.max(runLo, anchor));
+        for (let i = start; i <= end; i += 1) dummies[i]!.center = y;
+        start = end + 1;
+      }
+    }
+  }
+}
+
 /** Assigns cross-axis centers: each item pulls toward its weighted neighbors while keeping layer order and minimum spacing. */
-function assignCrossCenters(layers: ReadonlyArray<ReadonlyArray<LayerItem>>, crossSize: number) {
+function assignCrossCenters(
+  layers: ReadonlyArray<ReadonlyArray<LayerItem>>,
+  chains: Iterable<ReadonlyArray<LayerItem>>,
+  crossSize: number,
+) {
   const half = (item: LayerItem) => (item.node === null ? 0 : crossSize / 2);
   const separation = (a: LayerItem, b: LayerItem) =>
     half(a) +
@@ -754,6 +809,7 @@ function assignCrossCenters(layers: ReadonlyArray<ReadonlyArray<LayerItem>>, cro
     for (let r = layers.length - 1; r >= 0; r -= 1) moved = Math.max(moved, alignLayer(r));
     if (moved < ALIGN_EPSILON) break;
   }
+  flattenDummyCorridors(layers, chains, separation);
 
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
@@ -851,7 +907,9 @@ export function layoutPlanDag(
   const backEdgeRoom = maxBackDepth > 0 ? maxBackDepth + BACK_EDGE_MARGIN : 0;
 
   const hasConnected = connectedNodes.length > 0;
-  const extent = hasConnected ? assignCrossCenters(layers, crossSize) : { min: 0, max: 0 };
+  const extent = hasConnected
+    ? assignCrossCenters(layers, chains.values(), crossSize)
+    : { min: 0, max: 0 };
   const crossShift = (vertical ? PAD : PAD + backEdgeRoom) - extent.min;
   for (const layer of layers) {
     for (const item of layer) item.center = Math.round(item.center + crossShift);
