@@ -1637,6 +1637,48 @@ describe("PlanTab DAG default and v10 plan surfaces", () => {
     expect(localStorage.getItem("umcode:orch:plan-view")).toContain("tree");
   });
 
+  it("paints pending decision nodes and cards bright purple in the DAG, Tree, and decision list", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("d", { kind: "decision", status: "pending", sortKey: 1 }),
+        node("w", { status: "blocked", sortKey: 2 }),
+      ],
+      decisions: [decision("D1", { nodeId: "d" })],
+    });
+    using _stub = installStub(plan);
+    await using _screen = await mountPlan(nextThread("dag-decision-purple"));
+
+    await expect.element(page.getByRole("img", { name: "Plan dependency graph" })).toBeVisible();
+    const dagPart = (nodeId: string, part: string) =>
+      document
+        .querySelector(`[data-umcode-plan-dag-node="${nodeId}"] [${part}]`)
+        ?.getAttribute("class");
+    expect(dagPart("d", "data-umcode-plan-node-accent")).toContain("fill-purple-500");
+    expect(dagPart("d", "data-umcode-plan-node-status")).toContain("fill-purple-700");
+    expect(dagPart("w", "data-umcode-plan-node-accent")).toContain("fill-warning");
+
+    expect(
+      document
+        .querySelector('[data-umcode-plan-decision="D1"]')
+        ?.className.split(" ")
+        .includes("border-l-purple-500"),
+    ).toBe(true);
+    expect(
+      document
+        .querySelector('[data-umcode-plan-decision="D1"] [data-slot="badge"]')
+        ?.getAttribute("style"),
+    ).toContain("--color-purple-500");
+
+    await press("Tree");
+    await expect.element(page.getByRole("tree", { name: "Plan nodes" })).toBeVisible();
+    const purpleBadge = (rowKey: string) =>
+      document.querySelector(
+        `[data-umcode-plan-tree-row="${rowKey}"] [data-slot="badge"][style*="--color-purple-500"]`,
+      );
+    expect(purpleBadge("d")).not.toBeNull();
+    expect(purpleBadge("w")).toBeNull();
+  });
+
   it("opens the Plan DAG fullscreen and renders selected node details inside the fullscreen aside", async () => {
     const plan = activePlan({
       nodes: [

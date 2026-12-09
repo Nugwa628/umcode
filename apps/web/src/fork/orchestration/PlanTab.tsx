@@ -72,6 +72,7 @@ import {
   PLAN_NODE_WIDTH,
   visibleTreeRows,
 } from "./planDag";
+import { QUESTION_LABEL_STYLE, QUESTION_LEFT_BORDER_CLASS } from "./questionTone";
 import type {
   DecisionAnswerInput,
   DecisionView,
@@ -130,6 +131,13 @@ function NodeStatusBadge({ node, ready }: { node: PlanNodeView; ready: boolean }
   if (node.status === "running") {
     return (
       <Badge size="sm" variant="label" style={RUNNING_LABEL_STYLE}>
+        {label}
+      </Badge>
+    );
+  }
+  if (node.kind === "decision" && node.status === "pending") {
+    return (
+      <Badge size="sm" variant="label" style={QUESTION_LABEL_STYLE}>
         {label}
       </Badge>
     );
@@ -439,10 +447,13 @@ function PendingDecisionCard({
     <li
       data-umcode-plan-decision={decision.decisionId}
       data-umcode-decision-status="pending"
-      className="flex flex-col gap-2 rounded-md border border-l-4 border-l-warning p-2.5 text-sm"
+      className={cn(
+        "flex flex-col gap-2 rounded-md border border-l-4 p-2.5 text-sm",
+        QUESTION_LEFT_BORDER_CLASS,
+      )}
     >
       <div className="flex items-start gap-1.5">
-        <Badge size="sm" variant="warning">
+        <Badge size="sm" variant="label" style={QUESTION_LABEL_STYLE}>
           {decision.decisionId}
         </Badge>
         <div className="flex min-w-0 flex-1 flex-col gap-1">

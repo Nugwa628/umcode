@@ -18,6 +18,10 @@ export function needsOwnerInput(node: TreeNode): boolean {
 export const isWaitingOnParent = (node: TreeNode): boolean =>
   (node.openQuestion ?? null) !== null || isParentBoundInput(node);
 
+/** True when the node is blocked on a question: owner input or an answer from its parent. */
+export const isAwaitingQuestion = (node: TreeNode): boolean =>
+  needsOwnerInput(node) || isWaitingOnParent(node);
+
 /** The member holding the oldest open question aimed at `targetThreadId`. */
 export function oldestAskerOf(
   tree: ReadonlyArray<TreeNode>,

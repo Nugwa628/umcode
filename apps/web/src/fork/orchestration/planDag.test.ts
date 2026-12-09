@@ -958,11 +958,19 @@ describe("planNodeTone", () => {
     expect(ready.accent).toBe("fill-primary");
     expect(ready).not.toEqual(waiting);
     expect(planNodeTone("running", "lane", true)).toEqual(planNodeTone("running", "lane"));
-    expect(planNodeTone("pending", "decision", true).accent).toBe("fill-warning");
+    expect(planNodeTone("pending", "decision", true).accent).toBe("fill-purple-500");
   });
 
-  it("marks pending decisions amber", () => {
-    expect(planNodeTone("pending", "decision").accent).toBe("fill-warning");
+  it("marks pending decisions bright purple", () => {
+    expect(planNodeTone("pending", "decision")).toEqual({
+      card: "fill-purple-500/12 stroke-purple-500/70",
+      accent: "fill-purple-500",
+      pill: "fill-purple-500/18",
+      pillText: "fill-purple-700 dark:fill-purple-300",
+    });
+    expect(planNodeTone("pending", "decision", true)).toEqual(planNodeTone("pending", "decision"));
     expect(planNodeTone("done", "decision").accent).toBe("fill-success");
+    expect(planNodeTone("blocked", "decision").accent).toBe("fill-warning");
+    expect(planNodeTone("pending", "lane").accent).not.toBe("fill-purple-500");
   });
 });

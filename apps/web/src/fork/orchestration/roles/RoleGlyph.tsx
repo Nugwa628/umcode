@@ -87,7 +87,7 @@ const STATUS_DOT: Record<string, string> = {
   starting: "bg-info",
   working: "bg-info",
   waiting: "bg-warning",
-  input: "bg-warning",
+  input: "bg-purple-500",
   completed: "bg-success",
   failed: "bg-destructive",
 };

@@ -44,6 +44,12 @@ const TONE_WARNING: PlanNodeTone = {
   pill: "fill-warning/15",
   pillText: "fill-warning-foreground",
 };
+const TONE_QUESTION: PlanNodeTone = {
+  card: "fill-purple-500/12 stroke-purple-500/70",
+  accent: "fill-purple-500",
+  pill: "fill-purple-500/18",
+  pillText: "fill-purple-700 dark:fill-purple-300",
+};
 const TONE_READY: PlanNodeTone = {
   card: "fill-primary/10 stroke-primary/50",
   accent: "fill-primary",
@@ -63,7 +69,7 @@ export function planNodeTone(
   kind: PlanNodeKind,
   ready = false,
 ): PlanNodeTone {
-  if (kind === "decision" && status === "pending") return TONE_WARNING;
+  if (kind === "decision" && status === "pending") return TONE_QUESTION;
   switch (status) {
     case "done":
       return TONE_SUCCESS;

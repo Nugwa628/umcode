@@ -34,6 +34,8 @@ import {
 import { EmbeddedPaneChat } from "./EmbeddedPaneChat";
 import { PlanTab } from "./PlanTab";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
+import { QUESTION_ACCENT, QUESTION_BORDER_CLASS } from "./questionTone";
+import { isAwaitingQuestion } from "./questionsLogic";
 import { ROLE_TINT_COLOR, RoleGlyph, statusDotClass } from "./roles/RoleGlyph";
 import { SideChatFronts } from "./SideChatFronts";
 import { TodosHoldsTab } from "./TodosHoldsTab";
@@ -365,7 +367,12 @@ function AgentPaneCard({
   readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef, kind: "diff" | "shell") => void;
 }) {
   const paneRef = scopeThreadRef(root.environmentId, pane.threadId as ThreadId);
-  const accent = pane.role === null ? "var(--border)" : ROLE_TINT_COLOR[pane.role.tint];
+  const awaitingQuestion = isAwaitingQuestion(pane);
+  const accent = awaitingQuestion
+    ? QUESTION_ACCENT
+    : pane.role === null
+      ? "var(--border)"
+      : ROLE_TINT_COLOR[pane.role.tint];
   const attention = needsAttentionTreeNode(pane);
   const backgroundLabel = `${pane.activeBackground} background ${pane.activeBackground === 1 ? "task" : "tasks"} still running`;
   const titleOf = (threadId: string) =>
@@ -376,7 +383,7 @@ function AgentPaneCard({
       data-umcode-agent-pane={pane.threadId}
       className={cn(
         "@container flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border border-border/70 bg-background",
-        attention && "border-warning/60",
+        awaitingQuestion ? QUESTION_BORDER_CLASS : attention && "border-warning/60",
       )}
     >
       <div className="h-0.5 w-full shrink-0" style={{ background: accent }} />

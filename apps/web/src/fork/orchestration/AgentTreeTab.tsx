@@ -44,6 +44,8 @@ import { flagLabel } from "./holds";
 import { NodeGraphCanvas } from "./NodeGraphCanvas";
 import { NodeProgress } from "./NodeProgress";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
+import { QUESTION_ACCENT, QUESTION_BORDER_CLASS, QUESTION_LABEL_STYLE } from "./questionTone";
+import { isAwaitingQuestion } from "./questionsLogic";
 import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
 import {
   type AgentTreeFilter,
@@ -638,13 +640,16 @@ function AgentNodeCard({
 
   const { node } = view;
   const isRoot = node.threadId === rootThreadId;
-  const accent = isRoot
-    ? "var(--umcode-orch-accent)"
-    : node.status === "completed"
-      ? "var(--success)"
-      : node.role === null
-        ? "var(--border)"
-        : ROLE_TINT_COLOR[node.role.tint];
+  const awaitingQuestion = isAwaitingQuestion(node);
+  const accent = awaitingQuestion
+    ? QUESTION_ACCENT
+    : isRoot
+      ? "var(--umcode-orch-accent)"
+      : node.status === "completed"
+        ? "var(--success)"
+        : node.role === null
+          ? "var(--border)"
+          : ROLE_TINT_COLOR[node.role.tint];
   const active = isActiveTreeNode(node);
   const working = isWorkingTreeNode(node);
   const rel = formatRelativeTime(working ? node.startedAt : (node.endedAt ?? node.startedAt));
@@ -667,7 +672,9 @@ function AgentNodeCard({
         "absolute flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-card text-card-foreground shadow-xs/5 transition-colors hover:bg-accent/30",
         active ? "border-border" : "border-border/60",
         node.status === "completed" && "border-success/50",
-        needsAttentionTreeNode(node) && "border-warning/60",
+        awaitingQuestion
+          ? QUESTION_BORDER_CLASS
+          : needsAttentionTreeNode(node) && "border-warning/60",
       )}
       style={style}
       onClick={(event) => {
@@ -699,7 +706,12 @@ function AgentNodeCard({
           >
             {isRoot ? `Coordinator · ${node.title}` : node.title}
           </SharedTooltipTrigger>
-          <Badge size="sm" variant={STATUS_VARIANT[node.status]} data-umcode-tree-status>
+          <Badge
+            size="sm"
+            variant={awaitingQuestion ? "label" : STATUS_VARIANT[node.status]}
+            style={awaitingQuestion ? QUESTION_LABEL_STYLE : undefined}
+            data-umcode-tree-status
+          >
             {STATUS_TEXT[node.status]}
           </Badge>
         </div>

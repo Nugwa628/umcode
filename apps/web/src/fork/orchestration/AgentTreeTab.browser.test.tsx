@@ -153,6 +153,7 @@ const TODOS: ReadonlyArray<TodoItem> = [
 ];
 
 async function renderTree(overrides?: {
+  readonly tree?: ReadonlyArray<TreeNode>;
   readonly onOpenAgent?: (threadId: string) => void;
   readonly onOpenCoordinator?: () => void;
   readonly onOpenTodosTab?: () => void;
@@ -166,7 +167,7 @@ async function renderTree(overrides?: {
       <div className="flex h-[700px] w-[1100px] flex-col">
         <AgentTreeTab
           root={scopeThreadRef(ENVIRONMENT, ROOT)}
-          tree={TREE}
+          tree={overrides?.tree ?? TREE}
           todos={TODOS}
           openPaneCount={0}
           onOpenAgent={onOpenAgent}
@@ -184,6 +185,57 @@ async function renderTree(overrides?: {
 
   return { screen, onOpenAgent, onOpenCoordinator, onOpenTodosTab };
 }
+
+describe("AgentTreeTab awaiting-question styling", () => {
+  it("paints awaiting-question nodes bright purple and keeps flag-only nodes amber", async () => {
+    const asker = "asker-open-question" as ThreadId;
+    const flagged = "flagged-only" as ThreadId;
+    const { screen } = await renderTree({
+      tree: [
+        makeNode(ROOT, null, 0, { title: "Coordinator" }),
+        makeNode(LEAD_A, ROOT, 1, {
+          title: "Input Lead",
+          status: "input",
+          pendingQuestion: true,
+          pendingRequestKind: "user_input",
+        }),
+        makeNode(asker, LEAD_A, 2, {
+          title: "Open Asker",
+          status: "waiting",
+          openQuestion: {
+            questionId: "q1",
+            toThreadId: LEAD_A,
+            blocking: true,
+            createdAt: "2026-12-07T10:05:00.000Z",
+          },
+        }),
+        makeNode(flagged, ROOT, 1, {
+          title: "Flagged Only",
+          status: "working",
+          flags: [{ kind: "silent_exit" }],
+        }),
+      ],
+    });
+    await using _ = screen;
+
+    const card = (threadId: ThreadId) =>
+      screen.container.querySelector<HTMLElement>(`[data-umcode-tree-node="${threadId}"]`)!;
+    const badge = (threadId: ThreadId) =>
+      card(threadId).querySelector<HTMLElement>("[data-umcode-tree-status]")!;
+    const accentBar = (threadId: ThreadId) =>
+      card(threadId).querySelector<HTMLElement>(":scope > div")!;
+
+    for (const threadId of [LEAD_A, asker]) {
+      expect(card(threadId).className).toContain("border-purple-500/70");
+      expect(card(threadId).className).not.toContain("border-warning");
+      expect(badge(threadId).getAttribute("style")).toContain("--color-purple-500");
+      expect(accentBar(threadId).getAttribute("style")).toContain("--color-purple-500");
+    }
+    expect(card(flagged).className).toContain("border-warning/60");
+    expect(card(flagged).className).not.toContain("border-purple-500");
+    expect(accentBar(flagged).getAttribute("style")).not.toContain("--color-purple-500");
+  });
+});
 
 describe("AgentTreeTab Todo View", () => {
   it("toggles the tree-wide Todo panel grouped by agent with checklists, front badges, and closed filter", async () => {

@@ -2230,9 +2230,9 @@ describe("OrchestratorWorkspace", () => {
       );
       expect(labels).toContain("Asked Lead One · 3m");
       expect(labels).toContain("Waiting on parent");
-      expect(rail()?.querySelector("[data-umcode-waiting-on-parent]")?.className).not.toMatch(
-        /red|amber|warning|animate/,
-      );
+      const markClass = rail()?.querySelector("[data-umcode-waiting-on-parent]")?.className;
+      expect(markClass).toContain("border-purple-500/70");
+      expect(markClass).not.toMatch(/red|amber|warning|info|animate/);
       expect(strip()).toBeNull();
 
       const chip = rail()!.querySelector<HTMLElement>("[data-umcode-questions-chip]");
@@ -2242,6 +2242,9 @@ describe("OrchestratorWorkspace", () => {
         .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-early"]`))
         .not.toBeNull();
       expect(document.querySelector(`[data-umcode-agent-pane="${rootId}-late"]`)).toBeNull();
+      const earlyPane = document.querySelector(`[data-umcode-agent-pane="${rootId}-early"]`);
+      expect(earlyPane?.className).toContain("border-purple-500/70");
+      expect(earlyPane?.className).not.toContain("border-warning");
       await expect.element(page.getByRole("button", { name: /Back to grid/ })).toBeVisible();
     });
 
