@@ -49,6 +49,7 @@ import {
 } from "./client";
 import { emptyPlanView, type PlanView } from "./planWire";
 import {
+  blockingCooldowns,
   cooldownFor,
   formatRemaining,
   orderInstances,
@@ -184,6 +185,26 @@ describe("fetchModesAt", () => {
       expect(
         yield* fetchWith(respond(200, modesBody({ roles: [{ ...ROLE, glyph: "rocket-x" }] }))),
       ).toEqual(UNSUPPORTED);
+    }),
+  );
+
+  it.effect("drops a cooldown row with an unknown reason instead of the whole snapshot", () =>
+    Effect.gen(function* () {
+      const row = {
+        providerInstanceId: "antigravity",
+        model: "*",
+        reason: "usage_limit",
+        sourceThreadId: null,
+        detail: null,
+        startedAt: "2026-12-04T12:00:00.000Z",
+        until: "2026-12-04T13:00:00.000Z",
+      };
+      const result = yield* fetchWith(
+        respond(200, modesBody({ cooldowns: [{ ...row, reason: "brownout" }, row] })),
+      );
+      expect(result).toMatchObject({ _tag: "Ok" });
+      if (result._tag !== "Ok") return;
+      expect(readyModes(result.data, null).cooldowns).toEqual([row]);
     }),
   );
 
@@ -1544,6 +1565,39 @@ describe("cooldown timing", () => {
     expect(cooldownFor(list, "claude", "anything", NOW)?.model).toBe("*");
     expect(cooldownFor([cooldown("opus", at(-1))], "claude", "opus", NOW)).toBeUndefined();
     expect(cooldownFor(list, "codex", "anything", NOW)).toBeUndefined();
+  });
+
+  it("picks the longest blocking cooldown whatever the list order", () => {
+    const list = [cooldown("*", at(12)), cooldown("opus", at(40)), cooldown("sonnet", at(90))];
+    expect(blockingCooldowns(list, "claude", "opus", NOW).map((row) => row.until)).toEqual([
+      at(40),
+      at(12),
+    ]);
+    expect(cooldownFor(list, "claude", "opus", NOW)?.until).toBe(at(40));
+  });
+});
+
+describe("readyModes cooldowns", () => {
+  const COOLED = [decodeCooldown({ ...COOLDOWN, model: "*" })];
+  const response = (over: Partial<Record<keyof ModesResponse, unknown>> = {}) =>
+    JSON.parse(modesBody(over)) as ModesResponse;
+
+  it("reads a snapshot without the key as no cooldowns", () => {
+    expect(readyModes(response(), null).cooldowns).toEqual([]);
+  });
+
+  it("keeps the array identity while the list is unchanged", () => {
+    const first = readyModes(response({ cooldowns: COOLED }), null);
+    const again = readyModes(response({ cooldowns: structuredClone(COOLED) }), first);
+    expect(again.cooldowns).toBe(first.cooldowns);
+  });
+
+  it("returns a new array when a cooldown changes", () => {
+    const first = readyModes(response({ cooldowns: COOLED }), null);
+    const later = [{ ...COOLED[0]!, until: "2099-01-01T00:00:00.000Z" }];
+    const next = readyModes(response({ cooldowns: later }), first);
+    expect(next.cooldowns).not.toBe(first.cooldowns);
+    expect(next.cooldowns).toEqual(later);
   });
 });
 

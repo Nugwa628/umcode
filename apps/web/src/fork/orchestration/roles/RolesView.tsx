@@ -113,11 +113,15 @@ export function RolesView({
         model: entry.model,
         for: duration,
       }).then(settle),
-    clearCooldown: (entry: RoleChainEntry) =>
-      void clearCooldown({
-        providerInstanceId: entry.providerInstanceId,
-        model: entry.model,
-      }).then(settle),
+    clearCooldown: async (rows) => {
+      for (const row of rows) {
+        const exit = await clearCooldown({
+          providerInstanceId: row.providerInstanceId,
+          model: row.model,
+        });
+        if (!settle(exit)) return;
+      }
+    },
     saveGuidelines: async ({ slug, text, expectedRevision }): Promise<GuidelinesSaveOutcome> => {
       const result = await saveRoleGuidelinesNow({
         threadId: root.threadId,

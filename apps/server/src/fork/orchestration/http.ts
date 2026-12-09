@@ -324,6 +324,8 @@ const modesOf = Effect.fn("orchestration.http.modes")(function* () {
     concurrency: 4,
   });
   const roles = yield* loadRoles();
+  const now = DateTime.formatIso(yield* DateTime.now);
+  const cooldowns = yield* store.listCooldowns(now);
   return {
     version: ORCH_API_VERSION,
     roots: roots.map((root, index) => ({
@@ -339,6 +341,7 @@ const modesOf = Effect.fn("orchestration.http.modes")(function* () {
       roleSlug: row.roleSlug,
     })),
     roles: roles.map(roleViewOf),
+    cooldowns: cooldowns.map(cooldownView),
     truncated: rows.length > MODES_MEMBER_LIMIT,
   } satisfies ModesResponse;
 });

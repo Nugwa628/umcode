@@ -32,6 +32,7 @@ import {
   CooldownClearResponse,
   type CooldownRequest,
   CooldownResponse,
+  CooldownView,
   FlagDismissResponse,
   type ModeRequest,
   ModeResponse,
@@ -127,6 +128,7 @@ export interface ReadyModes {
   readonly members: ReadonlyMap<string, MemberEntry>;
   readonly roles: ReadonlyMap<string, RoleView>;
   readonly truncated: boolean;
+  readonly cooldowns: ReadonlyArray<CooldownView>;
   /** Bumped when a root is switched on, which can turn a cached non-member into a member. */
   readonly epoch: number;
   /** Bumped per thread named by a `members` event. */
@@ -163,7 +165,24 @@ const keepIdentity = <A extends { readonly threadId?: string; readonly slug?: st
     }),
   );
 
+const NO_COOLDOWNS: ReadonlyArray<CooldownView> = [];
+const isCooldownView = Schema.is(CooldownView);
+
+const sameCooldowns = (a: ReadonlyArray<CooldownView>, b: ReadonlyArray<CooldownView>) =>
+  a.length === b.length &&
+  a.every((row, index) => {
+    const other = b[index]!;
+    return (
+      row.providerInstanceId === other.providerInstanceId &&
+      row.model === other.model &&
+      row.until === other.until &&
+      row.reason === other.reason &&
+      row.detail === other.detail
+    );
+  });
+
 export function readyModes(response: ModesResponse, previous: ReadyModes | null): ReadyModes {
+  const cooldowns = response.cooldowns?.filter(isCooldownView) ?? NO_COOLDOWNS;
   return {
     _tag: "Ready",
     roots: keepIdentity(response.roots, (root) => root.threadId, previous?.roots, sameRoot),
@@ -175,6 +194,10 @@ export function readyModes(response: ModesResponse, previous: ReadyModes | null)
     ),
     roles: keepIdentity(response.roles, (role) => role.slug, previous?.roles, sameRole),
     truncated: response.truncated,
+    cooldowns:
+      previous !== null && sameCooldowns(previous.cooldowns, cooldowns)
+        ? previous.cooldowns
+        : cooldowns,
     epoch: previous?.epoch ?? 0,
     memberEpochs: previous?.memberEpochs ?? new Map(),
   };

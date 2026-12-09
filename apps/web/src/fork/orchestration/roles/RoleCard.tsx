@@ -32,7 +32,7 @@ import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { Switch } from "~/components/ui/switch";
 import { cn } from "~/lib/utils";
 import type { ProviderInstanceEntry } from "~/providerInstances";
-import { cooldownFor } from "../usage/limits";
+import { blockingCooldowns } from "../usage/limits";
 import type {
   CooldownDuration,
   CooldownView,
@@ -73,7 +73,7 @@ export interface RoleCardActions {
   readonly remove: (role: RoleConfigView) => Promise<boolean>;
   readonly move: (role: RoleConfigView, direction: -1 | 1) => void;
   readonly cooldown: (entry: RoleChainEntry, duration: CooldownDuration) => void;
-  readonly clearCooldown: (entry: RoleChainEntry) => void;
+  readonly clearCooldown: (rows: ReadonlyArray<CooldownView>) => void;
   readonly saveGuidelines: (input: GuidelinesSaveInput) => Promise<GuidelinesSaveOutcome>;
 }
 
@@ -264,7 +264,7 @@ function EntryIdentity({
 function RowMenu({
   entry,
   index,
-  cooling,
+  blocking,
   canEdit,
   canCool,
   onToggle,
@@ -273,7 +273,7 @@ function RowMenu({
 }: {
   readonly entry: RoleChainEntry;
   readonly index: number;
-  readonly cooling: boolean;
+  readonly blocking: ReadonlyArray<CooldownView>;
   readonly canEdit: boolean;
   readonly canCool: boolean;
   readonly onToggle: () => void;
@@ -309,9 +309,13 @@ function RowMenu({
             <MenuItem onClick={() => actions.cooldown(entry, "until_reset")}>
               Cool down until reset
             </MenuItem>
-            {cooling ? (
-              <MenuItem onClick={() => actions.clearCooldown(entry)}>Clear cooldown</MenuItem>
-            ) : null}
+            {blocking.length === 0 ? null : (
+              <MenuItem onClick={() => actions.clearCooldown(blocking)}>
+                {blocking.some((cooldown) => cooldown.model === "*")
+                  ? "Clear cooldown (all models)"
+                  : "Clear cooldown"}
+              </MenuItem>
+            )}
           </>
         ) : null}
       </MenuPopup>
@@ -548,8 +552,12 @@ export function RolePartBody(props: RolePartBodyProps) {
               (provider === undefined ||
                 !provider.models.some((model) => model.slug === entry.model));
             const state = entryState({ entry, route, cooldowns, now, missing });
-            const cooling =
-              cooldownFor(cooldowns, entry.providerInstanceId, entry.model, now) !== undefined;
+            const blocking = blockingCooldowns(
+              cooldowns,
+              entry.providerInstanceId,
+              entry.model,
+              now,
+            );
             return (
               <li
                 key={keys[index]}
@@ -599,7 +607,7 @@ export function RolePartBody(props: RolePartBodyProps) {
                 <RowMenu
                   entry={entry}
                   index={index}
-                  cooling={cooling}
+                  blocking={blocking}
                   canEdit={canEditChain}
                   canCool={props.canCool}
                   onToggle={() => void commit({ kind: "toggleEntry", entry, index })}

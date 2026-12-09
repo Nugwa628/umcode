@@ -88,12 +88,30 @@ export const MemberEntry = Schema.Struct({
 });
 export type MemberEntry = typeof MemberEntry.Type;
 
+const COOLDOWN_REASONS = ["usage_limit", "rate_limit", "capacity", "owner"] as const;
+
+export const CooldownView = Schema.Struct({
+  providerInstanceId: Schema.String,
+  model: Schema.String,
+  reason: Schema.Literals(COOLDOWN_REASONS),
+  sourceThreadId: Schema.NullOr(Schema.String),
+  detail: Schema.NullOr(Schema.String),
+  startedAt: Schema.String,
+  until: Schema.String,
+});
+export type CooldownView = typeof CooldownView.Type;
+
 export const ModesResponse = Schema.Struct({
   version: Schema.Literal(ORCHESTRATION_API_VERSION),
   roots: Schema.Array(RootEntry),
   members: Schema.Array(MemberEntry),
   roles: Schema.Array(RoleView),
   truncated: Schema.Boolean,
+  /**
+   * A server before cooldowns joined the snapshot omits it. Rows stay unknown here so a
+   * reason this bundle predates drops that row in `readyModes`, not the whole snapshot.
+   */
+  cooldowns: Schema.optionalKey(Schema.Array(Schema.Unknown)),
 });
 export type ModesResponse = typeof ModesResponse.Type;
 
@@ -420,19 +438,6 @@ export const RoleConfigView = Schema.Struct({
 
 /** A server before the delegation setting omits `canDelegate`, and the setting stays off-limits. */
 export type RoleConfigView = typeof RoleConfigView.Type;
-
-const COOLDOWN_REASONS = ["usage_limit", "rate_limit", "capacity", "owner"] as const;
-
-export const CooldownView = Schema.Struct({
-  providerInstanceId: Schema.String,
-  model: Schema.String,
-  reason: Schema.Literals(COOLDOWN_REASONS),
-  sourceThreadId: Schema.NullOr(Schema.String),
-  detail: Schema.NullOr(Schema.String),
-  startedAt: Schema.String,
-  until: Schema.String,
-});
-export type CooldownView = typeof CooldownView.Type;
 
 export const RootRoles = Schema.Struct({
   roles: Schema.Array(RoleConfigView),

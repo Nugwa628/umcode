@@ -15,8 +15,6 @@ import {
   resolveThreadHttpQuotas,
 } from "~/components/chat/ThreadDetailsUsage.logic";
 import { Badge } from "~/components/ui/badge";
-import { Button } from "~/components/ui/button";
-import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { cn } from "~/lib/utils";
 import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "~/providerInstances";
@@ -24,14 +22,8 @@ import { useEnvironmentProviders, usePrimaryEnvironment } from "~/state/environm
 import { useEnvironmentScope } from "~/state/session";
 import { cooldownClearAtom } from "../clientAtoms";
 import type { CooldownView, RootRoles } from "../wire";
-import {
-  COOLDOWN_REASON_LABEL,
-  cooldownsOf,
-  formatRemaining,
-  orderInstances,
-  usedByInstance,
-  usedByText,
-} from "./limits";
+import { CooldownChip, CooldownList } from "./CooldownList";
+import { cooldownsOf, isLive, orderInstances, usedByInstance, usedByText } from "./limits";
 
 const NO_PROVIDERS: ReadonlyArray<never> = [];
 const NO_SOURCES: UsageLimitSourceSnapshots = [];
@@ -49,45 +41,6 @@ function healthOf(entry: ProviderInstanceEntry): Health {
   if (entry.status === "warning") return { text: "Warning", variant: "warning" };
   if (entry.status === "ready") return { text: "Ready", variant: "success" };
   return { text: "Unavailable", variant: "outline" };
-}
-
-function CooldownChip({
-  cooldown,
-  now,
-  canOperate,
-  onClear,
-}: {
-  readonly cooldown: CooldownView;
-  readonly now: number;
-  readonly canOperate: boolean;
-  readonly onClear: (cooldown: CooldownView) => void;
-}) {
-  const subject = cooldown.model === "*" ? "Cooling down" : `${cooldown.model} cooling down`;
-  const automatic = cooldown.reason !== "owner";
-  return (
-    <span className="inline-flex items-center gap-1" data-umcode-cooldown={cooldown.model}>
-      <SharedTooltipTrigger
-        render={<Badge size="sm" variant={automatic ? "warning" : "secondary"} tabIndex={0} />}
-        label={
-          <span className="flex max-w-64 flex-col gap-0.5 text-xs">
-            <span>{COOLDOWN_REASON_LABEL[cooldown.reason]}</span>
-            {cooldown.detail === null ? null : <span>{cooldown.detail}</span>}
-          </span>
-        }
-      >
-        {subject} · {formatRemaining(cooldown.until, now)}
-      </SharedTooltipTrigger>
-      <Button
-        size="xs"
-        variant="ghost"
-        disabled={!canOperate}
-        aria-label={`Clear cooldown ${cooldown.model === "*" ? "" : `for ${cooldown.model} `}on ${cooldown.providerInstanceId}`}
-        onClick={() => onClear(cooldown)}
-      >
-        Clear
-      </Button>
-    </span>
-  );
 }
 
 function InstanceCard({
@@ -195,6 +148,14 @@ export function LimitsView({
     data.roles,
   );
 
+  const cardIds = new Set<string>(ordered.enabled.map(({ entry }) => entry.instanceId));
+  const names = new Map<string, string>(
+    entries.map((entry) => [entry.instanceId, entry.displayName]),
+  );
+  const others = data.cooldowns.filter(
+    (cooldown) => !cardIds.has(cooldown.providerInstanceId) && isLive(cooldown, now),
+  );
+
   const onClear = async (cooldown: CooldownView) => {
     setMessage(null);
     const exit = await clear({
@@ -234,6 +195,18 @@ export function LimitsView({
           onClear={(cooldown) => void onClear(cooldown)}
         />
       ))}
+      {others.length === 0 ? null : (
+        <section aria-label="Other cooldowns" className="flex flex-col gap-1">
+          <h3 className="font-medium text-muted-foreground text-xs">Other cooldowns</h3>
+          <CooldownList
+            cooldowns={others}
+            now={now}
+            canOperate={canOperate}
+            nameOf={(instanceId) => names.get(instanceId) ?? instanceId}
+            onClear={(cooldown) => void onClear(cooldown)}
+          />
+        </section>
+      )}
       {ordered.disabled.length === 0 ? null : (
         <div className="flex flex-col gap-1">
           <button

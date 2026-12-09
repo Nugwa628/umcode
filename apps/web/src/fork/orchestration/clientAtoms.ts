@@ -62,6 +62,7 @@ import type {
 } from "./planWire";
 import type {
   CooldownRequest,
+  CooldownView,
   FlagKind,
   ModeRequest,
   OpsSection,
@@ -102,6 +103,14 @@ const modesStreamAtom = orchestrationRuntime
 export const modesAtom = Atom.make((get): ModesState | null =>
   Option.getOrNull(AsyncResult.value(get(modesStreamAtom))),
 ).pipe(Atom.keepAlive, Atom.withLabel("fork-orchestration:modes"));
+
+const NO_COOLDOWNS: ReadonlyArray<CooldownView> = [];
+
+/** The snapshot's live cooldowns across providers; `readyModes` keeps the array identity while they are unchanged. */
+export const cooldownsAtom = Atom.make((get): ReadonlyArray<CooldownView> => {
+  const state = get(modesAtom);
+  return state?._tag === "Ready" ? state.cooldowns : NO_COOLDOWNS;
+}).pipe(Atom.keepAlive, Atom.withLabel("fork-orchestration:cooldowns"));
 
 /** One root's entry; `readyModes` keeps an unchanged entry's identity, so only a changed root re-renders. */
 export const rootEntryAtomFamily = Atom.family((threadId: string) =>

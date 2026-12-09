@@ -137,6 +137,7 @@ const ready = (rootIds: ReadonlyArray<string>): ModesState => ({
   members: new Map(),
   roles: new Map(),
   truncated: false,
+  cooldowns: [],
   epoch: 0,
   memberEpochs: new Map(),
 });

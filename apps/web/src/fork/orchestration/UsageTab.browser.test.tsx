@@ -211,6 +211,8 @@ const cooldown = (providerInstanceId: string, model: string, reason: string, min
   until: new Date(NOW + minutes * 60_000).toISOString(),
 });
 
+type CooldownRow = ReturnType<typeof cooldown>;
+
 interface Call {
   readonly method: string;
   readonly path: string;
@@ -367,7 +369,17 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
         return json(200, { version: 1, revision: saved === "" ? 0 : 9, bytes: saved.length });
       }
       if (request.method === "DELETE" && path.startsWith("/cooldowns/")) {
-        return json(200, { version: 1, deleted: true });
+        const [instanceId, model] = path
+          .slice("/cooldowns/".length)
+          .split("/")
+          .map(decodeURIComponent);
+        const kept = active.cooldowns.filter((row) => {
+          const { providerInstanceId, model: rowModel } = row as CooldownRow;
+          return providerInstanceId !== instanceId || rowModel !== model;
+        });
+        const removed = active.cooldowns.length - kept.length;
+        active.cooldowns = kept;
+        return json(200, { version: 1, deleted: removed > 0 });
       }
       if (path.startsWith("/roles/order")) return json(200, { version: 1, ok: true });
       if (request.method === "DELETE") return json(200, { version: 1, deleted: true });
@@ -476,6 +488,40 @@ describe("limits view", () => {
     expect(lastCall(stub)?.method).toBe("DELETE");
     await clickButton(/^Clear cooldown on codex$/);
     await expect.poll(() => lastCall(stub)?.path).toBe("/cooldowns/codex/*");
+  });
+
+  it("lists cooldowns of providers without a card and clears them", async () => {
+    using stub = install({
+      cooldowns: [
+        cooldown("ghost", "*", "usage_limit", 25),
+        cooldown("grok", "gpt-6.2-sol", "owner", 10),
+        cooldown("codex", "*", "rate_limit", 20),
+      ],
+    });
+    await using _mounted = await mount();
+    const other = () =>
+      document.querySelector<HTMLElement>("section[aria-label='Other cooldowns']");
+    await expect.poll(() => other()?.textContent ?? "").toContain("ghost · All models");
+    expect(other()?.textContent).toContain("Grok · gpt-6.2-sol");
+    expect(other()?.textContent).not.toContain("Codex");
+    await clickButton("Clear cooldown for All models on ghost");
+    await expect
+      .poll(() => lastCall(stub))
+      .toMatchObject({
+        method: "DELETE",
+        path: "/cooldowns/ghost/*",
+      });
+    await expect.poll(() => other()?.textContent ?? "").not.toContain("ghost");
+    expect(other()?.textContent).toContain("Grok");
+  });
+
+  it("renders no Other cooldowns section when every cooldown has a card", async () => {
+    using _stub = install({ cooldowns: [cooldown("codex", "*", "rate_limit", 20)] });
+    await using _mounted = await mount();
+    await expect
+      .element(page.getByRole("button", { name: /^Clear cooldown on codex$/ }))
+      .toBeVisible();
+    expect(document.querySelector("section[aria-label='Other cooldowns']")).toBeNull();
   });
 
   it("disables Clear without operate access", async () => {
@@ -735,6 +781,70 @@ describe("roles view", () => {
       model: "gpt-6.2-sol",
       for: "1h",
     });
+    const primary = card("Implementer").getByRole("button", {
+      name: "Actions for Primary gpt-6.2-sol",
+    });
+    await act(() => (primary.element() as HTMLElement).click());
+    await act(() =>
+      (
+        page.getByRole("menuitem", { name: "Clear cooldown", exact: true }).element() as HTMLElement
+      ).click(),
+    );
+    await expect
+      .poll(() => lastCall(stub))
+      .toMatchObject({
+        method: "DELETE",
+        path: "/cooldowns/claude/gpt-6.2-sol",
+      });
+    await expect.poll(() => implementer.textContent).not.toContain("cooling down");
+  });
+
+  it("clears a provider-wide cooldown from a fallback row with the literal * key", async () => {
+    const { stub, screen } = await openRoles({
+      cooldowns: [cooldown("codex", "*", "usage_limit", 12)],
+    });
+    using _s = stub;
+    await using _m = screen;
+    const implementer = document.querySelector<HTMLElement>("[data-umcode-role='implementer']")!;
+    await expect.poll(() => implementer.textContent).toContain("cooling down · 12m");
+    await clickButton("Actions for Fallback 1 gpt-6.2-sol");
+    await act(() =>
+      (
+        page.getByRole("menuitem", { name: "Clear cooldown (all models)" }).element() as HTMLElement
+      ).click(),
+    );
+    await expect
+      .poll(() => lastCall(stub))
+      .toMatchObject({
+        method: "DELETE",
+        path: "/cooldowns/codex/*",
+      });
+    await expect.poll(() => implementer.textContent).not.toContain("cooling down");
+  });
+
+  it("shows the longest blocking cooldown and clears every blocking row in one click", async () => {
+    const { stub, screen } = await openRoles({
+      cooldowns: [
+        cooldown("codex", "gpt-6.2-sol", "owner", 40),
+        cooldown("codex", "*", "usage_limit", 12),
+      ],
+    });
+    using _s = stub;
+    await using _m = screen;
+    const implementer = document.querySelector<HTMLElement>("[data-umcode-role='implementer']")!;
+    await expect.poll(() => implementer.textContent).toContain("cooling down · 40m");
+    await clickButton("Actions for Fallback 1 gpt-6.2-sol");
+    await act(() =>
+      (
+        page.getByRole("menuitem", { name: "Clear cooldown (all models)" }).element() as HTMLElement
+      ).click(),
+    );
+    await expect.poll(() => stub.calls.filter((call) => call.method === "DELETE").length).toBe(2);
+    expect(stub.calls.map((call) => call.path)).toEqual([
+      "/cooldowns/codex/gpt-6.2-sol",
+      "/cooldowns/codex/*",
+    ]);
+    await expect.poll(() => implementer.textContent).not.toContain("cooling down");
   });
 
   const overlaps = (a: DOMRect, b: DOMRect) =>

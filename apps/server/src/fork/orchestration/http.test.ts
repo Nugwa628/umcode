@@ -685,8 +685,18 @@ it.live("routes a role in the ops roles section, with root overrides and owner c
           target: null,
           skipped: [{ reason: "cooldown", until: cooldown.until }],
         });
-        const cleared = yield* client.del("/api/fork/orchestration/cooldowns/codex/%2A");
+        const modes = () =>
+          client.get("/api/fork/orchestration/modes").pipe(
+            Effect.flatMap((response) => response.json),
+            Effect.orDie,
+          );
+        expect(yield* modes()).toMatchObject({ cooldowns: [cooldown] });
+        const wrongKey = yield* client.del("/api/fork/orchestration/cooldowns/codex/gpt-5-mini");
+        expect(yield* wrongKey.json).toEqual({ version: 1, deleted: false });
+        expect(yield* modes()).toMatchObject({ cooldowns: [cooldown] });
+        const cleared = yield* client.del("/api/fork/orchestration/cooldowns/codex/*");
         expect(yield* cleared.json).toEqual({ version: 1, deleted: true });
+        expect(yield* modes()).toMatchObject({ cooldowns: [] });
         const again = yield* client.del("/api/fork/orchestration/cooldowns/codex/%2A");
         expect(yield* again.json).toEqual({ version: 1, deleted: false });
 

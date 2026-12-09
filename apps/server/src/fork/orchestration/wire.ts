@@ -306,6 +306,20 @@ export const ModeView = Schema.Struct({
 });
 export type ModeView = typeof ModeView.Type;
 
+const COOLDOWN_REASONS = ["usage_limit", "rate_limit", "capacity", "owner"] as const;
+export type CooldownReason = (typeof COOLDOWN_REASONS)[number];
+
+export const CooldownView = Schema.Struct({
+  providerInstanceId: Schema.String,
+  model: Schema.String,
+  reason: Schema.Literals(COOLDOWN_REASONS),
+  sourceThreadId: Schema.NullOr(Schema.String),
+  detail: Schema.NullOr(Schema.String),
+  startedAt: Schema.String,
+  until: Schema.String,
+});
+export type CooldownView = typeof CooldownView.Type;
+
 export const ModesResponse = Schema.Struct({
   version: Schema.Literal(ORCH_API_VERSION),
   roots: Schema.Array(
@@ -325,6 +339,7 @@ export const ModesResponse = Schema.Struct({
     }),
   ),
   roles: Schema.Array(RoleView),
+  cooldowns: Schema.Array(CooldownView),
   truncated: Schema.Boolean,
 });
 export type ModesResponse = typeof ModesResponse.Type;
@@ -567,20 +582,6 @@ export const RoleConfigView = Schema.Struct({
   guidelines: RoleGuidelinesState,
 });
 export type RoleConfigView = typeof RoleConfigView.Type;
-
-const COOLDOWN_REASONS = ["usage_limit", "rate_limit", "capacity", "owner"] as const;
-export type CooldownReason = (typeof COOLDOWN_REASONS)[number];
-
-export const CooldownView = Schema.Struct({
-  providerInstanceId: Schema.String,
-  model: Schema.String,
-  reason: Schema.Literals(COOLDOWN_REASONS),
-  sourceThreadId: Schema.NullOr(Schema.String),
-  detail: Schema.NullOr(Schema.String),
-  startedAt: Schema.String,
-  until: Schema.String,
-});
-export type CooldownView = typeof CooldownView.Type;
 
 export const SharedRepoGuideline = Schema.Struct({
   bytes: Schema.Int,
