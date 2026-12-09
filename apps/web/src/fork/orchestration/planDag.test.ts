@@ -523,6 +523,105 @@ describe("layoutPlanDag grouping", () => {
     }
   });
 
+  it("keeps gates level across asymmetric multi-wave chains instead of drifting wave after wave", () => {
+    const waves = 5;
+    const ids: Array<string> = ["g0"];
+    const edges: Array<PlanEdgeView> = [];
+    for (let w = 1; w <= waves; w += 1) {
+      const gate = `g${w}`;
+      const prev = `g${w - 1}`;
+      for (let b = 0; b < 2; b += 1) {
+        const chain = [`w${w}d${b}a`, `w${w}d${b}b`, `w${w}d${b}c`];
+        ids.push(...chain);
+        edges.push(makeEdge(prev, chain[0]!), makeEdge(chain[0]!, chain[1]!));
+        edges.push(makeEdge(chain[1]!, chain[2]!), makeEdge(chain[2]!, gate));
+      }
+      for (let b = 0; b < 4; b += 1) {
+        const shallow = `w${w}s${b}`;
+        ids.push(shallow);
+        edges.push(makeEdge(prev, shallow), makeEdge(shallow, gate));
+      }
+      ids.push(gate);
+    }
+    const plan = makePlan(
+      ids.map((id, i) => makeNode(id, i)),
+      edges,
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, ids.length);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+      const byId = nodesById(layout);
+      const gateCenters = Array.from({ length: waves + 1 }, (_, w) =>
+        crossCenter(byId.get(`g${w}`)!, orientation),
+      );
+      expect(Math.abs(gateCenters[waves]! - gateCenters[0]!)).toBeLessThanOrEqual(100);
+      expect(Math.max(...gateCenters) - Math.min(...gateCenters)).toBeLessThanOrEqual(100);
+    }
+  });
+
+  it("lays out zero-edge nodes in a compact shelf below the connected graph", () => {
+    const ids = ["root", ...Array.from({ length: 8 }, (_, i) => `m${i}`), "gate"];
+    const edges = [
+      ...ids.slice(1, 9).map((id) => makeEdge("root", id)),
+      ...ids.slice(1, 9).map((id) => makeEdge(id, "gate")),
+    ];
+    const loose = Array.from({ length: 6 }, (_, i) => `loose${i}`);
+    const plan = makePlan(
+      [...ids, ...loose].map((id, i) => makeNode(id, i)),
+      edges,
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, ids.length + loose.length);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+      const byId = nodesById(layout);
+      const connected = ids.map((id) => byId.get(id)!);
+      const shelf = loose.map((id) => byId.get(id)!);
+      const connectedBottom = Math.max(...connected.map((node) => node.y + node.height));
+      for (const node of shelf) expect(node.y).toBeGreaterThanOrEqual(connectedBottom);
+      expect(new Set(shelf.map((node) => node.y)).size).toBeLessThanOrEqual(2);
+      expect(new Set(shelf.map((node) => `${node.rank}:${node.order}`)).size).toBe(loose.length);
+    }
+  });
+
+  it("starts the shelf at the padding origin when every node is isolated", () => {
+    const plan = makePlan(Array.from({ length: 6 }, (_, i) => makeNode(`n${i}`, i)));
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 6);
+      expect(Math.min(...layout.nodes.map((node) => node.x))).toBe(16);
+      expect(Math.min(...layout.nodes.map((node) => node.y))).toBe(16);
+      expect(new Set(layout.nodes.map((node) => node.y)).size).toBe(2);
+    }
+  });
+
+  it("swaps adjacent nodes to remove a crossing that barycenter sweeps leave behind", () => {
+    const edgeList =
+      "u0>l0,u0>l3,u1>l1,u1>l2,u1>l5,u2>l2,u2>l3,u2>l4,u3>l2,u3>l3,u4>l2,u4>l3,u4>l5,u5>l0,u5>l3,u5>l4";
+    const pairs = edgeList.split(",").map((pair) => pair.split(">") as [string, string]);
+    const ids = ["u", "l"].flatMap((prefix) =>
+      Array.from({ length: 6 }, (_, i) => `${prefix}${i}`),
+    );
+    const plan = makePlan(
+      ids.map((id, i) => makeNode(id, i)),
+      pairs.map(([from, to]) => makeEdge(from, to)),
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      const orderOf = new Map(layout.nodes.map((node) => [node.nodeId, node.order] as const));
+      let crossings = 0;
+      for (const [i, [a, b]] of pairs.entries()) {
+        for (const [x, y] of pairs.slice(i + 1)) {
+          if ((orderOf.get(a)! - orderOf.get(x)!) * (orderOf.get(b)! - orderOf.get(y)!) < 0) {
+            crossings += 1;
+          }
+        }
+      }
+      expect(crossings).toBeLessThanOrEqual(8);
+    }
+  });
+
   it("keeps cyclic plans readable in both orientations", () => {
     const plan = makePlan(
       [

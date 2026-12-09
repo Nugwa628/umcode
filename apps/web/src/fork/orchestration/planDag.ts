@@ -202,8 +202,10 @@ const BACK_EDGE_STEP = 14;
 const BACK_EDGE_MARGIN = 12;
 const DUMMY_CLEARANCE = 12;
 const DUMMY_SPACING = 10;
-const ORDER_SWEEPS = 6;
-const ALIGN_ROUNDS = 4;
+const ORDER_SWEEPS = 8;
+const TRANSPOSE_PASSES = 6;
+const ALIGN_ROUNDS = 24;
+const ALIGN_EPSILON = 0.05;
 
 export type PlanDagOrientation = "horizontal" | "vertical";
 
@@ -604,14 +606,46 @@ function reorderLayer(layer: Array<LayerItem>, side: "ups" | "downs"): void {
   }
 }
 
+const crossingsBetween = (
+  left: ReadonlyArray<LayerItem>,
+  right: ReadonlyArray<LayerItem>,
+  leftBeforeRight: boolean,
+): number => {
+  let crossings = 0;
+  for (const a of left) {
+    for (const b of right) if (leftBeforeRight ? a.pos > b.pos : a.pos < b.pos) crossings += 1;
+  }
+  return crossings;
+};
+
+/** Swaps adjacent items whenever that strictly lowers crossings, which barycenter sweeps leave behind. */
+function transposeLayers(layers: ReadonlyArray<Array<LayerItem>>): void {
+  for (let pass = 0; pass < TRANSPOSE_PASSES; pass += 1) {
+    let improved = false;
+    for (const layer of layers) {
+      for (let idx = 0; idx + 1 < layer.length; idx += 1) {
+        const a = layer[idx]!;
+        const b = layer[idx + 1]!;
+        const kept =
+          crossingsBetween(a.ups, b.ups, true) + crossingsBetween(a.downs, b.downs, true);
+        const swapped =
+          crossingsBetween(a.ups, b.ups, false) + crossingsBetween(a.downs, b.downs, false);
+        if (swapped >= kept) continue;
+        layer[idx] = b;
+        layer[idx + 1] = a;
+        b.pos = idx;
+        a.pos = idx + 1;
+        improved = true;
+      }
+    }
+    if (!improved) break;
+  }
+}
+
 function orderLayers(layers: Array<Array<LayerItem>>): void {
   const setPositions = () => {
     for (const layer of layers) for (const [idx, item] of layer.entries()) item.pos = idx;
   };
-  const isolated = (item: LayerItem) => item.ups.length === 0 && item.downs.length === 0;
-  for (const [r, layer] of layers.entries()) {
-    layers[r] = [...layer.filter((item) => !isolated(item)), ...layer.filter(isolated)];
-  }
   setPositions();
   let best = layers.map((layer) => [...layer]);
   let bestCrossings = countCrossings(layers);
@@ -629,6 +663,7 @@ function orderLayers(layers: Array<Array<LayerItem>>): void {
   }
   for (const [r, layer] of best.entries()) layers[r] = layer;
   setPositions();
+  transposeLayers(layers);
 }
 
 /** Weighted isotonic regression (pool adjacent violators): the non-decreasing fit closest to `targets`. */
@@ -656,7 +691,7 @@ function poolAdjacentViolators(
 }
 
 const alignWeight = (a: LayerItem, b: LayerItem): number =>
-  a.node !== null && b.node !== null ? 1 : a.node === null && b.node === null ? 8 : 2;
+  a.node === null && b.node === null ? 8 : 1;
 
 /** Assigns cross-axis centers: each item pulls toward its weighted neighbors while keeping layer order and minimum spacing. */
 function assignCrossCenters(layers: ReadonlyArray<ReadonlyArray<LayerItem>>, crossSize: number) {
@@ -680,10 +715,12 @@ function assignCrossCenters(layers: ReadonlyArray<ReadonlyArray<LayerItem>>, cro
   };
   const layerOffsets = layers.map(offsetsOf);
   for (const [r, layer] of layers.entries()) {
-    for (const [idx, item] of layer.entries()) item.center = layerOffsets[r]![idx]!;
+    const offsets = layerOffsets[r]!;
+    const mid = layer.length > 0 ? (offsets[0]! + offsets[offsets.length - 1]!) / 2 : 0;
+    for (const [idx, item] of layer.entries()) item.center = offsets[idx]! - mid;
   }
 
-  const alignLayer = (r: number, side: "ups" | "downs") => {
+  const alignLayer = (r: number): number => {
     const layer = layers[r]!;
     const offsets = layerOffsets[r]!;
     const targets: Array<number> = [];
@@ -691,22 +728,31 @@ function assignCrossCenters(layers: ReadonlyArray<ReadonlyArray<LayerItem>>, cro
     for (const [idx, item] of layer.entries()) {
       let sum = 0;
       let weight = 0;
-      for (const neighbor of item[side]) {
-        const w = alignWeight(item, neighbor);
-        sum += w * neighbor.center;
-        weight += w;
+      for (const side of [item.ups, item.downs]) {
+        for (const neighbor of side) {
+          const w = alignWeight(item, neighbor);
+          sum += w * neighbor.center;
+          weight += w;
+        }
       }
       targets.push((weight > 0 ? sum / weight : item.center) - offsets[idx]!);
       weights.push(weight > 0 ? weight : 1);
     }
     const fitted = poolAdjacentViolators(targets, weights);
-    for (const [idx, item] of layer.entries()) item.center = fitted[idx]! + offsets[idx]!;
+    let moved = 0;
+    for (const [idx, item] of layer.entries()) {
+      const center = fitted[idx]! + offsets[idx]!;
+      moved = Math.max(moved, Math.abs(center - item.center));
+      item.center = center;
+    }
+    return moved;
   };
 
-  for (let round = 0; round <= ALIGN_ROUNDS; round += 1) {
-    for (let r = 1; r < layers.length; r += 1) alignLayer(r, "ups");
-    if (round === ALIGN_ROUNDS) break;
-    for (let r = layers.length - 2; r >= 0; r -= 1) alignLayer(r, "downs");
+  for (let round = 0; round < ALIGN_ROUNDS; round += 1) {
+    let moved = 0;
+    for (let r = 0; r < layers.length; r += 1) moved = Math.max(moved, alignLayer(r));
+    for (let r = layers.length - 1; r >= 0; r -= 1) moved = Math.max(moved, alignLayer(r));
+    if (moved < ALIGN_EPSILON) break;
   }
 
   let min = Number.POSITIVE_INFINITY;
@@ -754,7 +800,15 @@ export function layoutPlanDag(
     else ins.push(edge.from);
   }
 
-  const { rank, topo } = longestPathRanks(graph.sortedNodes, dagOut, dagIn);
+  const linked = new Set<PlanNodeId>();
+  for (const edge of graph.edges) {
+    linked.add(edge.from);
+    linked.add(edge.to);
+  }
+  const connectedNodes = graph.sortedNodes.filter((node) => linked.has(node.nodeId));
+  const isolatedNodes = graph.sortedNodes.filter((node) => !linked.has(node.nodeId));
+
+  const { rank, topo } = longestPathRanks(connectedNodes, dagOut, dagIn);
   tightenRanks(topo, dagOut, dagIn, rank);
   const maxRank = Math.max(0, ...rank.values());
 
@@ -765,7 +819,7 @@ export function layoutPlanDag(
     layers[r]!.push(item);
     return item;
   };
-  for (const node of graph.sortedNodes) {
+  for (const node of connectedNodes) {
     itemOf.set(node.nodeId, addItem(node, rank.get(node.nodeId) ?? 0));
   }
   const chains = new Map<string, ReadonlyArray<LayerItem>>();
@@ -796,7 +850,8 @@ export function layoutPlanDag(
     backEdges.length === 0 ? 0 : BACK_EDGE_BASE + BACK_EDGE_STEP * (backEdges.length - 1);
   const backEdgeRoom = maxBackDepth > 0 ? maxBackDepth + BACK_EDGE_MARGIN : 0;
 
-  const extent = assignCrossCenters(layers, crossSize);
+  const hasConnected = connectedNodes.length > 0;
+  const extent = hasConnected ? assignCrossCenters(layers, crossSize) : { min: 0, max: 0 };
   const crossShift = (vertical ? PAD : PAD + backEdgeRoom) - extent.min;
   for (const layer of layers) {
     for (const item of layer) item.center = Math.round(item.center + crossShift);
@@ -825,8 +880,49 @@ export function layoutPlanDag(
     }
   }
 
-  const width = vertical ? crossEnd + backEdgeRoom + PAD : PAD * 2 + primarySpan;
-  const height = vertical ? PAD * 2 + primarySpan : crossEnd + PAD;
+  const connectedWidth = !hasConnected
+    ? 0
+    : vertical
+      ? crossEnd + backEdgeRoom + PAD
+      : PAD * 2 + primarySpan;
+  const connectedHeight = !hasConnected ? 0 : vertical ? PAD * 2 + primarySpan : crossEnd + PAD;
+
+  // Zero-edge nodes wrap into rows below the graph instead of stacking in rank 0.
+  const shelfLimit = Math.max(connectedWidth - PAD, PAD + 4 * PLAN_NODE_WIDTH + 3 * CROSS_GAP);
+  const shelfTop = hasConnected ? connectedHeight - PAD + CROSS_GAP * 2 : PAD;
+  const shelfRankBase = hasConnected ? maxRank + 1 : 0;
+  let shelfRight = 0;
+  let shelfBottom = 0;
+  let shelfRow = 0;
+  let shelfCol = 0;
+  let shelfX = PAD;
+  for (const node of isolatedNodes) {
+    if (shelfCol > 0 && shelfX + PLAN_NODE_WIDTH > shelfLimit) {
+      shelfRow += 1;
+      shelfCol = 0;
+      shelfX = PAD;
+    }
+    const y = shelfTop + shelfRow * (PLAN_NODE_HEIGHT + CROSS_GAP);
+    const placed: PositionedPlanNode = {
+      nodeId: node.nodeId,
+      node,
+      rank: shelfRankBase + shelfRow,
+      order: shelfCol,
+      x: shelfX,
+      y,
+      width: PLAN_NODE_WIDTH,
+      height: PLAN_NODE_HEIGHT,
+    };
+    positionedNodes.push(placed);
+    placedById.set(placed.nodeId, placed);
+    shelfRight = Math.max(shelfRight, shelfX + PLAN_NODE_WIDTH);
+    shelfBottom = y + PLAN_NODE_HEIGHT;
+    shelfX += PLAN_NODE_WIDTH + CROSS_GAP;
+    shelfCol += 1;
+  }
+
+  const width = Math.max(connectedWidth, isolatedNodes.length > 0 ? shelfRight + PAD : 0);
+  const height = Math.max(connectedHeight, isolatedNodes.length > 0 ? shelfBottom + PAD : 0);
   const point = (primary: number, cross: number) =>
     vertical ? `${cross} ${primary}` : `${primary} ${cross}`;
 
