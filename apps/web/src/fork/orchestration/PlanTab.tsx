@@ -1084,6 +1084,13 @@ function PlanDagGraph({
                     width={PLAN_NODE_WIDTH}
                     height={PLAN_NODE_HEIGHT}
                     rx={10}
+                    className="fill-background"
+                    data-umcode-plan-node-backing
+                  />
+                  <rect
+                    width={PLAN_NODE_WIDTH}
+                    height={PLAN_NODE_HEIGHT}
+                    rx={10}
                     className={cn(tone.card, selected && "stroke-primary")}
                     strokeWidth={selected ? 2 : 1}
                   />

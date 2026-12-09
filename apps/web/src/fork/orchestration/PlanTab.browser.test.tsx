@@ -1430,6 +1430,20 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
     await expect.element(page.getByRole("img", { name: "Plan dependency graph" })).toBeVisible();
     await expect.element(page.getByText("Cycle detected; back-edges shown dashed.")).toBeVisible();
     expect(document.querySelectorAll('[data-umcode-plan-edge="back"]').length).toBeGreaterThan(0);
+    const graphChildren = [
+      ...document.querySelector('svg[aria-label="Plan dependency graph"]')!.children,
+    ];
+    const lastEdge = graphChildren.findLastIndex((el) => el.hasAttribute("data-umcode-plan-edge"));
+    const firstCard = graphChildren.findIndex((el) => el.hasAttribute("data-umcode-plan-dag-node"));
+    expect(lastEdge).toBeGreaterThan(-1);
+    expect(lastEdge).toBeLessThan(firstCard);
+    const cards = document.querySelectorAll("[data-umcode-plan-dag-node]");
+    for (const card of cards) {
+      const backing = card.querySelector("[data-umcode-plan-node-backing]");
+      expect(backing).not.toBeNull();
+      expect(getComputedStyle(backing!).fillOpacity).toBe("1");
+      expect(getComputedStyle(backing!).fill).toMatch(/^(?:rgb\(|oklch\((?![^)]*\/))/);
+    }
     expect(localStorage.getItem("umcode:orch:plan-view")).toContain("dag");
   });
 

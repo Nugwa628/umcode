@@ -194,7 +194,10 @@ const PAD = 16;
 const BACK_EDGE_BASE = 28;
 const BACK_EDGE_STEP = 14;
 const BACK_EDGE_MARGIN = 12;
-const SKIP_EDGE_CLEARANCE = 16;
+const DUMMY_CLEARANCE = 12;
+const DUMMY_SPACING = 10;
+const ORDER_SWEEPS = 6;
+const ALIGN_ROUNDS = 4;
 
 export type PlanDagOrientation = "horizontal" | "vertical";
 
@@ -419,6 +422,298 @@ function analyzePlanGraph(plan: PlanView): AnalyzedGraph {
   };
 }
 
+interface LayerItem {
+  readonly node: PlanNodeView | null;
+  readonly rank: number;
+  readonly ups: Array<LayerItem>;
+  readonly downs: Array<LayerItem>;
+  pos: number;
+  center: number;
+}
+
+function longestPathRanks(
+  sortedNodes: ReadonlyArray<PlanNodeView>,
+  dagOut: ReadonlyMap<PlanNodeId, ReadonlyArray<PlanNodeId>>,
+  dagIn: ReadonlyMap<PlanNodeId, ReadonlyArray<PlanNodeId>>,
+): { readonly rank: Map<PlanNodeId, number>; readonly topo: ReadonlyArray<PlanNodeId> } {
+  const rank = new Map<PlanNodeId, number>();
+  const remaining = new Map<PlanNodeId, number>();
+  const topo: Array<PlanNodeId> = [];
+  for (const node of sortedNodes) {
+    rank.set(node.nodeId, 0);
+    const inDegree = dagIn.get(node.nodeId)?.length ?? 0;
+    remaining.set(node.nodeId, inDegree);
+    if (inDegree === 0) topo.push(node.nodeId);
+  }
+  for (let head = 0; head < topo.length; head += 1) {
+    const id = topo[head]!;
+    const next = (rank.get(id) ?? 0) + 1;
+    for (const succ of dagOut.get(id) ?? []) {
+      if (next > (rank.get(succ) ?? 0)) rank.set(succ, next);
+      const left = (remaining.get(succ) ?? 0) - 1;
+      remaining.set(succ, left);
+      if (left === 0) topo.push(succ);
+    }
+  }
+  return { rank, topo };
+}
+
+/** Shifts upstream groups right while that shortens total edge span, never past the last rank and never detaching a node from its only prerequisite. */
+function tightenRanks(
+  topo: ReadonlyArray<PlanNodeId>,
+  dagOut: ReadonlyMap<PlanNodeId, ReadonlyArray<PlanNodeId>>,
+  dagIn: ReadonlyMap<PlanNodeId, ReadonlyArray<PlanNodeId>>,
+  rank: Map<PlanNodeId, number>,
+): void {
+  const maxRank = Math.max(0, ...rank.values());
+  const promote = (start: PlanNodeId): boolean => {
+    const moved = new Set<PlanNodeId>([start]);
+    const stack = [start];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      const next = (rank.get(id) ?? 0) + 1;
+      if (next > maxRank) return false;
+      for (const succ of dagOut.get(id) ?? []) {
+        if (rank.get(succ) === next && !moved.has(succ)) {
+          moved.add(succ);
+          stack.push(succ);
+        }
+      }
+    }
+    let spanDelta = 0;
+    for (const id of moved) {
+      const preds = dagIn.get(id) ?? [];
+      for (const pred of preds) {
+        if (moved.has(pred)) continue;
+        if (preds.length === 1) return false;
+        spanDelta += 1;
+      }
+      for (const succ of dagOut.get(id) ?? []) {
+        if (!moved.has(succ)) spanDelta -= 1;
+      }
+    }
+    if (spanDelta >= 0) return false;
+    for (const id of moved) rank.set(id, (rank.get(id) ?? 0) + 1);
+    return true;
+  };
+
+  const reverseTopo = topo.toReversed();
+  for (let pass = 0; pass < topo.length; pass += 1) {
+    let improved = false;
+    for (const id of reverseTopo) {
+      while (promote(id)) improved = true;
+    }
+    if (!improved) break;
+  }
+  const minRank = Math.min(...rank.values());
+  if (minRank > 0) for (const [id, r] of rank) rank.set(id, r - minRank);
+}
+
+function countLayerCrossings(upper: ReadonlyArray<LayerItem>, lowerSize: number): number {
+  const ends: Array<number> = [];
+  for (const item of upper) {
+    const downs = item.downs.map((down) => down.pos).toSorted((a, b) => a - b);
+    for (const pos of downs) ends.push(pos);
+  }
+  const tree = new Array<number>(lowerSize + 1).fill(0);
+  let crossings = 0;
+  for (const [seen, pos] of ends.entries()) {
+    let atOrBelow = 0;
+    for (let i = pos + 1; i > 0; i -= i & -i) atOrBelow += tree[i] ?? 0;
+    crossings += seen - atOrBelow;
+    for (let i = pos + 1; i <= lowerSize; i += i & -i) tree[i] = (tree[i] ?? 0) + 1;
+  }
+  return crossings;
+}
+
+const countCrossings = (layers: ReadonlyArray<ReadonlyArray<LayerItem>>): number => {
+  let total = 0;
+  for (let r = 0; r + 1 < layers.length; r += 1) {
+    total += countLayerCrossings(layers[r]!, layers[r + 1]!.length);
+  }
+  return total;
+};
+
+/** Barycenter reorder; items with no neighbor on the swept side join their siblings at the less cohesive end. */
+function reorderLayer(layer: Array<LayerItem>, side: "ups" | "downs"): void {
+  const other = side === "ups" ? "downs" : "ups";
+  const sorted: Array<{ readonly item: LayerItem; readonly bary: number }> = [];
+  const free: Array<LayerItem> = [];
+  const sortedBefore = new Map<LayerItem, number>();
+  for (const item of layer) {
+    const neighbors = item[side];
+    if (neighbors.length === 0) {
+      sortedBefore.set(item, sorted.length);
+      free.push(item);
+      continue;
+    }
+    let sum = 0;
+    for (const neighbor of neighbors) sum += neighbor.pos;
+    sorted.push({ item, bary: sum / neighbors.length });
+  }
+  sorted.sort((a, b) => a.bary - b.bary || a.item.pos - b.item.pos);
+  const sortedIndex = new Map(sorted.map((entry, idx) => [entry.item, idx] as const));
+  const baryGap = (idx: number) =>
+    idx <= 0 || idx >= sorted.length
+      ? Number.POSITIVE_INFINITY
+      : sorted[idx]!.bary - sorted[idx - 1]!.bary;
+
+  const insertAt = new Map<LayerItem, number>();
+  for (const item of free) {
+    let first = Number.POSITIVE_INFINITY;
+    let last = Number.NEGATIVE_INFINITY;
+    for (const shared of item[other]) {
+      for (const sibling of shared[side]) {
+        const idx = sortedIndex.get(sibling);
+        if (idx === undefined) continue;
+        first = Math.min(first, idx);
+        last = Math.max(last, idx);
+      }
+    }
+    insertAt.set(
+      item,
+      first <= last
+        ? baryGap(last + 1) > baryGap(first)
+          ? last + 1
+          : first
+        : (sortedBefore.get(item) ?? 0),
+    );
+  }
+  const freeInOrder = free.toSorted(
+    (a, b) => (insertAt.get(a) ?? 0) - (insertAt.get(b) ?? 0) || a.pos - b.pos,
+  );
+
+  const reordered: Array<LayerItem> = [];
+  let nextFree = 0;
+  for (let idx = 0; idx <= sorted.length; idx += 1) {
+    while (nextFree < freeInOrder.length && insertAt.get(freeInOrder[nextFree]!) === idx) {
+      reordered.push(freeInOrder[nextFree++]!);
+    }
+    const entry = sorted[idx];
+    if (entry !== undefined) reordered.push(entry.item);
+  }
+  for (const [idx, item] of reordered.entries()) {
+    layer[idx] = item;
+    item.pos = idx;
+  }
+}
+
+function orderLayers(layers: Array<Array<LayerItem>>): void {
+  const setPositions = () => {
+    for (const layer of layers) for (const [idx, item] of layer.entries()) item.pos = idx;
+  };
+  const isolated = (item: LayerItem) => item.ups.length === 0 && item.downs.length === 0;
+  for (const [r, layer] of layers.entries()) {
+    layers[r] = [...layer.filter((item) => !isolated(item)), ...layer.filter(isolated)];
+  }
+  setPositions();
+  let best = layers.map((layer) => [...layer]);
+  let bestCrossings = countCrossings(layers);
+  for (let sweep = 0; sweep < ORDER_SWEEPS && bestCrossings > 0; sweep += 1) {
+    if (sweep % 2 === 0) {
+      for (let r = 1; r < layers.length; r += 1) reorderLayer(layers[r]!, "ups");
+    } else {
+      for (let r = layers.length - 2; r >= 0; r -= 1) reorderLayer(layers[r]!, "downs");
+    }
+    const crossings = countCrossings(layers);
+    if (crossings < bestCrossings) {
+      bestCrossings = crossings;
+      best = layers.map((layer) => [...layer]);
+    }
+  }
+  for (const [r, layer] of best.entries()) layers[r] = layer;
+  setPositions();
+}
+
+/** Weighted isotonic regression (pool adjacent violators): the non-decreasing fit closest to `targets`. */
+function poolAdjacentViolators(
+  targets: ReadonlyArray<number>,
+  weights: ReadonlyArray<number>,
+): Array<number> {
+  const blocks: Array<{ sum: number; weight: number; count: number }> = [];
+  for (const [idx, target] of targets.entries()) {
+    const weight = weights[idx] ?? 1;
+    blocks.push({ sum: target * weight, weight, count: 1 });
+    while (blocks.length > 1) {
+      const last = blocks[blocks.length - 1]!;
+      const prev = blocks[blocks.length - 2]!;
+      if (prev.sum / prev.weight <= last.sum / last.weight) break;
+      prev.sum += last.sum;
+      prev.weight += last.weight;
+      prev.count += last.count;
+      blocks.pop();
+    }
+  }
+  return blocks.flatMap((block) =>
+    Array.from({ length: block.count }, () => block.sum / block.weight),
+  );
+}
+
+const alignWeight = (a: LayerItem, b: LayerItem): number =>
+  a.node !== null && b.node !== null ? 1 : a.node === null && b.node === null ? 8 : 2;
+
+/** Assigns cross-axis centers: each item pulls toward its weighted neighbors while keeping layer order and minimum spacing. */
+function assignCrossCenters(layers: ReadonlyArray<ReadonlyArray<LayerItem>>, crossSize: number) {
+  const half = (item: LayerItem) => (item.node === null ? 0 : crossSize / 2);
+  const separation = (a: LayerItem, b: LayerItem) =>
+    half(a) +
+    half(b) +
+    (a.node !== null && b.node !== null
+      ? CROSS_GAP
+      : a.node === null && b.node === null
+        ? DUMMY_SPACING
+        : DUMMY_CLEARANCE);
+  const offsetsOf = (layer: ReadonlyArray<LayerItem>) => {
+    const offsets: Array<number> = [];
+    let offset = 0;
+    for (const [idx, item] of layer.entries()) {
+      if (idx > 0) offset += separation(layer[idx - 1]!, item);
+      offsets.push(offset);
+    }
+    return offsets;
+  };
+  const layerOffsets = layers.map(offsetsOf);
+  for (const [r, layer] of layers.entries()) {
+    for (const [idx, item] of layer.entries()) item.center = layerOffsets[r]![idx]!;
+  }
+
+  const alignLayer = (r: number, side: "ups" | "downs") => {
+    const layer = layers[r]!;
+    const offsets = layerOffsets[r]!;
+    const targets: Array<number> = [];
+    const weights: Array<number> = [];
+    for (const [idx, item] of layer.entries()) {
+      let sum = 0;
+      let weight = 0;
+      for (const neighbor of item[side]) {
+        const w = alignWeight(item, neighbor);
+        sum += w * neighbor.center;
+        weight += w;
+      }
+      targets.push((weight > 0 ? sum / weight : item.center) - offsets[idx]!);
+      weights.push(weight > 0 ? weight : 1);
+    }
+    const fitted = poolAdjacentViolators(targets, weights);
+    for (const [idx, item] of layer.entries()) item.center = fitted[idx]! + offsets[idx]!;
+  };
+
+  for (let round = 0; round <= ALIGN_ROUNDS; round += 1) {
+    for (let r = 1; r < layers.length; r += 1) alignLayer(r, "ups");
+    if (round === ALIGN_ROUNDS) break;
+    for (let r = layers.length - 2; r >= 0; r -= 1) alignLayer(r, "downs");
+  }
+
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const layer of layers) {
+    for (const item of layer) {
+      min = Math.min(min, item.center - half(item));
+      max = Math.max(max, item.center + half(item));
+    }
+  }
+  return { min, max };
+}
+
 export function layoutPlanDag(
   plan: PlanView,
   orientation: PlanDagOrientation = "horizontal",
@@ -435,88 +730,59 @@ export function layoutPlanDag(
     };
   }
 
-  const dagOutEdges = new Map<PlanNodeId, Array<PlanNodeId>>();
-  const dagInEdges = new Map<PlanNodeId, Array<PlanNodeId>>();
-  const inDegree = new Map<PlanNodeId, number>();
-  for (const node of graph.sortedNodes) inDegree.set(node.nodeId, 0);
-
+  const dagOut = new Map<PlanNodeId, Array<PlanNodeId>>();
+  const dagIn = new Map<PlanNodeId, Array<PlanNodeId>>();
+  const forwardEdges: Array<NormalizedEdge> = [];
   const backEdges: Array<NormalizedEdge> = [];
   for (const edge of graph.edges) {
     if (graph.backEdgeKeys.has(edge.key)) {
       backEdges.push(edge);
       continue;
     }
-    const outs = dagOutEdges.get(edge.from);
-    if (outs === undefined) dagOutEdges.set(edge.from, [edge.to]);
+    forwardEdges.push(edge);
+    const outs = dagOut.get(edge.from);
+    if (outs === undefined) dagOut.set(edge.from, [edge.to]);
     else outs.push(edge.to);
-
-    const ins = dagInEdges.get(edge.to);
-    if (ins === undefined) dagInEdges.set(edge.to, [edge.from]);
+    const ins = dagIn.get(edge.to);
+    if (ins === undefined) dagIn.set(edge.to, [edge.from]);
     else ins.push(edge.from);
-
-    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
   }
 
-  const rank = new Map<PlanNodeId, number>();
-  for (const node of graph.sortedNodes) rank.set(node.nodeId, 0);
+  const { rank, topo } = longestPathRanks(graph.sortedNodes, dagOut, dagIn);
+  tightenRanks(topo, dagOut, dagIn, rank);
+  const maxRank = Math.max(0, ...rank.values());
 
-  const queue: Array<PlanNodeView> = graph.sortedNodes.filter(
-    (node) => (inDegree.get(node.nodeId) ?? 0) === 0,
-  );
-  let head = 0;
-  while (head < queue.length) {
-    const current = queue[head];
-    head += 1;
-    if (current === undefined) break;
-    const currentRank = rank.get(current.nodeId) ?? 0;
-    for (const nextId of dagOutEdges.get(current.nodeId) ?? []) {
-      const prevRank = rank.get(nextId) ?? 0;
-      if (currentRank + 1 > prevRank) rank.set(nextId, currentRank + 1);
-      const remaining = (inDegree.get(nextId) ?? 0) - 1;
-      inDegree.set(nextId, remaining);
-      if (remaining === 0) {
-        const nextNode = graph.nodeById.get(nextId);
-        if (nextNode !== undefined) queue.push(nextNode);
-      }
-    }
-  }
-
-  const maxRank = Math.max(0, ...graph.sortedNodes.map((node) => rank.get(node.nodeId) ?? 0));
-  const layers: Array<Array<PlanNodeView>> = Array.from({ length: maxRank + 1 }, () => []);
+  const layers: Array<Array<LayerItem>> = Array.from({ length: maxRank + 1 }, () => []);
+  const itemOf = new Map<PlanNodeId, LayerItem>();
+  const addItem = (node: PlanNodeView | null, r: number): LayerItem => {
+    const item: LayerItem = { node, rank: r, ups: [], downs: [], pos: 0, center: 0 };
+    layers[r]!.push(item);
+    return item;
+  };
   for (const node of graph.sortedNodes) {
-    layers[rank.get(node.nodeId) ?? 0]?.push(node);
+    itemOf.set(node.nodeId, addItem(node, rank.get(node.nodeId) ?? 0));
+  }
+  const chains = new Map<string, ReadonlyArray<LayerItem>>();
+  for (const edge of forwardEdges) {
+    const from = itemOf.get(edge.from)!;
+    const to = itemOf.get(edge.to)!;
+    const chain = [from];
+    for (let r = from.rank + 1; r < to.rank; r += 1) chain.push(addItem(null, r));
+    chain.push(to);
+    for (let i = 1; i < chain.length; i += 1) {
+      chain[i - 1]!.downs.push(chain[i]!);
+      chain[i]!.ups.push(chain[i - 1]!);
+    }
+    chains.set(edge.key, chain);
   }
 
-  const orderInLayer = new Map<PlanNodeId, number>();
-  for (const [layerIdx, layer] of layers.entries()) {
-    if (layerIdx > 0) {
-      const barycenter = new Map<PlanNodeId, number>();
-      for (const node of layer) {
-        const preds = dagInEdges.get(node.nodeId) ?? [];
-        if (preds.length === 0) {
-          barycenter.set(node.nodeId, Number.POSITIVE_INFINITY);
-        } else {
-          let sum = 0;
-          for (const pred of preds) sum += orderInLayer.get(pred) ?? 0;
-          barycenter.set(node.nodeId, sum / preds.length);
-        }
-      }
-      layer.sort((a, b) => {
-        const ba = barycenter.get(a.nodeId) ?? Number.POSITIVE_INFINITY;
-        const bb = barycenter.get(b.nodeId) ?? Number.POSITIVE_INFINITY;
-        return ba - bb || compareNodes(a, b);
-      });
-    }
-    layer.forEach((node, idx) => orderInLayer.set(node.nodeId, idx));
-  }
+  orderLayers(layers);
 
   const vertical = orientation === "vertical";
   const primarySize = vertical ? PLAN_NODE_HEIGHT : PLAN_NODE_WIDTH;
   const crossSize = vertical ? PLAN_NODE_WIDTH : PLAN_NODE_HEIGHT;
-  const layerSpan = (count: number) =>
-    count === 0 ? 0 : count * crossSize + (count - 1) * CROSS_GAP;
-  const maxCrossSpan = Math.max(0, ...layers.map((layer) => layerSpan(layer.length)));
   const primarySpan = (maxRank + 1) * primarySize + maxRank * RANK_GAP;
+  const rankStart = (r: number) => PAD + r * (primarySize + RANK_GAP);
 
   const backEdgeLane = new Map<string, number>();
   backEdges.forEach((edge, idx) => backEdgeLane.set(edge.key, idx));
@@ -524,51 +790,58 @@ export function layoutPlanDag(
     backEdges.length === 0 ? 0 : BACK_EDGE_BASE + BACK_EDGE_STEP * (backEdges.length - 1);
   const backEdgeRoom = maxBackDepth > 0 ? maxBackDepth + BACK_EDGE_MARGIN : 0;
 
+  const extent = assignCrossCenters(layers, crossSize);
+  const crossShift = (vertical ? PAD : PAD + backEdgeRoom) - extent.min;
+  for (const layer of layers) {
+    for (const item of layer) item.center = Math.round(item.center + crossShift);
+  }
+  const crossEnd = Math.ceil(extent.max + crossShift);
+
   const positionedNodes: Array<PositionedPlanNode> = [];
   const placedById = new Map<PlanNodeId, PositionedPlanNode>();
-
   for (const [r, layer] of layers.entries()) {
-    const span = layerSpan(layer.length);
-    const crossStart = (vertical ? PAD : PAD + backEdgeRoom) + (maxCrossSpan - span) / 2;
-    const primaryOffset = PAD + r * (primarySize + RANK_GAP);
-    for (const [idx, node] of layer.entries()) {
-      const crossOffset = Math.round(crossStart + idx * (crossSize + CROSS_GAP));
+    let order = 0;
+    for (const item of layer) {
+      if (item.node === null) continue;
+      const crossOffset = item.center - crossSize / 2;
       const placed: PositionedPlanNode = {
-        nodeId: node.nodeId,
-        node,
+        nodeId: item.node.nodeId,
+        node: item.node,
         rank: r,
-        order: idx,
-        x: vertical ? crossOffset : primaryOffset,
-        y: vertical ? primaryOffset : crossOffset,
+        order: order++,
+        x: vertical ? crossOffset : rankStart(r),
+        y: vertical ? rankStart(r) : crossOffset,
         width: PLAN_NODE_WIDTH,
         height: PLAN_NODE_HEIGHT,
       };
       positionedNodes.push(placed);
-      placedById.set(node.nodeId, placed);
+      placedById.set(placed.nodeId, placed);
     }
   }
 
-  let width = PAD * 2 + (vertical ? maxCrossSpan + backEdgeRoom : primarySpan);
-  let height = PAD * 2 + (vertical ? primarySpan : maxCrossSpan + backEdgeRoom);
+  const width = vertical ? crossEnd + backEdgeRoom + PAD : PAD * 2 + primarySpan;
+  const height = vertical ? PAD * 2 + primarySpan : crossEnd + PAD;
+  const point = (primary: number, cross: number) =>
+    vertical ? `${cross} ${primary}` : `${primary} ${cross}`;
 
   const positionedEdges: Array<PositionedPlanEdge> = [];
   for (const edge of graph.edges) {
     const from = placedById.get(edge.from);
     const to = placedById.get(edge.to);
     if (from === undefined || to === undefined) continue;
-    const isBackEdge = graph.backEdgeKeys.has(edge.key);
-    const id = isBackEdge ? `${edge.from}<${edge.to}` : `${edge.from}>${edge.to}`;
+    const chain = chains.get(edge.key);
 
-    if (isBackEdge) {
+    if (chain === undefined) {
       const lane = backEdgeLane.get(edge.key) ?? 0;
       const depth = BACK_EDGE_BASE + BACK_EDGE_STEP * lane;
       const isSelf = edge.from === edge.to;
+      const id = `${edge.from}<${edge.to}`;
       if (vertical) {
         const x1 = from.x + PLAN_NODE_WIDTH;
         const y1 = isSelf ? from.y + PLAN_NODE_HEIGHT * 0.7 : from.y + PLAN_NODE_HEIGHT / 2;
         const x2 = to.x + PLAN_NODE_WIDTH;
         const y2 = isSelf ? to.y + PLAN_NODE_HEIGHT * 0.3 : to.y + PLAN_NODE_HEIGHT / 2;
-        const archX = PAD + maxCrossSpan + depth;
+        const archX = crossEnd + depth;
         const path = `M ${x1} ${y1} C ${archX} ${y1} ${archX} ${y2} ${x2} ${y2}`;
         positionedEdges.push({ id, from: edge.from, to: edge.to, path, isBackEdge: true });
       } else {
@@ -583,65 +856,27 @@ export function layoutPlanDag(
       continue;
     }
 
-    if (vertical) {
-      const x1 = from.x + PLAN_NODE_WIDTH / 2;
-      const y1 = from.y + PLAN_NODE_HEIGHT;
-      const x2 = to.x + PLAN_NODE_WIDTH / 2;
-      const y2 = to.y;
-      const span = to.rank - from.rank;
-      let blockingRight = -1;
-      if (span > 1) {
-        const minX = Math.min(x1, x2);
-        const maxX = Math.max(x1, x2);
-        for (let r = from.rank + 1; r < to.rank; r += 1) {
-          for (const candidate of layers[r] ?? []) {
-            const placed = placedById.get(candidate.nodeId);
-            if (placed && placed.x <= maxX && placed.x + PLAN_NODE_WIDTH >= minX) {
-              blockingRight = Math.max(blockingRight, placed.x + PLAN_NODE_WIDTH);
-            }
-          }
-        }
-      }
-      if (blockingRight >= 0) {
-        const cx = blockingRight + SKIP_EDGE_CLEARANCE;
-        width = Math.max(width, cx + PAD);
-        const path = `M ${x1} ${y1} C ${cx} ${y1} ${cx} ${y2} ${x2} ${y2}`;
-        positionedEdges.push({ id, from: edge.from, to: edge.to, path, isBackEdge: false });
-      } else {
-        const dy = Math.max(24, (y2 - y1) / 2);
-        const path = `M ${x1} ${y1} C ${x1} ${y1 + dy} ${x2} ${y2 - dy} ${x2} ${y2}`;
-        positionedEdges.push({ id, from: edge.from, to: edge.to, path, isBackEdge: false });
-      }
-    } else {
-      const x1 = from.x + PLAN_NODE_WIDTH;
-      const y1 = from.y + PLAN_NODE_HEIGHT / 2;
-      const x2 = to.x;
-      const y2 = to.y + PLAN_NODE_HEIGHT / 2;
-      const span = to.rank - from.rank;
-      let blockingBottom = -1;
-      if (span > 1) {
-        const minY = Math.min(y1, y2);
-        const maxY = Math.max(y1, y2);
-        for (let r = from.rank + 1; r < to.rank; r += 1) {
-          for (const candidate of layers[r] ?? []) {
-            const placed = placedById.get(candidate.nodeId);
-            if (placed && placed.y <= maxY && placed.y + PLAN_NODE_HEIGHT >= minY) {
-              blockingBottom = Math.max(blockingBottom, placed.y + PLAN_NODE_HEIGHT);
-            }
-          }
-        }
-      }
-      if (blockingBottom >= 0) {
-        const cy = blockingBottom + SKIP_EDGE_CLEARANCE;
-        height = Math.max(height, cy + PAD);
-        const path = `M ${x1} ${y1} C ${x1} ${cy} ${x2} ${cy} ${x2} ${y2}`;
-        positionedEdges.push({ id, from: edge.from, to: edge.to, path, isBackEdge: false });
-      } else {
-        const dx = Math.max(24, (x2 - x1) / 2);
-        const path = `M ${x1} ${y1} C ${x1 + dx} ${y1} ${x2 - dx} ${y2} ${x2} ${y2}`;
-        positionedEdges.push({ id, from: edge.from, to: edge.to, path, isBackEdge: false });
-      }
+    // Long edges run straight through their dummy slots and bend only inside the gaps between ranks.
+    let exitPrimary = rankStart(from.rank) + primarySize;
+    let exitCross = itemOf.get(edge.from)!.center;
+    const segments = [`M ${point(exitPrimary, exitCross)}`];
+    for (const item of chain.slice(1)) {
+      const entryPrimary = rankStart(item.rank);
+      const bend = (entryPrimary - exitPrimary) / 2;
+      segments.push(
+        `C ${point(exitPrimary + bend, exitCross)} ${point(entryPrimary - bend, item.center)} ${point(entryPrimary, item.center)}`,
+      );
+      exitPrimary = entryPrimary + primarySize;
+      exitCross = item.center;
+      if (item.node === null) segments.push(`L ${point(exitPrimary, exitCross)}`);
     }
+    positionedEdges.push({
+      id: `${edge.from}>${edge.to}`,
+      from: edge.from,
+      to: edge.to,
+      path: segments.join(" "),
+      isBackEdge: false,
+    });
   }
 
   return {
