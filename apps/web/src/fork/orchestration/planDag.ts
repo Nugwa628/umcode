@@ -26,11 +26,11 @@ const TONE_SUCCESS: PlanNodeTone = {
   pill: "fill-success/15",
   pillText: "fill-success-foreground",
 };
-const TONE_INFO: PlanNodeTone = {
-  card: "fill-info/10 stroke-info/50",
-  accent: "fill-info",
-  pill: "fill-info/15",
-  pillText: "fill-info-foreground",
+const TONE_RUNNING: PlanNodeTone = {
+  card: "fill-orange-500/10 stroke-orange-500/50",
+  accent: "fill-orange-500",
+  pill: "fill-orange-500/15",
+  pillText: "fill-orange-700 dark:fill-orange-400",
 };
 const TONE_ERROR: PlanNodeTone = {
   card: "fill-destructive/10 stroke-destructive/50",
@@ -68,7 +68,7 @@ export function planNodeTone(
     case "done":
       return TONE_SUCCESS;
     case "running":
-      return TONE_INFO;
+      return TONE_RUNNING;
     case "failed":
       return TONE_ERROR;
     case "blocked":

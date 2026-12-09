@@ -24,7 +24,14 @@ import {
   RotateCcwIcon,
   XIcon,
 } from "lucide-react";
-import { type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -107,18 +114,35 @@ function writePlanViewMode(mode: PlanViewMode) {
 }
 
 const NODE_STATUS_VARIANT: Record<
-  PlanNodeStatus,
-  "secondary" | "info" | "success" | "error" | "warning"
+  Exclude<PlanNodeStatus, "running">,
+  "secondary" | "success" | "error" | "warning"
 > = {
   pending: "secondary",
-  running: "info",
   done: "success",
   failed: "error",
   blocked: "warning",
 };
 
-const statusVariant = (node: PlanNodeView, ready: boolean) =>
-  node.status === "pending" && ready ? "default" : NODE_STATUS_VARIANT[node.status];
+const RUNNING_LABEL_STYLE = { "--label": "var(--color-orange-500)" } as CSSProperties;
+
+function NodeStatusBadge({ node, ready }: { node: PlanNodeView; ready: boolean }) {
+  const label = planStatusLabel(node, ready);
+  if (node.status === "running") {
+    return (
+      <Badge size="sm" variant="label" style={RUNNING_LABEL_STYLE}>
+        {label}
+      </Badge>
+    );
+  }
+  return (
+    <Badge
+      size="sm"
+      variant={node.status === "pending" && ready ? "default" : NODE_STATUS_VARIANT[node.status]}
+    >
+      {label}
+    </Badge>
+  );
+}
 
 const NODE_KIND_LABEL: Record<PlanNodeKind, string> = {
   seam: "seam",
@@ -450,7 +474,14 @@ function PendingDecisionCard({
               <Badge
                 key={prereq.nodeId}
                 size="sm"
-                variant={prereq.status === "done" ? "success" : "warning"}
+                variant={
+                  prereq.status === "running"
+                    ? "label"
+                    : prereq.status === "done"
+                      ? "success"
+                      : "warning"
+                }
+                style={prereq.status === "running" ? RUNNING_LABEL_STYLE : undefined}
               >
                 {prereq.nodeId}: {prereq.status}
               </Badge>
@@ -1212,9 +1243,7 @@ function PlanTreeList({
                 <Badge size="sm" variant="outline">
                   {NODE_KIND_LABEL[node.kind]}
                 </Badge>
-                <Badge size="sm" variant={statusVariant(node, ready)}>
-                  {planStatusLabel(node, ready)}
-                </Badge>
+                <NodeStatusBadge node={node} ready={ready} />
                 <span className="min-w-0 truncate font-medium text-sm">{node.title}</span>
                 {node.reviewSlot ? (
                   <Badge size="sm" variant="outline" data-umcode-node-slot={node.nodeId}>
@@ -1303,9 +1332,7 @@ function NodeDetailDrawer({
             <Badge size="sm" variant="outline">
               {NODE_KIND_LABEL[node.kind]}
             </Badge>
-            <Badge size="sm" variant={statusVariant(node, ready)}>
-              {planStatusLabel(node, ready)}
-            </Badge>
+            <NodeStatusBadge node={node} ready={ready} />
             {node.reviewSlot ? (
               <Badge size="sm" variant="outline" data-umcode-drawer-slot>
                 slot {node.reviewSlot}

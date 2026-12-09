@@ -1388,6 +1388,20 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
       "Base unknown: supply an explicit baseRef",
     );
 
+    const orangeBadgeFor = (root: Element) =>
+      [...root.querySelectorAll<HTMLElement>('[data-slot="badge"]')].find(
+        (badge) => badge.textContent === "running",
+      );
+    const treeRunning = orangeBadgeFor(
+      document.querySelector('[data-umcode-plan-tree-row="lane-1"]')!,
+    );
+    const drawerRunning = orangeBadgeFor(
+      document.querySelector('[data-umcode-plan-drawer="lane-1"]')!,
+    );
+    for (const badge of [treeRunning, drawerRunning]) {
+      expect(badge?.style.getPropertyValue("--label")).toBe("var(--color-orange-500)");
+    }
+
     await clickNodeRow("lane-2");
     expect(document.querySelector("[data-umcode-drawer-base]")?.textContent).toBe(
       "Base pending: worktree still being prepared",

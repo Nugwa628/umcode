@@ -665,7 +665,13 @@ describe("planCompletion and card chips", () => {
 describe("planNodeTone", () => {
   it("colors cards by status", () => {
     expect(planNodeTone("done", "lane").card).toContain("fill-success/10");
-    expect(planNodeTone("running", "build").card).toContain("stroke-info/50");
+    expect(planNodeTone("running", "build")).toEqual({
+      card: "fill-orange-500/10 stroke-orange-500/50",
+      accent: "fill-orange-500",
+      pill: "fill-orange-500/15",
+      pillText: "fill-orange-700 dark:fill-orange-400",
+    });
+    expect(planNodeTone("running", "lane").accent).not.toBe(planNodeTone("blocked", "lane").accent);
     expect(planNodeTone("pending", "lane").accent).toContain("muted-foreground");
     expect(planNodeTone("failed", "lane").accent).toBe("fill-destructive");
     expect(planNodeTone("blocked", "lane").accent).toBe("fill-warning");
