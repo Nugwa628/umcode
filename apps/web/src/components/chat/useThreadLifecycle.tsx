@@ -17,6 +17,7 @@ import {
 } from "../ChatView.logic";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useDeadlinePassed, useNowAfter } from "../../hooks/useDeadline";
+import { useNowMinute } from "../../hooks/useNowMinute";
 import type { usePendingThreadRequests } from "./usePendingThreadRequests";
 import {
   AuthOrchestrationOperateScope,
@@ -100,6 +101,65 @@ const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
 type PendingThreadRequests = ReturnType<typeof usePendingThreadRequests>;
 type LocalDispatchState = ReturnType<typeof useLocalDispatchState>;
 
+interface StatusLineAction {
+  readonly actionLabel: string;
+  readonly actionDisabled: boolean;
+  readonly onAction: () => void;
+}
+
+// The relative times tick here, so the minute re-render stays out of ChatView.
+function SnoozedStatusLine(props: StatusLineAction & { readonly snoozedUntil: string | null }) {
+  const gt = useGT();
+  const messages = useMessages();
+  const nowMinute = useNowMinute();
+  // Same rounding as the sidebar's snoozed shelf, so both read the same hour.
+  const snoozeNow = `${nowMinute}:00.000Z`;
+  const snoozeWake =
+    props.snoozedUntil &&
+    !isIndefiniteSnooze(props.snoozedUntil) &&
+    Date.parse(props.snoozedUntil) > Date.parse(snoozeNow)
+      ? snoozeWakeLabel(props.snoozedUntil, { now: snoozeNow }, messages)
+      : null;
+  return (
+    <ThreadStatusLine
+      icon={<AlarmClockIcon />}
+      label={
+        snoozeWake
+          ? gt`Snoozed, ${{ remaining: snoozeWake }} left`
+          : gt({ context: "thread status" })`Snoozed`
+      }
+      actionLabel={props.actionLabel}
+      actionDisabled={props.actionDisabled}
+      onAction={props.onAction}
+    />
+  );
+}
+
+function SettledStatusLine(props: StatusLineAction & { readonly settledAt: string | null }) {
+  const gt = useGT();
+  const messages = useMessages();
+  const nowMinute = useNowMinute();
+  return (
+    <ThreadStatusLine
+      icon={<CheckCircle2Icon />}
+      label={
+        props.settledAt
+          ? gt`Settled ${{
+              time: formatRelativeTimeLabel(
+                props.settledAt,
+                Date.parse(`${nowMinute}:00.000Z`),
+                messages,
+              ),
+            }}`
+          : gt({ context: "thread status" })`Settled`
+      }
+      actionLabel={props.actionLabel}
+      actionDisabled={props.actionDisabled}
+      onAction={props.onAction}
+    />
+  );
+}
+
 interface ThreadLifecycleInput {
   readonly environmentId: EnvironmentId;
   readonly routeThreadKey: string;
@@ -131,7 +191,6 @@ interface ThreadLifecycleInput {
     readonly currentBranch: string;
   } | null;
   readonly gitStatusQuery: { readonly refresh: () => void };
-  readonly nowMinute: string;
   readonly composerRef: ComposerHandleRef;
   readonly composerDraftTarget: ComposerThreadTarget;
   readonly sendInFlightRef: { current: boolean };
@@ -181,7 +240,6 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     activePendingUserInput,
     localCheckoutBranchMismatch,
     gitStatusQuery,
-    nowMinute,
     composerRef,
     composerDraftTarget,
     sendInFlightRef,
@@ -658,41 +716,18 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
         messages,
       )
     : null;
-  // The relative times read the clock; nowMinute re-renders them on the minute.
-  const snoozedUntil = activeThreadShell?.snoozedUntil ?? null;
-  const settledAt = activeThreadShell?.settledAt ?? null;
-  // Same rounding as the sidebar's snoozed shelf, so both read the same hour.
-  const snoozeNow = `${nowMinute}:00.000Z`;
-  const snoozeWake =
-    snoozedUntil &&
-    !isIndefiniteSnooze(snoozedUntil) &&
-    Date.parse(snoozedUntil) > Date.parse(snoozeNow)
-      ? snoozeWakeLabel(snoozedUntil, { now: snoozeNow }, messages)
-      : null;
   const threadStatusLine = activeThreadSnoozed ? (
     limitRecoveryHoldsSnooze ? null : (
-      <ThreadStatusLine
-        icon={<AlarmClockIcon />}
-        label={
-          snoozeWake
-            ? gt`Snoozed, ${{ remaining: snoozeWake }} left`
-            : gt({ context: "thread status" })`Snoozed`
-        }
-        clockMinute={nowMinute}
+      <SnoozedStatusLine
+        snoozedUntil={activeThreadShell?.snoozedUntil ?? null}
         actionLabel={isUnsnoozing ? gt`Waking...` : gt`Wake now`}
         actionDisabled={!canTriageThread || isUnsnoozing}
         onAction={() => void handleUnsnoozeActiveThreadStable()}
       />
     )
   ) : activeThreadSettled ? (
-    <ThreadStatusLine
-      icon={<CheckCircle2Icon />}
-      label={
-        settledAt
-          ? gt`Settled ${{ time: formatRelativeTimeLabel(settledAt, undefined, messages) }}`
-          : gt({ context: "thread status" })`Settled`
-      }
-      clockMinute={nowMinute}
+    <SettledStatusLine
+      settledAt={activeThreadShell?.settledAt ?? null}
       actionLabel={isUnsettling ? gt`Un-settling...` : gt`Un-settle`}
       actionDisabled={!canTriageThread || isUnsettling}
       onAction={() => void handleUnsettleActiveThreadStable()}

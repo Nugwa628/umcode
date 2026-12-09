@@ -381,6 +381,35 @@ it.live("reads the ops tree for a root and for any member, and 404s outsiders", 
   );
 });
 
+it.live("serves a cached member without reading its thread shell", () => {
+  const fake = world();
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const shellOf = fake.shellOf.bind(fake);
+      const reads: Array<string> = [];
+      fake.shellOf = (id) => {
+        reads.push(id);
+        return shellOf(id);
+      };
+      putMember("thread-kid", {
+        rootThreadId: ROOT,
+        depth: 1,
+        kind: "subagent",
+        roleSlug: null,
+        parentThreadId: ROOT,
+      });
+      const cachedHit = yield* client.get("/api/fork/orchestration/threads/thread-kid/ops");
+      expect(cachedHit.status).toBe(200);
+      expect(reads.filter((id) => id === "thread-kid")).toEqual([]);
+      reads.length = 0;
+      expect((yield* client.get("/api/fork/orchestration/threads/thread-plain/ops")).status).toBe(
+        404,
+      );
+      expect(reads).toContain("thread-plain");
+    }),
+  );
+});
+
 const events = <E>(response: { readonly stream: Stream.Stream<Uint8Array, E> }) =>
   response.stream.pipe(
     Stream.decodeText,

@@ -2425,6 +2425,177 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   );
 });
 
+const threadScansSeekTheirIndexes = Effect.gen(function* () {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const sql = yield* SqlClient.SqlClient;
+  const now = DateTime.makeUnsafe(Date.UTC(2026, 0, 1));
+  const create = (id: string, patch: Record<string, unknown>, archived = false) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make(id);
+      yield* store.apply({
+        id: EventId.make(`event:${id}:created`),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make("project:thread-scans"),
+          title: id,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: archived ? now : null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_patch(payload_json, ${JSON.stringify(patch)})
+        WHERE thread_id = ${threadId}
+      `;
+    });
+  const autoResume = (resetAt: string) => ({ limitRecovery: { autoResume: true, resetAt } });
+  yield* create("thread:wake-reset", autoResume("2030-01-01T00:00:00.000Z"));
+  yield* create("thread:wake-snooze", {
+    ...autoResume("2025-01-01T00:00:00.000Z"),
+    snoozedUntil: "2029-06-01T00:00:00.000Z",
+  });
+  yield* create("thread:manual", {
+    limitRecovery: { autoResume: false, resetAt: "2026-02-01T00:00:00.000Z" },
+    snoozedUntil: "2026-02-01T00:00:00.000Z",
+    worktreePath: "/worktrees/manual",
+  });
+  yield* create("thread:settled", {
+    settledAt: "2025-12-01T00:00:00.000Z",
+    worktreePath: "/worktrees/settled",
+  });
+  yield* create("thread:settled-override", { settledOverride: "settled" });
+  yield* create("thread:archived", { worktreePath: "/worktrees/archived" }, true);
+  yield* create("thread:deleted", autoResume("2026-01-02T00:00:00.000Z"));
+  yield* sql`
+    UPDATE orchestration_v2_projection_threads SET deleted_at = ${DateTime.formatIso(now)}
+    WHERE thread_id = 'thread:deleted'
+  `;
+
+  const trace = traceSqlStatements();
+  const traced = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(Effect.withTracer(trace.tracer));
+  assert.strictEqual(yield* traced(store.getLimitRecoveryWakeAt(now)), Date.UTC(2029, 5, 1));
+  const wakeQuery = trace.statements.at(-1);
+  assert.deepEqual(
+    (yield* traced(store.getPullRequestSnapshot({ unsettledOnly: true }))).threads
+      .map((thread) => thread.id)
+      .toSorted(),
+    ["thread:manual", "thread:wake-reset", "thread:wake-snooze"],
+  );
+  const pullRequestQuery = trace.statements.find((statement) =>
+    statement.includes("$.settledOverride"),
+  );
+  assert.deepEqual(yield* traced(store.getThreadWorktreePaths()), [
+    { threadId: ThreadId.make("thread:manual"), worktreePath: "/worktrees/manual" },
+    { threadId: ThreadId.make("thread:settled"), worktreePath: "/worktrees/settled" },
+  ]);
+  const worktreeQuery = trace.statements.at(-1);
+
+  yield* traced(store.getThreadWorktreePaths({ includeArchived: true }));
+  const archivedWorktreeQuery = trace.statements.at(-1);
+
+  // A json_extract call in the program means the filter re-parses payloads instead of reading the index.
+  const assertReadsIndex = Effect.fn("assertReadsIndex")(function* (
+    statement: string | undefined,
+    index: string,
+    access: "SEARCH" | "SCAN",
+  ) {
+    assert.isDefined(statement);
+    const plan = yield* queryPlan(statement);
+    assert.isTrue(
+      plan.some((detail) => detail.startsWith(access) && detail.includes(`USING INDEX ${index}`)),
+      plan.join("\n"),
+    );
+    const program = yield* sql.unsafe<{ readonly opcode: string; readonly p4: unknown }>(
+      `EXPLAIN ${statement}`,
+    );
+    assert.isFalse(
+      program.some((row) => row.opcode === "Function" && String(row.p4).includes("json_extract")),
+    );
+  });
+  yield* assertReadsIndex(
+    wakeQuery,
+    "orchestration_v2_projection_threads_limit_wake_idx",
+    "SEARCH",
+  );
+  // No index leads with the settled fields; the filter reads them from the active shell index.
+  yield* assertReadsIndex(
+    pullRequestQuery,
+    "orchestration_v2_projection_threads_active_shell_idx",
+    "SCAN",
+  );
+  for (const query of [worktreeQuery, archivedWorktreeQuery]) {
+    yield* assertReadsIndex(
+      query,
+      "orchestration_v2_projection_threads_worktree_path_idx",
+      "SEARCH",
+    );
+  }
+});
+
+const turnStartHistoryReadsSeekRequestedRows = Effect.gen(function* () {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const threadId = ThreadId.make("thread:turn-start-plans");
+  const trace = traceSqlStatements();
+  yield* store
+    .getTurnStartHistory(threadId, [RunId.make("run:a")], {
+      turnItemIds: ["item:a"],
+      runless: true,
+    })
+    .pipe(Effect.withTracer(trace.tracer));
+  const historyQuery = trace.statements.at(-1);
+  yield* store
+    .getFreshRunPrompts(threadId, [
+      { id: RunId.make("run:fresh"), userMessageId: MessageId.make("message:fresh") },
+    ])
+    .pipe(Effect.withTracer(trace.tracer));
+  const promptsQuery = trace.statements.at(-1);
+  const historyPlan = yield* queryPlan(historyQuery);
+  assert.include(
+    historyPlan[0],
+    "SEARCH orchestration_v2_projection_turn_items USING INDEX sqlite_autoindex_orchestration_v2_projection_turn_items_1 (turn_item_id=?)",
+  );
+  const promptsPlan = yield* queryPlan(promptsQuery);
+  for (const index of [
+    "orchestration_v2_projection_turn_items_thread_run_idx (thread_id=? AND run_id=?)",
+    "orchestration_v2_projection_turn_items_message_ordinal_idx (thread_id=? AND <expr>=?)",
+  ]) {
+    assert.isTrue(
+      promptsPlan.some((detail) => detail.includes(`SEARCH`) && detail.includes(index)),
+      promptsPlan.join("\n"),
+    );
+  }
+  for (const plan of [historyPlan, promptsPlan]) {
+    assert.isFalse(
+      plan.some((detail) => /^SCAN orchestration_v2_projection_turn_items\b/.test(detail)),
+      plan.join("\n"),
+    );
+    assert.isFalse(
+      plan.some((detail) => detail.includes("thread_ordinal_idx")),
+      plan.join("\n"),
+    );
+  }
+});
+
 const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const sql = yield* SqlClient.SqlClient;
@@ -4360,6 +4531,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
   it.effect(
     "worktree path and title lookups skip deleted threads, and can include archived ones",
     () => threadWorktreePathsIncludeArchivedOnRequest,
+  );
+  it.effect(
+    "live-thread scans read limit wakes, unsettled threads and worktrees from their indexes",
+    () => threadScansSeekTheirIndexes.pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+  it.effect(
+    "turn-start history reads seek only the requested runs, items and prompts",
+    () => turnStartHistoryReadsSeekRequestedRows,
   );
 
   it.effect(

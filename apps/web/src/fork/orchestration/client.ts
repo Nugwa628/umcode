@@ -1,6 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -26,6 +27,7 @@ import {
   type SetPlanReviewRequest,
   SetPlanReviewResponse,
 } from "./planWire";
+import { sameTreeNode } from "./tree";
 import {
   type MemberEntry,
   MemberResponse,
@@ -465,7 +467,51 @@ export const BURN_SECTIONS: ReadonlyArray<OpsSection> = [...CORE_SECTIONS, "burn
 const sectionsUrl = (url: string, sections: ReadonlyArray<OpsSection>) =>
   `${url}${url.includes("?") ? "&" : "?"}sections=${sections.join(",")}`;
 
-/** The sections a partial read named, laid over the snapshot already held. */
+const keepSection = <A>(held: A, next: A): A => (Equal.equals(held, next) ? held : next);
+
+const keepTree = (held: OpsResponse["tree"], next: OpsResponse["tree"]): OpsResponse["tree"] => {
+  const heldById = new Map(held.map((node) => [node.threadId, node]));
+  const nodes = next.map((node) => {
+    const old = heldById.get(node.threadId);
+    return old !== undefined && sameTreeNode(old, node) ? old : node;
+  });
+  return nodes.length === held.length && nodes.every((node, index) => node === held[index])
+    ? held
+    : nodes;
+};
+
+const OPS_SECTION_KEYS = [
+  "mode",
+  "promotion",
+  "summary",
+  "roles",
+  "burn",
+  "todos",
+  "undelivered",
+  "holds",
+  "flags",
+  "achat",
+  "plan",
+] as const satisfies ReadonlyArray<keyof OpsResponse>;
+
+/** `next` with every section and tree node that equals the held one swapped for it; `held` itself when nothing differs. */
+const keepOps = (held: OpsResponse, next: OpsResponse): OpsResponse => {
+  const kept: Record<string, unknown> = {
+    version: next.version,
+    tree: keepTree(held.tree, next.tree),
+  };
+  for (const key of OPS_SECTION_KEYS) {
+    if (next[key] !== undefined) kept[key] = keepSection(held[key], next[key]);
+  }
+  const settled = kept as OpsResponse;
+  const unchanged =
+    settled.version === held.version &&
+    settled.tree === held.tree &&
+    OPS_SECTION_KEYS.every((key) => settled[key] === held[key]);
+  return unchanged ? held : settled;
+};
+
+/** The sections a partial read named, laid over the snapshot already held; unchanged sections and tree nodes keep their identity. */
 export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): OpsResponse => {
   const roles = partial.roles ?? current.roles;
   const burn = partial.burn ?? current.burn;
@@ -476,7 +522,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
   const achat = partial.achat === undefined ? current.achat : partial.achat;
   const plan = partial.plan === undefined ? current.plan : partial.plan;
   const promotion = partial.promotion ?? current.promotion;
-  return {
+  return keepOps(current, {
     version: current.version,
     mode: partial.mode ?? current.mode,
     ...(promotion === undefined ? {} : { promotion }),
@@ -490,7 +536,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
     ...(flags === undefined ? {} : { flags }),
     ...(achat === undefined ? {} : { achat }),
     ...(plan === undefined ? {} : { plan }),
-  };
+  });
 };
 
 /** One shown thread's ops snapshot; an announced change reads only the wanted sections it names. */
@@ -507,6 +553,11 @@ export const opsStreamAt = (
       const load = Effect.fn("orchestration.ops.load")(function* () {
         const result = yield* readWithRetry(fetchOpsAt(snapshotUrl), timing.read);
         if (result._tag === "Failed") return last;
+        if (last?._tag === "Ok" && result._tag === "Ok") {
+          const data = keepOps(last.data, result.data);
+          if (data === last.data) return null;
+          return (last = { _tag: "Ok", data });
+        }
         return (last = result);
       });
       const loadSections = Effect.fn("orchestration.ops.loadSections")(function* (
@@ -520,7 +571,9 @@ export const opsStreamAt = (
         );
         if (result._tag === "Failed") return last;
         if (result._tag !== "Ok") return (last = result);
-        return (last = { _tag: "Ok", data: mergeOps(held.data, result.data) });
+        const data = mergeOps(held.data, result.data);
+        if (data === held.data) return null;
+        return (last = { _tag: "Ok", data });
       });
       const events = coalesceDirtyOps(eventsAt(urls.events, OpsEvent), wanted).pipe(
         Stream.mapEffect((dirty) => (dirty.reload ? load() : loadSections(dirty.sections))),
@@ -530,7 +583,9 @@ export const opsStreamAt = (
         load().pipe(
           Effect.map((first) =>
             first === null
-              ? Stream.fail(new Disconnected())
+              ? last === null
+                ? Stream.fail(new Disconnected())
+                : events
               : first._tag === "Ok"
                 ? Stream.concat(Stream.make(first), events)
                 : Stream.make(first),

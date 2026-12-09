@@ -3,10 +3,13 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 
 import * as McpToolAccessTestkit from "../../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import { turnsUsage } from "../../workflows/driver.ts";
+import * as Bus from "../bus.ts";
 import { resetLiveRolesForTests, setProviders } from "../roles/cache.ts";
 import { layerMemory, OrchStore } from "../store.ts";
 import { fakeProvider } from "../testkit.ts";
@@ -15,6 +18,7 @@ import {
   burnRetainedForTests,
   invalidateThreadBurn,
   noteBurnEvent,
+  publishBurn,
   resetBurnForTests,
   threadBurn,
   threadBurnOf,
@@ -334,3 +338,80 @@ it.effect(
       }).pipe(Effect.provide(live));
     }),
 );
+
+const publishedOps = (publish: Effect.Effect<void>, count: number) =>
+  Effect.gen(function* () {
+    const feed = yield* Bus.subscribe;
+    const collected = yield* Effect.forkChild(Stream.runCollect(Stream.take(feed, count)), {
+      startImmediately: true,
+    });
+    yield* publish;
+    Bus.publish({ type: "roles" });
+    return [...(yield* Fiber.join(collected))];
+  }).pipe(Effect.scoped);
+
+it.effect("marks the tree only for roots whose token totals moved", () => {
+  const live = Layer.mock(ThreadManagementService.ThreadManagementService)({
+    getThreadShell: (id) =>
+      Effect.succeed({
+        ...McpToolAccessTestkit.liveThreadShell(id),
+        modelSelection: SHELL,
+      } as never),
+    getThreadRecords: () => Effect.succeed(records([done("t1", null, 100)]) as never),
+  });
+  const event = (threadId: string, payload: object) =>
+    ({ type: "provider-turn.updated", threadId, payload }) as never;
+  return Effect.gen(function* () {
+    resetBurnForTests();
+    yield* threadBurn("moved");
+    yield* threadBurn("steady");
+    noteBurnEvent(event("moved", done("t1", null, 150)), "root-moved");
+    noteBurnEvent(event("steady", done("t1", null, 100)), "root-steady");
+    expect(yield* publishedOps(publishBurn, 2)).toEqual([
+      { type: "ops", rootThreadId: "root-moved", sections: ["burn", "tree"] },
+      { type: "ops", rootThreadId: "root-steady", sections: ["burn"] },
+    ]);
+    noteBurnEvent(event("moved", done("t1", null, 150)), "root-moved");
+    expect(yield* publishedOps(publishBurn, 1)).toEqual([
+      { type: "ops", rootThreadId: "root-moved", sections: ["burn"] },
+    ]);
+  }).pipe(Effect.provide(live));
+});
+
+it.effect("publishes nothing when no root is dirty", () =>
+  Effect.gen(function* () {
+    resetBurnForTests();
+    expect(yield* publishedOps(publishBurn, 1)).toEqual([{ type: "roles" }]);
+  }),
+);
+
+it.effect("reads a cached thread burn without a span or a record read", () => {
+  const reads: Array<string> = [];
+  const live = Layer.mock(ThreadManagementService.ThreadManagementService)({
+    getThreadShell: (id) =>
+      Effect.succeed({
+        ...McpToolAccessTestkit.liveThreadShell(id),
+        modelSelection: SHELL,
+      } as never),
+    getThreadRecords: (id) => {
+      reads.push(id);
+      return Effect.succeed(records([done("t1", null, 100)]) as never);
+    },
+  });
+  const names: Array<string> = [];
+  const tracer = Tracer.make({
+    span: (options) => {
+      names.push(options.name);
+      return new Tracer.NativeSpan(options);
+    },
+  });
+  return Effect.gen(function* () {
+    resetBurnForTests();
+    yield* threadBurn("thread");
+    expect(names).toContain("OrchBurn.read");
+    names.length = 0;
+    expect((yield* threadBurn("thread")).tokens).toBe(100);
+    expect(names).toEqual([]);
+    expect(reads).toEqual(["thread"]);
+  }).pipe(Effect.provide(live), Effect.withTracer(tracer));
+});

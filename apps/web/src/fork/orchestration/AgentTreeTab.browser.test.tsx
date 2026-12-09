@@ -16,10 +16,45 @@ const LEAD_A = "lead-alpha" as ThreadId;
 const LEAD_B = "lead-beta" as ThreadId;
 const WORKER_DONE = "worker-done" as ThreadId;
 
+const renders = vi.hoisted(() => ({ tab: 0, cards: [] as Array<string> }));
+
 vi.mock("~/state/session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/session")>()),
-  useEnvironmentScope: () => true,
+  // AgentTreeTab is the only caller in this file, so each call is one invocation of its body.
+  useEnvironmentScope: () => {
+    renders.tab += 1;
+    return true;
+  },
 }));
+
+// A card whose body re-runs re-creates at least one of these elements, so their renders mark which cards re-rendered.
+vi.mock("./QuestionMarks", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./QuestionMarks")>();
+  return {
+    ...original,
+    WaitingOnParentMark: (props: Parameters<typeof original.WaitingOnParentMark>[0]) => {
+      renders.cards.push(props.node.threadId);
+      return original.WaitingOnParentMark(props);
+    },
+    QuestionsFromChildrenChip: (
+      props: Parameters<typeof original.QuestionsFromChildrenChip>[0],
+    ) => {
+      renders.cards.push(props.node.threadId);
+      return original.QuestionsFromChildrenChip(props);
+    },
+  };
+});
+
+vi.mock("./AgentTreeTodosPanel", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./AgentTreeTodosPanel")>();
+  return {
+    ...original,
+    AgentNodeTodosPopover: (props: Parameters<typeof original.AgentNodeTodosPopover>[0]) => {
+      renders.cards.push(props.node.threadId);
+      return <original.AgentNodeTodosPopover {...props} />;
+    },
+  };
+});
 
 vi.mock("~/state/use-atom-command", async (importOriginal) => {
   const original = await importOriginal<typeof import("~/state/use-atom-command")>();
@@ -441,5 +476,65 @@ describe("AgentTreeTab Todo View", () => {
     } finally {
       window.removeEventListener("keydown", onKeyDown);
     }
+  });
+});
+
+describe("AgentTreeTab render isolation", () => {
+  const NODE_COUNT = 200;
+  const ids = Array.from({ length: NODE_COUNT - 1 }, (_, index) => `worker-${index}` as ThreadId);
+  const bigTree: ReadonlyArray<TreeNode> = [
+    makeNode(ROOT, null, 0, { title: "Coordinator" }),
+    ...ids.map((id) => makeNode(id, ROOT, 1)),
+  ];
+  const props = {
+    root: scopeThreadRef(ENVIRONMENT, ROOT),
+    todos: TODOS,
+    openPaneCount: 0,
+    onOpenAgent: vi.fn(),
+    onOpenCoordinator: vi.fn(),
+    onAddSplit: vi.fn(),
+    onOpenPanes: vi.fn(),
+    onOpenScripts: vi.fn(),
+    onOpenTodosTab: vi.fn(),
+    onFocusAsker: vi.fn(),
+    onRefreshOps: vi.fn(),
+  };
+  const view = (tree: ReadonlyArray<TreeNode>) => (
+    <SharedTooltipProvider>
+      <div className="flex h-[700px] w-[1100px] flex-col">
+        <AgentTreeTab {...props} tree={tree} />
+      </div>
+    </SharedTooltipProvider>
+  );
+
+  it("renders one card and one tab body when one of 200 nodes changes", async () => {
+    renders.tab = 0;
+    renders.cards.length = 0;
+    const screen = await render(view(bigTree));
+    await using _ = screen;
+    expect(new Set(renders.cards).size).toBe(NODE_COUNT);
+    expect(renders.tab).toBe(1);
+
+    const changed = ids[120] as ThreadId;
+    const nextTree = bigTree.map((node) =>
+      node.threadId === changed ? { ...node, tokens: { total: 9_000, unknown: false } } : node,
+    );
+    renders.tab = 0;
+    renders.cards.length = 0;
+    await screen.rerender(view(nextTree));
+
+    expect([...new Set(renders.cards)]).toEqual([changed]);
+    expect(renders.tab).toBe(1);
+  });
+
+  it("renders no card when the tree is a new array of the same nodes", async () => {
+    const screen = await render(view(bigTree));
+    await using _ = screen;
+    renders.tab = 0;
+    renders.cards.length = 0;
+    await screen.rerender(view([...bigTree]));
+
+    expect(renders.cards).toEqual([]);
+    expect(renders.tab).toBe(1);
   });
 });

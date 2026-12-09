@@ -38,7 +38,7 @@ vi.mock(import("../../state/entities"), async (importOriginal) => ({
   useChildThreadInputs: (() => state.childThreadInputs) as never,
 }));
 
-import { render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { useThreadLifecycle } from "./useThreadLifecycle";
 
@@ -109,7 +109,9 @@ function RestoreBranchHarness(props: {
   readonly focusComposer: () => void;
   readonly shell?: EnvironmentThreadShell;
   readonly onShortcuts?: (shortcuts: Shortcuts) => void;
+  readonly onRender?: () => void;
 }) {
+  props.onRender?.();
   const lifecycle = useThreadLifecycle({
     ...props.thread,
     environmentId,
@@ -129,7 +131,6 @@ function RestoreBranchHarness(props: {
     activePendingApproval: null as never,
     activePendingUserInput: null as never,
     gitStatusQuery: { refresh: props.refreshGitStatus },
-    nowMinute: "",
     composerRef: { current: { focusAtEnd: props.focusComposer } } as never,
     composerDraftTarget: { kind: "thread", ref: props.thread.activeThreadRef } as never,
     sendInFlightRef: { current: false },
@@ -144,6 +145,7 @@ function RestoreBranchHarness(props: {
   props.onShortcuts?.(lifecycle.shortcuts);
   return (
     <>
+      {lifecycle.threadStatusLine}
       {lifecycle.childInputNow?.description}
       {lifecycle.childInputNow?.actions}
       {lifecycle.workNow?.actions}
@@ -359,4 +361,36 @@ it("leaves settle, pin, and regenerate-title shortcuts alone while a menu is ope
   expect(settleThread).not.toHaveBeenCalled();
   expect(pinThread).not.toHaveBeenCalled();
   expect(atomCommand).not.toHaveBeenCalled();
+});
+
+it("ticks the settled age in its status line without re-rendering the lifecycle hook", async () => {
+  setup();
+  using _timers = fakeTimers({ now: Date.parse("2026-12-09T10:00:30.000Z") });
+  const thread = threadInput("thread:a", "main");
+  let renders = 0;
+  await using _screen = await render(
+    <RestoreBranchHarness
+      thread={thread}
+      currentRouteThreadKeyRef={{ current: thread.routeThreadKey }}
+      refreshGitStatus={() => undefined}
+      focusComposer={() => undefined}
+      shell={
+        {
+          id: thread.activeThreadId,
+          environmentId,
+          settledOverride: "settled",
+          settledAt: "2026-12-09T10:00:00.000Z",
+        } as EnvironmentThreadShell
+      }
+      onRender={() => void (renders += 1)}
+    />,
+  );
+  const statusLine = () => document.querySelector("[data-chat-thread-status-line]")?.textContent;
+  const before = { renders, label: statusLine() };
+  expect(before.label).toContain("Settled");
+
+  await act(() => vi.advanceTimersByTime(3 * 60_000));
+
+  expect(statusLine()).not.toBe(before.label);
+  expect(renders).toBe(before.renders);
 });

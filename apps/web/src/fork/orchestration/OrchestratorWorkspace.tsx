@@ -78,10 +78,14 @@ import { OpsStage } from "./OpsStage";
 import { OrchestrationAccent } from "./OrchestrationAccent";
 import { needsOwnerInput } from "./questionsLogic";
 import { formatTokens } from "./tree";
-import type { Mode } from "./wire";
+import type { Mode, OpsResponse } from "./wire";
 import { WorkspaceDiffDrawer, WorkspaceTerminalDrawer } from "./WorkspaceDrawers";
 
 const SPLITTER_STEP = 0.05;
+
+// Module-level fallbacks keep `tree` and `openFlags` identity-stable, so the compiler can cache what derives from them.
+const NO_TREE: OpsResponse["tree"] = [];
+const NO_FLAGS: NonNullable<OpsResponse["flags"]> = [];
 
 const NEXT_ORIENTATION: Record<DeckOrientationMode, DeckOrientationMode> = {
   auto: "horizontal",
@@ -103,6 +107,25 @@ const inRange = (value: number, range: { readonly min: number; readonly max: num
   Number.isInteger(value) && value >= range.min && value <= range.max;
 
 const minutesOf = (mode: Mode) => Math.round(mode.quietAfterMs / 60_000);
+
+/** The sort runs once per tree, prefs or focus change; the workspace body re-runs on every resize and tick. */
+function useDeckSelection(
+  tree: OpsResponse["tree"],
+  root: ScopedThreadRef,
+  prefs: DeckPrefs,
+  focusedPaneId: string | null,
+) {
+  const focusedShell = useQuietThreadShell(
+    focusedPaneId === null ? null : scopeThreadRef(root.environmentId, focusedPaneId as ThreadId),
+  );
+  const deckTree = withUntrackedMembers(
+    tree,
+    root.threadId,
+    [focusedPaneId, ...prefs.pinnedIds],
+    (threadId) => (threadId === focusedPaneId ? focusedShell?.title : undefined) ?? "Agent",
+  );
+  return selectDeckPanes(deckTree, root.threadId, prefs, focusedPaneId);
+}
 
 type ActiveDrawer =
   | { readonly kind: "settings" }
@@ -286,23 +309,14 @@ export function OrchestratorWorkspace({
   const todoFallback = useFrontsBadgeCount(root, live);
   const scripts = useScriptRunsSummary(root);
 
-  const tree = ops?.tree ?? [];
-  const focusedShell = useQuietThreadShell(
-    focusedPaneId === null ? null : scopeThreadRef(root.environmentId, focusedPaneId as ThreadId),
-  );
-  const deckTree = withUntrackedMembers(
-    tree,
-    root.threadId,
-    [focusedPaneId, ...prefs.pinnedIds],
-    (threadId) => (threadId === focusedPaneId ? focusedShell?.title : undefined) ?? "Agent",
-  );
-  const selection = selectDeckPanes(deckTree, root.threadId, prefs, focusedPaneId);
+  const tree = ops?.tree ?? NO_TREE;
+  const selection = useDeckSelection(tree, root, prefs, focusedPaneId);
   const pinnedSet = new Set(prefs.pinnedIds);
   const chatPanes = chatPanesOf(selection);
 
   const rootNode = tree.find((node) => node.threadId === root.threadId);
   const decisionCount = planBadgeCount(ops?.holds);
-  const openFlags = ops?.flags ?? [];
+  const openFlags = ops?.flags ?? NO_FLAGS;
   const waitingInput = tree.filter(needsOwnerInput);
   const attentionCount = decisionCount + waitingInput.length + openFlags.length;
   const cooldownCount = ops?.roles?.cooldowns.length ?? 0;
@@ -384,9 +398,12 @@ export function OrchestratorWorkspace({
     });
   };
 
+  // A primitive keeps `dismissPane` stable across tree updates, which rebuild `chatPanes`; pane ids are unique.
+  const soleChatPaneId =
+    chatPanes.length === 0 ? "" : chatPanes.length === 1 ? chatPanes[0]!.threadId : null;
   const dismissPane = (threadId: string) => {
     if (focusedPaneId === threadId) setFocusedPaneId(null);
-    if (chatPanes.every((pane) => pane.threadId === threadId)) setTreeChatOpen(false);
+    if (soleChatPaneId === "" || soleChatPaneId === threadId) setTreeChatOpen(false);
     updatePrefs({
       ...prefs,
       pinnedIds: prefs.pinnedIds.filter((id) => id !== threadId),

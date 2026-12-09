@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import { backgroundWorkIdentity } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -53,6 +54,8 @@ export interface ThreadCache<V> {
     keep: (value: V) => boolean,
   ) => void;
   readonly invalidate: (key: string) => void;
+  /** Rewrites a cached entry in place; a read in flight may predate the change, so it is not cached. */
+  readonly patch: (key: string, update: (value: V) => V) => void;
   readonly clear: () => void;
   readonly retained: () => { readonly entries: number; readonly inFlight: number };
 }
@@ -112,6 +115,14 @@ export const makeThreadCache = <V>(maxEntries = 4096): ThreadCache<V> => {
       );
     });
 
+  const dropFlight = (key: string): void => {
+    const flight = inFlight.get(key);
+    if (flight !== undefined) {
+      flight.invalidated = true;
+      inFlight.delete(key);
+    }
+  };
+
   return {
     get,
     peek,
@@ -119,12 +130,12 @@ export const makeThreadCache = <V>(maxEntries = 4096): ThreadCache<V> => {
     lead,
     settle,
     invalidate: (key) => {
-      const flight = inFlight.get(key);
-      if (flight !== undefined) {
-        flight.invalidated = true;
-        inFlight.delete(key);
-      }
+      dropFlight(key);
       entries.delete(key);
+    },
+    patch: (key, update) => {
+      dropFlight(key);
+      if (entries.has(key)) entries.set(key, update(entries.get(key) as V));
     },
     clear: () => {
       for (const flight of inFlight.values()) flight.invalidated = true;
@@ -186,6 +197,8 @@ export interface BackgroundTaskFact {
   readonly kind: string;
   readonly title: string;
   readonly identity: string;
+  readonly awaited: boolean;
+  readonly runId: string | null;
 }
 
 export interface WatchedPullRequestFact {
@@ -201,6 +214,8 @@ export interface NodeShellFacts {
   readonly status: string;
   readonly activityRunStatus: string | null;
   readonly activeRunId: string | null;
+  readonly updatedAtMs: number;
+  readonly blockedOnThreadWait: boolean;
   readonly deleted: boolean;
   readonly pendingRequestKind: "user_input" | "approval" | null;
   readonly pendingRequest: { readonly id: string; readonly kind: string } | null;
@@ -227,6 +242,8 @@ const backgroundTasksOf = (shell: OrchestrationV2ThreadShell) => {
         kind: task.kind,
         title: task.description ?? task.command ?? task.kind,
         identity: backgroundWorkIdentity(task),
+        awaited: task.awaited === true,
+        runId: task.runId ?? null,
       }));
 };
 
@@ -247,6 +264,8 @@ export const shellFactsOf = (shell: OrchestrationV2ThreadShell): NodeShellFacts 
     status: shell.status,
     activityRunStatus: shell.activityRunStatus ?? null,
     activeRunId: shell.activeRunId,
+    updatedAtMs: DateTime.toEpochMillis(shell.updatedAt),
+    blockedOnThreadWait: shell.blockedOnThreadWait === true,
     deleted: shell.deletedAt !== null,
     pendingRequestKind:
       shell.pendingRuntimeRequest === null
@@ -340,9 +359,56 @@ export const readShellFactsMany = Effect.fn("OrchTreeCache.readShellFactsMany")(
   return facts as ReadonlyMap<string, NodeShellFacts | null>;
 });
 
-/** Every event drops its thread's card facts; an input of the native-list choice also drops its native progress. */
+const FACT_EVENTS: ReadonlySet<string> = new Set([
+  "run.created",
+  "run.updated",
+  "run.background-work-cancelled",
+  "run.output-submitted",
+  "runtime-request.updated",
+  "provider-thread.updated",
+  // Completion delivery state feeds pending background work.
+  "subagent.updated",
+  // The session error feeds the usage-limit status override.
+  "provider-session.attached",
+  "provider-session.updated",
+  "provider-session.detached",
+]);
+// Items that feed pending background work, the thread-wait block, the pending request or the status override.
+const FACT_ITEMS: ReadonlySet<string> = new Set([
+  "command_execution",
+  "dynamic_tool",
+  "subagent",
+  "file_change",
+  "file_search",
+  "web_search",
+  "compaction",
+  "user_input_request",
+  "approval_request",
+  "secret_request",
+  "link_request",
+  "error",
+]);
+
+/** Whether an event can change a fact other than `updatedAtMs`; every `thread.*` event replaces the thread row. */
+const changesFacts = (event: OrchestrationV2DomainEvent): boolean =>
+  event.type.startsWith("thread.") ||
+  FACT_EVENTS.has(event.type) ||
+  (event.type === "turn-item.updated" && FACT_ITEMS.has(event.payload.type)) ||
+  // A user reply retires a waiting link card.
+  (event.type === "message.updated" &&
+    event.payload.role === "user" &&
+    event.payload.createdBy === "user");
+
+/** Drops a thread's card facts on an event that changes them and otherwise only advances `updatedAtMs`, as the projection does; an input of the native-list choice also drops its native progress. */
 export const noteTreeEvent = (event: OrchestrationV2DomainEvent): void => {
-  shellFactsCache.invalidate(event.threadId);
+  if (changesFacts(event)) {
+    shellFactsCache.invalidate(event.threadId);
+  } else {
+    const atMs = DateTime.toEpochMillis(event.occurredAt);
+    shellFactsCache.patch(event.threadId, (facts) =>
+      facts === null || facts.updatedAtMs >= atMs ? facts : { ...facts, updatedAtMs: atMs },
+    );
+  }
   if (event.type === "subagent.updated") {
     subagentStatusCache.invalidate(subagentKey(event.threadId, event.payload.id));
   }

@@ -14,7 +14,11 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { compactBeforeSendTokens } from "./contextWindow.ts";
+import {
+  compactBeforeSendTokens,
+  resumeCompactionOfferAtMs,
+  shouldOfferResumeCompaction,
+} from "./contextWindow.ts";
 import type { ThreadStructure } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 
@@ -260,5 +264,30 @@ describe("compactBeforeSendTokens", () => {
     expect(compactBeforeSendTokens(sendInput(overrides as Parameters<typeof sendInput>[0]))).toBe(
       expected ? 293_611 : null,
     );
+  });
+});
+
+describe("resumeCompactionOfferAtMs", () => {
+  it("is the instant shouldOfferResumeCompaction starts offering", () => {
+    const promptCacheTtlMs = 5 * 60_000;
+    const offerAt = resumeCompactionOfferAtMs({ updatedAt: lastTurnAt, promptCacheTtlMs });
+    expect(offerAt).toBe(Date.parse(lastTurnAt) + promptCacheTtlMs);
+    const offered = (now: number) =>
+      shouldOfferResumeCompaction({
+        provider: "claudeAgent",
+        usedTokens: 293_611,
+        updatedAt: lastTurnAt,
+        promptCacheTtlMs,
+        now: DateTime.formatIso(DateTime.makeUnsafe(now)),
+      });
+    expect(offered(offerAt! - 1)).toBe(false);
+    expect(offered(offerAt!)).toBe(true);
+  });
+
+  it("falls back to the default TTL and is null without a valid report time", () => {
+    expect(resumeCompactionOfferAtMs({ updatedAt: lastTurnAt })).toBe(
+      Date.parse(lastTurnAt) + 70 * 60_000,
+    );
+    expect(resumeCompactionOfferAtMs({ updatedAt: null })).toBeNull();
   });
 });

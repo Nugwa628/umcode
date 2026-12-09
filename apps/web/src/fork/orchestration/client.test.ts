@@ -1211,7 +1211,8 @@ describe("mergeOps with roles and burn", () => {
     );
     expect(next.roles?.cooldowns).toEqual([]);
     expect("burn" in next).toBe(false);
-    const bare = mergeOps({ ...current, roles: undefined } as never, { version: 1 });
+    const { roles: _roles, ...withoutRoles } = current;
+    const bare = mergeOps(withoutRoles, { version: 1 });
     expect("roles" in bare).toBe(false);
   });
 });
@@ -1701,6 +1702,94 @@ describe("phase 3 wire schemas", () => {
       items: 183,
       message: "412k tokens · 183 items",
     });
+  });
+});
+
+describe("identity across ops reads", () => {
+  const OPS_URLS = { snapshot: "http://x/ops", events: "http://x/events" };
+  const tree = (count: number, over: Record<number, object> = {}) =>
+    Array.from({ length: count }, (_, index) => ({
+      ...NODE,
+      threadId: `thread-${index}`,
+      parentThreadId: index === 0 ? null : "thread-0",
+      depth: index === 0 ? 0 : 1,
+      title: `Node ${index}`,
+      todo: { id: `todo-${index}`, title: "Work", status: "open" },
+      flags: [{ kind: "needs_recheck" }],
+      ...over[index],
+    }));
+  const ops = (nodes: ReadonlyArray<object>) =>
+    decodeOps({
+      version: 1,
+      mode: MODE,
+      summary: { active: 1, activeScripts: 0 },
+      tree: nodes,
+      todos: [TODO],
+      holds: HOLDS,
+      flags: [FLAG],
+    });
+
+  it.effect("emits once for two identical reads", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: () => ({ status: 200, body: JSON.stringify(ops(tree(3))) }),
+        streams: [sse({ type: "changed", sections: ["tree"] }, { type: "ready" })],
+      });
+      const seen = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
+      // The first read, the announced tree read, then the reconnect's read.
+      expect(served.snapshots.count).toBe(3);
+      expect(seen).toHaveLength(1);
+    }),
+  );
+
+  it("keeps the other 199 node objects when one of 200 changes", () => {
+    const current = ops(tree(200));
+    const next = mergeOps(
+      current,
+      decodeOpsPartial({ version: 1, tree: tree(200, { 7: { title: "Renamed" } }) }),
+    );
+    expect(next).not.toBe(current);
+    expect(next.tree).not.toBe(current.tree);
+    expect(next.tree[7]?.title).toBe("Renamed");
+    expect(next.tree.filter((node, index) => node === current.tree[index])).toHaveLength(199);
+    expect(next.summary).toBe(current.summary);
+  });
+
+  it("returns the held snapshot when every section reads the same", () => {
+    const current = ops(tree(200));
+    const same = decodeOpsPartial({
+      version: 1,
+      mode: MODE,
+      summary: { active: 1, activeScripts: 0 },
+      tree: tree(200),
+      todos: [TODO],
+      holds: HOLDS,
+      flags: [FLAG],
+    });
+    expect(mergeOps(current, same)).toBe(current);
+  });
+
+  it("keeps the tree section when only holds change", () => {
+    const current = ops(tree(5));
+    const next = mergeOps(
+      current,
+      decodeOpsPartial({
+        version: 1,
+        tree: tree(5),
+        holds: { total: 0, running: [], waiting: [] },
+      }),
+    );
+    expect(next).not.toBe(current);
+    expect(next.tree).toBe(current.tree);
+    expect(next.holds?.total).toBe(0);
+    expect(next.todos).toBe(current.todos);
+  });
+
+  it("drops the node a read no longer names", () => {
+    const current = ops(tree(3));
+    const next = mergeOps(current, decodeOpsPartial({ version: 1, tree: tree(2) }));
+    expect(next.tree).toHaveLength(2);
+    expect(next.tree[0]).toBe(current.tree[0]);
   });
 });
 

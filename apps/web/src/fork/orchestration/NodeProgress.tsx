@@ -19,10 +19,10 @@ export function NodeProgress({ progress }: { readonly progress: TreeProgress | n
       >
         <div
           className={cn(
-            "h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none",
+            "h-full w-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none",
             view.complete ? "bg-success" : "bg-primary/60",
           )}
-          style={{ width: `${view.percent}%` }}
+          style={{ transform: `scaleX(${view.percent / 100})` }}
         />
       </div>
       <span className="shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">

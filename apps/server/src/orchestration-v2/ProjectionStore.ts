@@ -764,9 +764,16 @@ export interface ProjectionStoreV2Shape {
     > & { readonly hasConversation: boolean },
     ProjectionStoreV2Error
   >;
+  /** Every history row, or only those of `runIds` plus `also`'s items and runless rows. */
   readonly getTurnStartHistory: (
     threadId: ThreadId,
     runIds?: ReadonlyArray<RunId>,
+    also?: { readonly turnItemIds?: ReadonlyArray<string>; readonly runless?: boolean },
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2TurnItem>, ProjectionStoreV2Error>;
+  /** The prompts `contextBoundaryOrdinal` reads for these fresh-context runs, in history order. */
+  readonly getFreshRunPrompts: (
+    threadId: ThreadId,
+    runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "userMessageId">>,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2TurnItem>, ProjectionStoreV2Error>;
   readonly getThreadProjection: (
     threadId: ThreadId,
@@ -5366,11 +5373,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             MIN(CASE WHEN julianday(snoozed_until) > julianday(${nowIso})
               THEN (julianday(snoozed_until) - 2440587.5) * 86400000 END) AS snooze_ms
           FROM (
-            SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS reset_at,
-              json_extract(payload_json, '$.snoozedUntil') AS snoozed_until
+            SELECT
+              CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.resetAt') END AS reset_at,
+              CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END AS snoozed_until
             FROM orchestration_v2_projection_threads
             WHERE deleted_at IS NULL
-              AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1
+              AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.autoResume') END = 1
           )
         `;
         const wakes = [rows[0]?.reset_ms, rows[0]?.snooze_ms].filter(
@@ -5873,18 +5881,65 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const getTurnStartHistory: ProjectionStoreV2Shape["getTurnStartHistory"] = Effect.fn(
       "ProjectionStore.getTurnStartHistory",
     )(
-      function* (threadId, runIds) {
+      function* (threadId, runIds, also) {
+        // A filtered read seeks its rows by id; `+thread_id` keeps SQLite off a walk of the whole thread.
         const rows = yield* sql<PayloadRow>`
           SELECT payload_json FROM orchestration_v2_projection_turn_items
-          WHERE thread_id = ${threadId}
+          WHERE ${runIds === undefined ? sql`thread_id` : sql`+thread_id`} = ${threadId}
             AND type IN ('user_message','assistant_message','command_execution','error',
               'run_interrupt_result','file_change','proposed_plan')
-            AND ${runIds === undefined ? sql`1` : sql`run_id IN ${sql.in(runIds)}`}
+            ${
+              runIds === undefined
+                ? sql``
+                : sql`AND turn_item_id IN (
+                  SELECT turn_item_id FROM orchestration_v2_projection_turn_items
+                    INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+                  WHERE thread_id = ${threadId}
+                    AND run_id IN (SELECT value FROM json_each(${encodeIdList(runIds)}))
+                  UNION ALL
+                  SELECT value FROM json_each(${encodeIdList(also?.turnItemIds ?? [])})
+                  ${
+                    also?.runless === true
+                      ? sql`UNION ALL
+                        SELECT turn_item_id FROM orchestration_v2_projection_turn_items
+                          INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+                        WHERE thread_id = ${threadId} AND run_id IS NULL`
+                      : sql``
+                  }
+                )`
+            }
           ORDER BY ordinal ASC, turn_item_id ASC
         `;
         return yield* decodeRows(decodeTurnItemPayload, threadId)(rows);
       },
-      (effect, threadId, _runIds) =>
+      (effect, threadId) =>
+        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
+    );
+
+    const getFreshRunPrompts: ProjectionStoreV2Shape["getFreshRunPrompts"] = Effect.fn(
+      "ProjectionStore.getFreshRunPrompts",
+    )(
+      function* (threadId, runs) {
+        if (runs.length === 0) return [];
+        const rows = yield* sql<PayloadRow>`
+          SELECT turn_item_id, ordinal, payload_json FROM orchestration_v2_projection_turn_items
+            INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+          WHERE thread_id = ${threadId} AND type = 'user_message'
+            AND run_id IN (SELECT value FROM json_each(${encodeIdList(runs.map((run) => run.id))}))
+          UNION
+          SELECT turn_item_id, ordinal, payload_json FROM orchestration_v2_projection_turn_items
+            INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx
+          WHERE thread_id = ${threadId}
+            AND type IN ('user_message', 'assistant_message') AND json_valid(payload_json)
+            AND json_extract(payload_json, '$.messageId') IN (
+              SELECT value FROM json_each(${encodeIdList(runs.map((run) => run.userMessageId))})
+            )
+            AND type = 'user_message'
+          ORDER BY ordinal ASC, turn_item_id ASC
+        `;
+        return yield* decodeRows(decodeTurnItemPayload, threadId)(rows);
+      },
+      (effect, threadId) =>
         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
     );
 
@@ -9346,9 +9401,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ),
       );
 
-    const pendingBackgroundDataByThreadId = Effect.fn(
-      "ProjectionStore.pendingBackgroundDataByThreadId",
-    )(function* (input: {
+    const pendingBackgroundDataByThreadId = Effect.fnUntraced(function* (input: {
       readonly providerThreadRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
       readonly pendingTurnItemRows: ReadonlyArray<ShellPendingTurnItemRow>;
     }) {
@@ -9668,11 +9721,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const getThreadWorktreePaths: ProjectionStoreV2Shape["getThreadWorktreePaths"] = (options) =>
       sql<{ readonly thread_id: string; readonly worktree_path: string }>`
-        SELECT thread_id, json_extract(payload_json, '$.worktreePath') AS worktree_path
+        SELECT thread_id,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END AS worktree_path
         FROM orchestration_v2_projection_threads
         WHERE deleted_at IS NULL
           ${options?.includeArchived === true ? sql`` : sql`AND archived_at IS NULL`}
-          AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
+          -- Every string is >= ''; unlike IS NOT NULL, a range lets SQLite seek worktree_path_idx.
+          AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END >= ''
       `.pipe(
         Effect.map((rows) =>
           rows.map((row) => ({
@@ -10027,8 +10082,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               : sql` AND t.thread_id = ${threadId}`
           }${
             unsettledOnly
-              ? sql` AND json_extract(t.payload_json, '$.settledAt') IS NULL
-                AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'`
+              ? sql` AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END IS NULL
+                AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END IS NOT 'settled'`
               : sql``
           }
           ORDER BY t.updated_at ASC, t.thread_id ASC
@@ -10549,6 +10604,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),
       getTurnStartHistory: readOnReader(getTurnStartHistory),
+      getFreshRunPrompts: readOnReader(getFreshRunPrompts),
       getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
       getRunningTurnContext: readOnReader(getRunningTurnContext),
       getThreadProviderContext: readOnReader(getThreadProviderContext),

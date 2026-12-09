@@ -833,12 +833,13 @@ it.effect("pings the tree for every card change", () => {
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });
 
-it.effect("does not ping on assistant streaming or non-user messages", () => {
+it.effect("does not ping on assistant streaming, token ticks or non-user messages", () => {
   const world = new FakeWorld();
   world.add("root");
   return Effect.gen(function* () {
     yield* handleStoredEvent(created("c1", "root"));
     const feed = yield* collectBus(1);
+    expect(yield* handleStoredEvent(stored(19, "provider-turn.updated", "c1"))).toBe(false);
     yield* handleStoredEvent(
       stored(20, "message.updated", "c1", { role: "assistant", createdBy: "agent" }),
     );
@@ -863,6 +864,8 @@ it.effect("drops cached card facts and native progress on stored events", () => 
     status: "idle",
     activityRunStatus: null,
     activeRunId: null,
+    updatedAtMs: 0,
+    blockedOnThreadWait: false,
     deleted: false,
     pendingRequestKind: null,
     pendingRequest: null,

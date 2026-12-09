@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -30,6 +31,8 @@ const sampleFacts: NodeShellFacts = {
   status: "running",
   activityRunStatus: "running",
   activeRunId: "run-1",
+  updatedAtMs: 1_000,
+  blockedOnThreadWait: false,
   deleted: false,
   pendingRequestKind: null,
   pendingRequest: null,
@@ -45,8 +48,14 @@ const eventFor = (
   threadId: string,
   type: OrchestrationV2DomainEvent["type"],
   payload: Record<string, unknown> = {},
+  occurredAtMs = 2_000,
 ): OrchestrationV2DomainEvent =>
-  ({ threadId, type, payload }) as unknown as OrchestrationV2DomainEvent;
+  ({
+    threadId,
+    type,
+    payload,
+    occurredAt: DateTime.makeUnsafe(occurredAtMs),
+  }) as unknown as OrchestrationV2DomainEvent;
 
 describe("makeThreadCache", () => {
   it.effect("returns cached value on hit without calling read again", () =>
@@ -231,43 +240,106 @@ describe("noteTreeEvent", () => {
   const cases: ReadonlyArray<{
     readonly name: string;
     readonly event: OrchestrationV2DomainEvent;
+    readonly dropsShell: boolean;
     readonly dropsNative: boolean;
   }> = [
     {
-      name: "plan.updated with kind proposed_plan drops both caches",
+      name: "plan.updated keeps facts and drops native progress",
       event: eventFor("t1", "plan.updated", { kind: "proposed_plan" }),
+      dropsShell: false,
       dropsNative: true,
     },
     {
-      name: "turn-item.updated with payload.type todo_list drops both caches",
+      name: "a todo_list item keeps facts and drops native progress",
       event: eventFor("t1", "turn-item.updated", { type: "todo_list" }),
+      dropsShell: false,
       dropsNative: true,
     },
     {
-      name: "turn-item.updated with payload.type assistant_message drops shell only",
+      name: "an assistant_message item keeps both",
       event: eventFor("t1", "turn-item.updated", { type: "assistant_message" }),
+      dropsShell: false,
+      dropsNative: false,
+    },
+    ...(["message.updated", "provider-turn.updated", "node.updated"] as const).map((type) => ({
+      name: `${type} keeps both`,
+      event: eventFor("t1", type, { id: "x" }),
+      dropsShell: false,
+      dropsNative: false,
+    })),
+    {
+      name: "an assistant message.updated keeps both",
+      event: eventFor("t1", "message.updated", { role: "assistant", createdBy: "provider" }),
+      dropsShell: false,
       dropsNative: false,
     },
     {
+      name: "a user-authored message.updated drops facts only",
+      event: eventFor("t1", "message.updated", { role: "user", createdBy: "user" }),
+      dropsShell: true,
+      dropsNative: false,
+    },
+    ...(
+      [
+        "command_execution",
+        "dynamic_tool",
+        "subagent",
+        "file_change",
+        "file_search",
+        "web_search",
+        "compaction",
+        "user_input_request",
+        "approval_request",
+        "secret_request",
+        "link_request",
+        "error",
+      ] as const
+    ).map((type) => ({
+      name: `a ${type} item drops facts only`,
+      event: eventFor("t1", "turn-item.updated", { type }),
+      dropsShell: true,
+      dropsNative: false,
+    })),
+    {
       name: "run.created drops both caches",
       event: eventFor("t1", "run.created"),
+      dropsShell: true,
       dropsNative: true,
     },
     {
       name: "run.updated drops both caches",
       event: eventFor("t1", "run.updated"),
+      dropsShell: true,
       dropsNative: true,
     },
     {
       name: "thread.deleted drops both caches",
       event: eventFor("t1", "thread.deleted"),
+      dropsShell: true,
       dropsNative: true,
     },
-    {
-      name: "provider-thread.updated drops shell only",
-      event: eventFor("t1", "provider-thread.updated"),
+    ...(
+      [
+        "provider-thread.updated",
+        "runtime-request.updated",
+        "run.background-work-cancelled",
+        "run.output-submitted",
+        "subagent.updated",
+        "provider-session.attached",
+        "provider-session.updated",
+        "provider-session.detached",
+        "thread.metadata-updated",
+        "thread.model-selection-updated",
+        "thread.provider-switched",
+        "thread.pull-request-link-updated",
+        "thread.pull-request-synced",
+      ] as const
+    ).map((type) => ({
+      name: `${type} drops facts only`,
+      event: eventFor("t1", type),
+      dropsShell: true,
       dropsNative: false,
-    },
+    })),
   ];
 
   it.effect.each(cases)("$name", (tc) =>
@@ -283,9 +355,38 @@ describe("noteTreeEvent", () => {
       noteTreeEvent(tc.event);
 
       expect(treeCacheRetainedForTests()).toEqual({
-        shell: { entries: 0, inFlight: 0 },
+        shell: { entries: tc.dropsShell ? 0 : 1, inFlight: 0 },
         native: { entries: tc.dropsNative ? 0 : 1, inFlight: 0 },
       });
+      if (!tc.dropsShell) {
+        expect(shellFactsCache.peek("t1")?.value).toEqual({ ...sampleFacts, updatedAtMs: 2_000 });
+      }
+    }),
+  );
+
+  it.effect("a kept entry's updatedAtMs only moves forward", () =>
+    Effect.gen(function* () {
+      resetTreeCacheForTests();
+      yield* shellFactsCache.get("t1", Effect.succeed(sampleFacts), () => true);
+      noteTreeEvent(eventFor("t1", "message.updated", {}, 500));
+      expect(shellFactsCache.peek("t1")?.value).toBe(sampleFacts);
+      noteTreeEvent(eventFor("t1", "message.updated", {}, 3_000));
+      expect(shellFactsCache.peek("t1")?.value?.updatedAtMs).toBe(3_000);
+    }),
+  );
+
+  it.effect("a kept event during a read leaves that read uncached", () =>
+    Effect.gen(function* () {
+      resetTreeCacheForTests();
+      const gate = yield* Deferred.make<void>();
+      const fiber = yield* shellFactsCache
+        .get("t1", Deferred.await(gate).pipe(Effect.as(sampleFacts)), () => true)
+        .pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      noteTreeEvent(eventFor("t1", "message.updated", {}, 3_000));
+      yield* Deferred.succeed(gate, undefined);
+      expect(yield* Fiber.join(fiber)).toBe(sampleFacts);
+      expect(treeCacheRetainedForTests().shell).toEqual({ entries: 0, inFlight: 0 });
     }),
   );
 
@@ -312,10 +413,18 @@ describe("shellFactsOf", () => {
       status: "running",
       activityRunStatus: "waiting",
       activeRunId: "run-1",
+      updatedAt: DateTime.makeUnsafe(5_000),
+      blockedOnThreadWait: true,
       deletedAt: null,
       pendingRuntimeRequest: null,
       pendingBackgroundTasks: [
-        { taskId: "outliving:bg-1", kind: "command", command: "vp test" },
+        {
+          taskId: "outliving:bg-1",
+          kind: "command",
+          command: "vp test",
+          runId: "run-1",
+          awaited: true,
+        },
         { taskId: "bg-2", kind: "subagent", description: "child" },
         { taskId: "bg-3", kind: "monitor", description: "tail logs" },
       ],
@@ -333,14 +442,30 @@ describe("shellFactsOf", () => {
       status: "running",
       activityRunStatus: "waiting",
       activeRunId: "run-1",
+      updatedAtMs: 5_000,
+      blockedOnThreadWait: true,
       deleted: false,
       pendingRequestKind: null,
       pendingRequest: null,
       activeBackground: 2,
       activeSubagents: 1,
       backgroundTasks: [
-        { taskId: "outliving:bg-1", kind: "command", title: "vp test", identity: "bg-1" },
-        { taskId: "bg-3", kind: "monitor", title: "tail logs", identity: "bg-3" },
+        {
+          taskId: "outliving:bg-1",
+          kind: "command",
+          title: "vp test",
+          identity: "bg-1",
+          awaited: true,
+          runId: "run-1",
+        },
+        {
+          taskId: "bg-3",
+          kind: "monitor",
+          title: "tail logs",
+          identity: "bg-3",
+          awaited: false,
+          runId: null,
+        },
       ],
       watchedPullRequests: [{ url: "https://x/pull/1", number: 1 }],
     });
@@ -375,6 +500,7 @@ describe("shellFactsOf", () => {
         status: "running",
         activityRunStatus: null,
         activeRunId: null,
+        updatedAt: DateTime.makeUnsafe(5_000),
         deletedAt: null,
         pendingRuntimeRequest: null,
         pendingBackgroundTasks,
@@ -415,6 +541,7 @@ describe("readShellFactsMany", () => {
     status: "idle",
     activityRunStatus: null,
     activeRunId: null,
+    updatedAt: DateTime.makeUnsafe(1_000),
     deletedAt: null,
     archivedAt: null,
     pendingRuntimeRequest: null,

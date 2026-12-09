@@ -32,7 +32,37 @@ const state = vi.hoisted(() => ({
   deletedIds: new Set<string>() as ReadonlySet<string>,
   presentIds: new Set<string>() as ReadonlySet<string>,
   interrupts: [] as Array<unknown>,
+  paneRenders: [] as Array<string>,
 }));
+
+// A pane card whose body re-runs re-creates at least one of these elements, so their renders mark which panes re-rendered.
+vi.mock("./EmbeddedPaneChat", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./EmbeddedPaneChat")>();
+  return {
+    ...original,
+    EmbeddedPaneChat: (props: Parameters<typeof original.EmbeddedPaneChat>[0]) => {
+      state.paneRenders.push(props.threadRef.threadId);
+      return <original.EmbeddedPaneChat {...props} />;
+    },
+  };
+});
+
+vi.mock("./QuestionMarks", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./QuestionMarks")>();
+  return {
+    ...original,
+    WaitingOnParentMark: (props: Parameters<typeof original.WaitingOnParentMark>[0]) => {
+      state.paneRenders.push(props.node.threadId);
+      return original.WaitingOnParentMark(props);
+    },
+    QuestionsFromChildrenChip: (
+      props: Parameters<typeof original.QuestionsFromChildrenChip>[0],
+    ) => {
+      state.paneRenders.push(props.node.threadId);
+      return original.QuestionsFromChildrenChip(props);
+    },
+  };
+});
 
 vi.mock("~/state/use-atom-command", async (importOriginal) => {
   const original = await importOriginal<typeof import("~/state/use-atom-command")>();
@@ -2331,5 +2361,50 @@ describe("OrchestratorWorkspace", () => {
         .toHaveAttribute("aria-selected", "true");
       expect(document.body.textContent).not.toContain("Agent questions");
     });
+  });
+});
+
+// React swaps a host element's props on each commit that re-renders it, so a kept handler means the pane card did not re-run.
+const closeButtonClick = (title: string): unknown => {
+  const node = document.querySelector(`button[aria-label="Close ${title} pane"]`);
+  if (node === null) return null;
+  const key = Object.keys(node).find((name) => name.startsWith("__reactProps$"));
+  if (key === undefined) return null;
+  return (node as unknown as Record<string, { readonly onClick?: unknown }>)[key]?.onClick ?? null;
+};
+
+describe("OrchestratorWorkspace render isolation", () => {
+  it("keeps an open pane card from re-rendering when the tree changes elsewhere", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    const workingLead = (id: string, title: string, startedAt: string) =>
+      treeNode(`${rootId}-${id}`, rootId, 1, {
+        title,
+        status: "working",
+        taskId: `task-${id}`,
+        startedAt,
+      });
+    stub.tree = [...stub.tree, workingLead("lead-3", "Lead Three", "2026-01-01T00:06:00.000Z")];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId, `${rootId}-lead-1`));
+
+    const treeBadge = () =>
+      document.querySelector("[data-umcode-tab-badge=tree]")?.textContent ?? null;
+    await expect
+      .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-1"]`))
+      .not.toBeNull();
+    await expect.poll(treeBadge).toBe("2");
+    expect(state.paneRenders.filter((threadId) => threadId.endsWith("-lead-1"))).not.toEqual([]);
+    const closeClick = closeButtonClick("Lead One");
+    expect(closeClick).toBeTypeOf("function");
+
+    state.paneRenders.length = 0;
+    stub.tree = [...stub.tree, workingLead("lead-4", "Lead Four", "2026-01-01T00:07:00.000Z")];
+    stub.pushTreeChanged();
+    await expect.poll(treeBadge).toBe("3");
+
+    expect(state.paneRenders.filter((threadId) => threadId.endsWith("-lead-1"))).toEqual([]);
+    expect(closeButtonClick("Lead One")).toBe(closeClick);
   });
 });

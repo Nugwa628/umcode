@@ -7,8 +7,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "vite-plus/test";
 import { it as effectIt } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CheckpointScopeId,
   CommandId,
+  EventId,
   ContextHandoffId,
   ContextTransferId,
   GitCommandError,
@@ -29,6 +31,7 @@ import {
   EnvironmentId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type OrchestrationV2Checkpoint,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   OrchestrationV2DomainEvent,
@@ -45,6 +48,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -87,6 +91,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
+import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -1608,6 +1613,7 @@ function makeLocalCommandHarness(input: {
           getTurnItem: () => Effect.succeed(null),
           getRuntimeRecoveryProjection,
           getRun,
+          getFreshRunPrompts: () => Effect.succeed([]),
           getTurnStartHistory: () =>
             input.sideChat !== undefined || input.previousTurn !== undefined
               ? Effect.succeed([])
@@ -4013,4 +4019,288 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+const turnStartHistoryStore = ProjectionStore.layer.pipe(
+  Layer.provide(NodeCrypto.layerDigest),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+);
+
+/** Runs 1-2 predate a fresh-context run 3, run 4 rolled back, run 5 starts; one row has no run. */
+const seedTurnStartHistory = Effect.fn("seedTurnStartHistory")(function* (input: {
+  readonly scheduledFreshRun?: boolean;
+}) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const sql = yield* SqlClient.SqlClient;
+  const threadId = ThreadId.make("thread:turn-start-history");
+  const providerThreadId = ProviderThreadId.make("provider-thread:history");
+  const otherProviderThreadId = ProviderThreadId.make("provider-thread:other");
+  const driver = ProviderDriverKind.make("codex");
+  const providerInstanceId = ProviderInstanceId.make("codex");
+  const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+  const now = DateTime.makeUnsafe(Date.UTC(2026, 0, 1));
+  const authored = { createdBy: "user", creationSource: "web" } as const;
+  yield* store.apply({
+    id: EventId.make("event:history:thread"),
+    type: "thread.created",
+    threadId,
+    occurredAt: now,
+    payload: {
+      ...authored,
+      id: threadId,
+      projectId: ProjectId.make("project:history"),
+      title: "History",
+      providerInstanceId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: null,
+      deletedAt: null,
+    },
+  });
+  const runs: Array<OrchestrationV2Run> = [];
+  for (const [ordinal, status] of [
+    [1, "completed"],
+    [2, "completed"],
+    [3, "completed"],
+    [4, "rolled_back"],
+    [5, "running"],
+  ] as const) {
+    const run: OrchestrationV2Run = {
+      id: RunId.make(`run:history:${ordinal}`),
+      threadId,
+      ordinal,
+      providerInstanceId,
+      modelSelection,
+      providerThreadId,
+      userMessageId: MessageId.make(`message:history:${ordinal}`),
+      rootNodeId: NodeId.make(`node:history:${ordinal}`),
+      activeAttemptId: null,
+      status,
+      requestedAt: now,
+      startedAt: now,
+      completedAt: status === "running" ? null : now,
+      checkpointId: null,
+      contextHandoffId: null,
+      ...(ordinal === 3 ? { freshContext: true } : {}),
+    };
+    runs.push(run);
+    yield* store.apply({
+      id: EventId.make(`event:history:run-${ordinal}`),
+      type: "run.created",
+      threadId,
+      runId: run.id,
+      nodeId: run.rootNodeId ?? undefined,
+      driver,
+      providerInstanceId,
+      occurredAt: now,
+      payload: run,
+    });
+  }
+  const items: Array<OrchestrationV2TurnItem> = [];
+  const addItem = (
+    ordinal: number,
+    runOrdinal: number,
+    item:
+      | Pick<
+          Extract<OrchestrationV2TurnItem, { type: "user_message" }>,
+          "type" | "text" | "attachments" | "scheduledTaskId"
+        >
+      | Pick<Extract<OrchestrationV2TurnItem, { type: "assistant_message" }>, "type" | "text">
+      | Pick<
+          Extract<OrchestrationV2TurnItem, { type: "command_execution" }>,
+          "type" | "input" | "output" | "exitCode"
+        >,
+    onProviderThread = providerThreadId,
+  ) => {
+    const run = runs[runOrdinal - 1]!;
+    const id = TurnItemId.make(`item:history:${ordinal}`);
+    const base = {
+      id,
+      threadId,
+      runId: run.id,
+      nodeId: run.rootNodeId,
+      providerThreadId: onProviderThread,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal,
+      status: "completed" as const,
+      title: `History item ${ordinal}`,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    };
+    const full: OrchestrationV2TurnItem =
+      item.type === "user_message"
+        ? { ...base, ...authored, ...item, messageId: run.userMessageId, inputIntent: "turn_start" }
+        : item.type === "assistant_message"
+          ? {
+              ...base,
+              ...item,
+              messageId: MessageId.make(`message:history:reply-${ordinal}`),
+              streaming: false,
+            }
+          : { ...base, ...item };
+    items.push(full);
+    return store.apply({
+      id: EventId.make(`event:history:item-${ordinal}`),
+      type: "turn-item.updated",
+      threadId,
+      runId: run.id,
+      nodeId: run.rootNodeId ?? undefined,
+      driver,
+      occurredAt: now,
+      payload: full,
+    });
+  };
+  const image = {
+    type: "image" as const,
+    id: ChatAttachmentId.make("history-image"),
+    name: "screen.png",
+    mimeType: "image/png",
+    sizeBytes: 3,
+  };
+  yield* addItem(1, 1, { type: "user_message", text: "First ask", attachments: [image] });
+  yield* addItem(2, 1, { type: "assistant_message", text: "First answer" });
+  yield* addItem(3, 2, { type: "command_execution", input: "ls", output: "a\nb", exitCode: 0 });
+  yield* addItem(4, 2, { type: "assistant_message", text: "Elsewhere" }, otherProviderThreadId);
+  yield* addItem(5, 3, {
+    type: "user_message",
+    text: "Start over",
+    attachments: [],
+    ...(input.scheduledFreshRun === true
+      ? { scheduledTaskId: ScheduledTaskId.make("scheduled-task:history") }
+      : {}),
+  });
+  yield* addItem(6, 3, { type: "assistant_message", text: "Fresh answer" });
+  yield* addItem(7, 4, { type: "assistant_message", text: "Rolled back answer" });
+  yield* addItem(8, 5, { type: "user_message", text: "Current ask", attachments: [] });
+  yield* addItem(9, 1, { type: "assistant_message", text: "Imported answer" });
+  yield* sql`
+    UPDATE orchestration_v2_projection_turn_items
+    SET run_id = NULL, payload_json = json_set(payload_json, '$.runId', json('null'))
+    WHERE turn_item_id = 'item:history:9'
+  `;
+  return { store, threadId, providerThreadId, runs, itemIds: items.map((item) => item.id) };
+});
+
+/** Records each history read's filter, so a test can see which rows a caller asked for. */
+const recordHistoryReads = (store: ProjectionStore.ProjectionStoreV2["Service"]) => {
+  const reads: Array<{
+    readonly runIds: ReadonlyArray<string> | undefined;
+    readonly runless: boolean;
+  }> = [];
+  const recorded: ProjectionStore.ProjectionStoreV2["Service"] = {
+    ...store,
+    getTurnStartHistory: (threadId, runIds, also) => {
+      reads.push({ runIds, runless: also?.runless === true });
+      return store.getTurnStartHistory(threadId, runIds, also);
+    },
+  };
+  return { reads, store: recorded };
+};
+
+effectIt.effect(
+  "estimates native history from only the rows it counts, matching the full-history estimate",
+  () =>
+    Effect.gen(function* () {
+      const { store, threadId, providerThreadId, runs, itemIds } = yield* seedTurnStartHistory({});
+      const [run1, run2, run3, run4, run5] = runs;
+      const scopes: ReadonlyArray<ProviderTurnStart.NativeHistoryScope> = [
+        {
+          runId: run5!.id,
+          providerThreadId,
+          nativeInputRunIds: new Set([run2!.id, run5!.id]),
+          legacyInputRunIds: new Set([run1!.id]),
+          legacyRecoveredRunIds: new Set(),
+          coveredItemIds: new Set([itemIds[1]!]),
+          deliveredItemIds: new Set([itemIds[5]!, itemIds[6]!, itemIds[7]!, itemIds[8]!]),
+        },
+        {
+          runId: run5!.id,
+          providerThreadId,
+          nativeInputRunIds: new Set([run3!.id, run4!.id]),
+          legacyInputRunIds: new Set([run1!.id]),
+          legacyRecoveredRunIds: new Set([run1!.id]),
+          coveredItemIds: new Set(),
+          deliveredItemIds: new Set([itemIds[2]!]),
+        },
+        {
+          runId: run5!.id,
+          providerThreadId,
+          nativeInputRunIds: new Set(),
+          legacyInputRunIds: new Set(),
+          legacyRecoveredRunIds: new Set(),
+          coveredItemIds: new Set(),
+          deliveredItemIds: new Set(),
+        },
+      ];
+      const fullHistory = yield* store.getTurnStartHistory(threadId);
+      expect(fullHistory).toHaveLength(itemIds.length);
+      const estimates = [];
+      for (const scope of scopes) {
+        const { reads, store: recorded } = recordHistoryReads(store);
+        const estimate = yield* ProviderTurnStart.estimateNativeHistoryTokens(
+          recorded,
+          threadId,
+          scope,
+        );
+        expect(estimate).toBe(ProviderTurnStart.nativeHistoryTokens(fullHistory, scope));
+        expect(reads.some((read) => read.runIds === undefined || read.runless)).toBe(false);
+        estimates.push(estimate);
+      }
+      // The first scope counts the image prompt natively; the last counts nothing.
+      expect(estimates[0]).toBeGreaterThan(8_192);
+      expect(estimates[1]).toBeGreaterThan(0);
+      expect(estimates[2]).toBe(0);
+    }).pipe(Effect.provide(turnStartHistoryStore)),
+);
+
+effectIt.effect.each([false, true])(
+  "reads resume-fallback history only from the context boundary on (scheduled fresh run: %s)",
+  (scheduledFreshRun) =>
+    Effect.gen(function* () {
+      const { store, threadId, runs } = yield* seedTurnStartHistory({ scheduledFreshRun });
+      const current = runs.at(-1)!;
+      const fullHistory = yield* store.getTurnStartHistory(threadId);
+      const fullBoundary = contextBoundaryOrdinal({ runs, turnItems: fullHistory });
+      const expected = fullHistory.filter((item) =>
+        item.runId === null
+          ? fullBoundary === 0
+          : runs.some(
+              (source) =>
+                source.id === item.runId &&
+                source.ordinal >= fullBoundary &&
+                source.ordinal < current.ordinal &&
+                source.status !== "rolled_back",
+            ),
+      );
+      const { reads, store: recorded } = recordHistoryReads(store);
+      const recovery = yield* ProviderTurnStart.readRecoveryHistory(
+        recorded,
+        threadId,
+        runs,
+        current,
+      );
+
+      expect(recovery.boundary).toBe(fullBoundary);
+      expect(recovery.boundary).toBe(scheduledFreshRun ? 0 : 3);
+      expect(recovery.history).toEqual(expected);
+      expect(reads).toEqual(
+        scheduledFreshRun
+          ? [{ runIds: [runs[0]!.id, runs[1]!.id, runs[2]!.id], runless: true }]
+          : [{ runIds: [runs[2]!.id], runless: false }],
+      );
+    }).pipe(Effect.provide(turnStartHistoryStore)),
 );

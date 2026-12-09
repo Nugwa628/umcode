@@ -406,6 +406,22 @@ export interface RoleCap {
 
 type StoreResult<A> = Effect.Effect<A, OrchStoreError>;
 
+/** Matches the bubble ticker's 24-hour catch-all window. */
+const BUBBLE_RECENT_MS = 24 * 60 * 60_000;
+
+/** The smallest string above every string starting with `prefix`, in code point order (SQLite's UTF-8 order); null when none exists. */
+const prefixUpperBound = (prefix: string): string | null => {
+  const points = Array.from(prefix);
+  while (points.length > 0) {
+    const last = points.pop()!.codePointAt(0)!;
+    if (last < 0x10ffff) {
+      points.push(String.fromCodePoint(last === 0xd7ff ? 0xe000 : last + 1));
+      return points.join("");
+    }
+  }
+  return null;
+};
+
 export class OrchStore extends Context.Service<
   OrchStore,
   {
@@ -414,6 +430,8 @@ export class OrchStore extends Context.Service<
     readonly metaWithPrefix: (
       prefix: string,
     ) => StoreResult<ReadonlyArray<{ readonly key: string; readonly value: string }>>;
+    /** The stored value of every present key; absent keys are missing from the map. */
+    readonly metaMany: (keys: ReadonlyArray<string>) => StoreResult<ReadonlyMap<string, string>>;
     readonly deleteMeta: (key: string) => StoreResult<void>;
     readonly transaction: <A, E>(
       effect: Effect.Effect<A, E>,
@@ -487,7 +505,11 @@ export class OrchStore extends Context.Service<
         readonly liveFirst?: boolean;
       },
     ) => StoreResult<ReadonlyArray<MemberRow>>;
-    readonly liveMembersOfEnabledRoots: () => StoreResult<ReadonlyArray<MemberRow>>;
+    /** Every undeleted member of an enabled root, ended ones included: the membership cache is built from it. */
+    readonly membersOfEnabledRoots: () => StoreResult<ReadonlyArray<MemberRow>>;
+    readonly liveCandidateMembersOfEnabledRoots: () => StoreResult<ReadonlyArray<MemberRow>>;
+    /** Parents of a live or recently ended child; bubbled markers are not consulted because a reused child's member row can name an older task. */
+    readonly bubbleCandidateParents: () => StoreResult<ReadonlyArray<string>>;
     readonly membersByParent: (parentThreadId: string) => StoreResult<ReadonlyArray<MemberRow>>;
     readonly memberByTask: (taskId: string) => StoreResult<MemberRow | null>;
     readonly memberByChildRun: (childRunId: string) => StoreResult<MemberRow | null>;
@@ -545,6 +567,8 @@ export class OrchStore extends Context.Service<
     /** The roots whose leases expired, so the caller can refresh their counts. */
     readonly expireLeases: (nowIso: string) => StoreResult<ReadonlyArray<string>>;
     readonly pruneReleased: (beforeIso: string) => StoreResult<number>;
+    /** Deletes routes whose reservation row is gone; a route to a released reservation stays, since a refused one drives failover and any one replays its request. */
+    readonly pruneOrphanRoutes: () => StoreResult<number>;
     /** Every live agent; `treeCapped` leaves out owned worker roles, the count the tree limit applies to. */
     readonly activeCount: (
       rootThreadId: string,
@@ -1551,20 +1575,20 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
             AND (${capped} = 0 OR role_slug IS NULL
               OR role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'reserved'
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state <> 'released' AND r.state = 'reserved'
               AND (${capped} = 0 OR r.role_slug IS NULL
                 OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'remote_delegate'
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state <> 'released' AND r.state = 'bound' AND r.kind = 'remote_delegate'
               AND (${capped} = 0 OR r.role_slug IS NULL
                 OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'local_delegate'
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state <> 'released' AND r.state = 'bound' AND r.kind = 'local_delegate'
               AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.thread_id = r.child_thread_id)
               AND (${capped} = 0 OR r.role_slug IS NULL
                 OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'script_attempt'
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state <> 'released' AND r.state = 'bound' AND r.kind = 'script_attempt'
               AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.child_run_id = r.child_run_id)
               AND (${capped} = 0 OR r.role_slug IS NULL
                 OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
@@ -1624,12 +1648,37 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
         ON CONFLICT (key) DO UPDATE SET value = excluded.value`.pipe(Effect.asVoid),
     );
 
-  const metaWithPrefix: OrchStore["Service"]["metaWithPrefix"] = (prefix) =>
-    query(
+  const metaWithPrefix: OrchStore["Service"]["metaWithPrefix"] = (prefix) => {
+    const upper = prefixUpperBound(prefix);
+    return query(
       "Could not read orchestration metadata.",
-      sql<{ readonly key: string; readonly value: string }>`SELECT key, value FROM fork_orch_meta
-        WHERE substr(key, 1, ${prefix.length}) = ${prefix} ORDER BY key`,
+      upper === null
+        ? sql<{
+            readonly key: string;
+            readonly value: string;
+          }>`SELECT key, value FROM fork_orch_meta
+            WHERE key >= ${prefix} ORDER BY key`
+        : sql<{
+            readonly key: string;
+            readonly value: string;
+          }>`SELECT key, value FROM fork_orch_meta
+            WHERE key >= ${prefix} AND key < ${upper} ORDER BY key`,
     );
+  };
+
+  const metaMany: OrchStore["Service"]["metaMany"] = (keys) =>
+    keys.length === 0
+      ? Effect.succeed(new Map<string, string>())
+      : query(
+          "Could not read orchestration metadata.",
+          sql<{
+            readonly key: string;
+            readonly value: string;
+          }>`SELECT key, value FROM fork_orch_meta
+            WHERE key IN (SELECT value FROM json_each(${JSON.stringify(keys)}))`.pipe(
+            Effect.map((rows) => new Map(rows.map((row) => [row.key, row.value]))),
+          ),
+        );
 
   const deleteMeta: OrchStore["Service"]["deleteMeta"] = (key) =>
     query(
@@ -1996,14 +2045,41 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       ).pipe(Effect.map((rows) => rows.map(toMember))),
     );
 
-  const liveMembersOfEnabledRoots: OrchStore["Service"]["liveMembersOfEnabledRoots"] = () =>
+  const membersOfEnabledRoots: OrchStore["Service"]["membersOfEnabledRoots"] = () =>
     query(
-      "Could not list live members.",
+      "Could not list members of enabled roots.",
       sql<MemberDb>`SELECT m.* FROM fork_orch_members m
         JOIN fork_orch_modes o ON o.thread_id = m.root_thread_id
         WHERE o.enabled = 1 AND o.deleted_at IS NULL AND m.deleted_at IS NULL`.pipe(
         Effect.map((rows) => rows.map(toMember)),
       ),
+    );
+
+  const liveCandidateMembersOfEnabledRoots: OrchStore["Service"]["liveCandidateMembersOfEnabledRoots"] =
+    () =>
+      query(
+        "Could not list live members.",
+        sql<MemberDb>`SELECT m.* FROM fork_orch_members m
+          JOIN fork_orch_modes o ON o.thread_id = m.root_thread_id
+          WHERE o.enabled = 1 AND o.deleted_at IS NULL AND m.deleted_at IS NULL
+            AND m.ended_at IS NULL`.pipe(Effect.map((rows) => rows.map(toMember))),
+      );
+
+  const bubbleCandidateParents: OrchStore["Service"]["bubbleCandidateParents"] = () =>
+    query(
+      "Could not list bubble candidates.",
+      Effect.gen(function* () {
+        const since = DateTime.formatIso(
+          DateTime.subtract(yield* DateTime.now, { milliseconds: BUBBLE_RECENT_MS }),
+        );
+        const rows = yield* sql<{
+          readonly parent_thread_id: string;
+        }>`SELECT DISTINCT m.parent_thread_id FROM fork_orch_members m
+          JOIN fork_orch_modes o ON o.thread_id = m.root_thread_id
+          WHERE o.enabled = 1 AND o.deleted_at IS NULL AND m.deleted_at IS NULL
+            AND (m.ended_at IS NULL OR m.ended_at >= ${since})`;
+        return rows.map((row) => row.parent_thread_id);
+      }),
     );
 
   const membersByParent: OrchStore["Service"]["membersByParent"] = (parentThreadId) =>
@@ -2241,6 +2317,16 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       }>`DELETE FROM fork_orch_reservations WHERE state = 'released' AND updated_at < ${beforeIso} RETURNING id`.pipe(
         Effect.map((rows) => rows.length),
       ),
+    );
+
+  const pruneOrphanRoutes: OrchStore["Service"]["pruneOrphanRoutes"] = () =>
+    query(
+      "Could not prune request routes.",
+      sql<{
+        readonly origin_command_id: string;
+      }>`DELETE FROM fork_orch_request_routes
+        WHERE NOT EXISTS (SELECT 1 FROM fork_orch_reservations r WHERE r.id = active_reservation_id)
+        RETURNING origin_command_id`.pipe(Effect.map((rows) => rows.length)),
     );
 
   const activeCount: OrchStore["Service"]["activeCount"] = (rootThreadId, options) =>
@@ -2974,6 +3060,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     getMeta,
     setMeta,
     metaWithPrefix,
+    metaMany,
     deleteMeta,
     transaction,
     withThreadLock,
@@ -2995,7 +3082,9 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     upsertMember,
     getMember,
     membersOfRoot,
-    liveMembersOfEnabledRoots,
+    membersOfEnabledRoots,
+    liveCandidateMembersOfEnabledRoots,
+    bubbleCandidateParents,
     membersByParent,
     memberByTask,
     memberByChildRun,
@@ -3014,6 +3103,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     liveReservations,
     expireLeases,
     pruneReleased,
+    pruneOrphanRoutes,
     activeCount,
     getRoute,
     claimRoute,
@@ -3055,7 +3145,11 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
 export const layerFromSql = (options: StoreOptions = {}) => Layer.effect(OrchStore, make(options));
 
 export const layerFile = (filename: string, options: StoreOptions = {}) =>
-  layerFromSql(options).pipe(Layer.provide(NodeSqliteClient.layer({ filename })));
+  layerFromSql(options).pipe(
+    Layer.provide(
+      NodeSqliteClient.layer({ filename, spanAttributes: { "db.name": "orchestration" } }),
+    ),
+  );
 
 export const layerMemory = layerFile(":memory:");
 

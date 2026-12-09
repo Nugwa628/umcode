@@ -401,6 +401,7 @@ export const sweep = Effect.fn("OrchAdmission.sweep")(function* () {
   yield* store.pruneReleased(
     DateTime.formatIso(DateTime.subtract(at, { milliseconds: PRUNE_AFTER_MS })),
   );
+  yield* store.pruneOrphanRoutes();
 });
 
 const rootOfCaller = (callerThreadId: string) => {

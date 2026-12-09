@@ -8,8 +8,6 @@ export function ThreadStatusLine(props: {
   readonly actionLabel: string;
   readonly actionDisabled?: boolean;
   readonly onAction: () => void;
-  // Set for clock-dependent labels to trigger updates.
-  readonly clockMinute?: string;
 }) {
   return (
     <div

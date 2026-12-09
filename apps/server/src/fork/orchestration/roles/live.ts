@@ -86,7 +86,11 @@ const earliestUntil = (roles: RootRoles, now: number): number | undefined => {
   return times.length === 0 ? undefined : Math.min(...times);
 };
 
-const recompute = Effect.fn("OrchRoles.recompute")(function* () {
+/** `only` limits the pass to those roots; `expiries` keeps each computed root's next route expiry so a partial pass never forgets the others. */
+const recompute = Effect.fn("OrchRoles.recompute")(function* (
+  only: ReadonlySet<string> | undefined,
+  expiries: Map<string, number>,
+) {
   const store = yield* OrchStore;
   const registry = yield* ProviderRegistry.ProviderRegistry;
   setProviders(yield* registry.getProviders);
@@ -96,17 +100,20 @@ const recompute = Effect.fn("OrchRoles.recompute")(function* () {
   const enabled = (yield* store.listModes()).filter(
     (mode) => mode.enabled && mode.deletedAt === null,
   );
-  keepRoots(new Set(enabled.map((mode) => mode.threadId)));
-  let next: number | undefined;
+  const enabledIds = new Set(enabled.map((mode) => mode.threadId));
+  keepRoots(enabledIds);
+  for (const root of expiries.keys()) if (!enabledIds.has(root)) expiries.delete(root);
   for (const mode of enabled) {
+    if (only !== undefined && !only.has(mode.threadId)) continue;
     const roles = yield* computeRootRoles(mode.threadId);
     if (cacheRootRoles(mode.threadId, roles)) {
       Bus.publish({ type: "ops", rootThreadId: mode.threadId, sections: ["roles"] });
     }
     const at = earliestUntil(roles, now.epochMilliseconds);
-    if (at !== undefined && (next === undefined || at < next)) next = at;
+    if (at === undefined) expiries.delete(mode.threadId);
+    else expiries.set(mode.threadId, at);
   }
-  return next === undefined ? undefined : next - now.epochMilliseconds;
+  return expiries.size === 0 ? undefined : Math.min(...expiries.values()) - now.epochMilliseconds;
 });
 
 /** Keeps displayed routes true: role and cooldown changes, provider and settings changes, and the next expiry, coalesced at one second. */
@@ -115,24 +122,35 @@ export const liveRolesLayer = Layer.effectDiscard(
     const registry = yield* ProviderRegistry.ProviderRegistry;
     const settings = yield* ServerSettingsService.ServerSettingsService;
     const dirty = yield* Queue.sliding<true>(1);
-    const mark = Queue.offer(dirty, true).pipe(Effect.asVoid);
+    const pending = { all: false, roots: new Set<string>() };
+    const expiries = new Map<string, number>();
+    const mark = (root?: string) =>
+      Effect.suspend(() => {
+        if (root === undefined) pending.all = true;
+        else pending.roots.add(root);
+        return Queue.offer(dirty, true);
+      }).pipe(Effect.asVoid);
     const feed = yield* Bus.subscribe;
     yield* Effect.forkScoped(
       Stream.runForEach(
         feed.pipe(Stream.filter((event) => event.type === "roles" || event.type === "mode")),
-        () => mark,
+        (event) => mark(event.type === "roles" ? event.rootThreadId : undefined),
       ),
     );
-    yield* Effect.forkScoped(Stream.runForEach(registry.streamChanges, () => mark));
-    yield* Effect.forkScoped(Stream.runForEach(settings.streamChanges, () => mark));
+    yield* Effect.forkScoped(Stream.runForEach(registry.streamChanges, () => mark()));
+    yield* Effect.forkScoped(Stream.runForEach(settings.streamChanges, () => mark()));
     yield* Effect.forkScoped(
       Effect.gen(function* () {
-        let timer: Effect.Effect<void> = Effect.never;
+        let timer: Effect.Effect<boolean> = Effect.never;
         for (;;) {
-          yield* Effect.raceFirst(Queue.take(dirty), timer);
+          const expired = yield* Effect.raceFirst(Queue.take(dirty).pipe(Effect.as(false)), timer);
+          if (expired) pending.all = true;
           yield* Effect.sleep(COALESCE);
           yield* Queue.poll(dirty);
-          const wait = yield* recompute().pipe(
+          const only = pending.all ? undefined : new Set(pending.roots);
+          pending.all = false;
+          pending.roots.clear();
+          const wait = yield* recompute(only, expiries).pipe(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.failCause(cause as Cause.Cause<never>)
@@ -141,10 +159,13 @@ export const liveRolesLayer = Layer.effectDiscard(
                   }).pipe(Effect.as(undefined)),
             ),
           );
-          timer = wait === undefined ? Effect.never : Effect.sleep(Duration.millis(wait + 1));
+          timer =
+            wait === undefined
+              ? Effect.never
+              : Effect.sleep(Duration.millis(wait + 1)).pipe(Effect.as(true));
         }
       }),
     );
-    yield* mark;
+    yield* mark();
   }),
 );

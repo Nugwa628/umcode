@@ -123,11 +123,18 @@ export const threadBurnOf = (records: BurnRecords, fallback: Selection | null): 
 const cache: ThreadCache<BurnEntry | null> = makeThreadCache(32_768);
 const keepEntry = (entry: BurnEntry | null) => entry !== null;
 const dirtyRoots = new Set<string>();
+const tokenMovedRoots = new Set<string>();
 
-/** Drops a thread's entry (and stales its read in flight); its root's burn republishes within 5 s. */
+const markMoved = (rootThreadId: string | undefined) => {
+  if (rootThreadId === undefined) return;
+  dirtyRoots.add(rootThreadId);
+  tokenMovedRoots.add(rootThreadId);
+};
+
+/** Drops a thread's entry (and stales its read in flight); its root's burn and tree republish within 5 s. */
 export const invalidateThreadBurn = (threadId: string, rootThreadId: string | undefined): void => {
   cache.invalidate(threadId);
-  if (rootThreadId !== undefined) dirtyRoots.add(rootThreadId);
+  markMoved(rootThreadId);
 };
 
 const sameSelection = (a: Selection | undefined, b: Selection) =>
@@ -165,15 +172,23 @@ export const noteBurnEvent = (
       if (rootThreadId !== undefined) dirtyRoots.add(rootThreadId);
       const entry = cache.peek(event.threadId)?.value;
       const turn = event.payload;
-      if (entry == null) return cache.invalidate(event.threadId);
+      if (entry == null) {
+        markMoved(rootThreadId);
+        return cache.invalidate(event.threadId);
+      }
       if (turn.runAttemptId !== null) {
         const runId = entry.attemptToRun.get(turn.runAttemptId);
         if (runId === undefined || !entry.runSelection.has(runId)) {
+          markMoved(rootThreadId);
           return cache.invalidate(event.threadId);
         }
       }
+      const before = entry.summary;
       entry.turns.set(turn.id, turn);
       entry.summary = summarize(entry);
+      if (entry.summary.tokens !== before.tokens || entry.summary.unknown !== before.unknown) {
+        markMoved(rootThreadId);
+      }
       return;
     }
     case "thread.model-selection-updated":
@@ -191,6 +206,7 @@ export const resetBurnCache = (): void => {
 export const resetBurnForTests = (): void => {
   cache.clear();
   dirtyRoots.clear();
+  tokenMovedRoots.clear();
 };
 
 export const burnRetainedForTests = () => {
@@ -217,10 +233,19 @@ const readThreadBurn = Effect.fn("OrchBurn.read")(function* (threadId: string) {
   );
 });
 
-export const threadBurn = Effect.fn("OrchBurn.thread")(function* (threadId: string) {
+const readMissedBurn = Effect.fn("OrchBurn.thread")(function* (threadId: string) {
   const entry = yield* cache.get(threadId, readThreadBurn(threadId), keepEntry);
   return entry === null ? UNREADABLE : entry.summary;
 });
+
+/** A hit returns without a span; only a miss or a joined read pays for `OrchBurn.thread`. */
+export const threadBurn = (threadId: string) =>
+  Effect.suspend(() => {
+    const hit = cache.peek(threadId);
+    return hit === undefined
+      ? readMissedBurn(threadId)
+      : Effect.succeed(hit.value === null ? UNREADABLE : hit.value.summary);
+  });
 
 interface RoleShare {
   readonly roleSlug: string | null;
@@ -294,14 +319,20 @@ export const treeBurn = Effect.fn("OrchBurn.tree")(function* (rootThreadId: stri
   } satisfies TreeBurn;
 });
 
-/** Publishes `burn` for roots whose threads moved, at most every five seconds. */
+/** Publishes `burn` for roots whose threads moved, and `tree` too where token totals moved. */
+export const publishBurn = Effect.sync(() => {
+  for (const rootThreadId of dirtyRoots) {
+    Bus.publish({
+      type: "ops",
+      rootThreadId,
+      sections: tokenMovedRoots.has(rootThreadId) ? ["burn", "tree"] : ["burn"],
+    });
+  }
+  dirtyRoots.clear();
+  tokenMovedRoots.clear();
+});
+
+/** Runs `publishBurn` at most every five seconds. */
 export const burnLayer = Layer.effectDiscard(
-  Effect.forkScoped(
-    Effect.sync(() => {
-      for (const rootThreadId of dirtyRoots) {
-        Bus.publish({ type: "ops", rootThreadId, sections: ["burn"] });
-      }
-      dirtyRoots.clear();
-    }).pipe(Effect.repeat(Schedule.spaced(PUBLISH_EVERY))),
-  ),
+  Effect.forkScoped(publishBurn.pipe(Effect.repeat(Schedule.spaced(PUBLISH_EVERY)))),
 );

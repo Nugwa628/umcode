@@ -370,9 +370,11 @@ const guarded =
     );
 
 const rootOf = Effect.fn("orchestration.http.rootOf")(function* (threadId: string) {
-  const membership = yield* resolveMembership(threadId).pipe(
-    Effect.mapError(internal("Could not read the thread.")),
-  );
+  const membership =
+    cachedMembership(threadId) ??
+    (yield* resolveMembership(threadId).pipe(
+      Effect.mapError(internal("Could not read the thread.")),
+    ));
   return membership === null
     ? yield* Effect.fail(fail(404, "member_not_found", "That thread is not in an orchestration."))
     : membership;

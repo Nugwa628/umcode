@@ -312,7 +312,6 @@ describe("background-work banner Stop", () => {
       activePendingApproval: null as never,
       activePendingUserInput: null as never,
       gitStatusQuery: { refresh: () => undefined },
-      nowMinute: "",
       composerRef: { current: { focusAtEnd: () => undefined } } as never,
       composerDraftTarget: { kind: "thread", ref } as never,
       sendInFlightRef: { current: false },

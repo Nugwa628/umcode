@@ -141,7 +141,6 @@ import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
-import { useNowMinute } from "../hooks/useNowMinute";
 import {
   useEnvironmentIdentities,
   useConnectedEnvironmentIds,
@@ -385,9 +384,9 @@ interface SidebarThreadPartitionInput {
   readonly workingShelfEnabled: boolean;
   /** Boring mode: folders list active threads by the user's latest message. */
   readonly sortActiveBySend: boolean;
-  // Snooze wakes, the queued-turn grace and the Working shelf's exit grace depend
-  // on the clock, so the minute tick, the precise snooze-wake tick and the inbox
-  // tracker's expiry version are inputs: a new key repartitions.
+  // Snooze wakes and the Working shelf's exit grace depend on the clock, so the
+  // snooze-wake tick and the inbox tracker's expiry version are inputs: a new key
+  // repartitions. No minute tick: it would re-render every row for nothing.
   readonly clockKey: string;
 }
 
@@ -477,8 +476,7 @@ function useSidebarThreads(input: {
     inboxReturns.subscribe,
     inboxReturns.getSnapshot,
   );
-  const nowMinute = useNowMinute();
-  // Minute-quantized clocks would delay second-precise snooze wakes by up to a minute.
+  // The partition's only time boundary is a snooze wake; this clock advances exactly then.
   const snoozeWakeClock = useSnoozeWakeClock(threads);
   const [settledShelfExpanded, setSettledShelfExpanded] = useLocalStorage(
     SETTLED_SHELF_EXPANDED_KEY,
@@ -518,7 +516,7 @@ function useSidebarThreads(input: {
     optimisticDrop,
     workingShelfEnabled,
     sortActiveBySend: folderGroups !== null,
-    clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
+    clockKey: `${snoozeWakeClock}:${inboxReturnsVersion}`,
   });
 
   const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
@@ -658,6 +656,28 @@ function useSidebarThreads(input: {
       ),
     ]),
   };
+}
+
+type SidebarSortingStrategyInput = Parameters<typeof createSidebarSortingStrategy>[0];
+
+// The compiler does not cache the strategy, and a new one changes SortableContext's value,
+// which re-renders every row. Hold one until an input changes.
+function useSidebarSortingStrategy(input: SidebarSortingStrategyInput) {
+  const [held, setHeld] = useState(() => ({
+    input,
+    strategy: createSidebarSortingStrategy(input),
+  }));
+  const keys = new Set([...Object.keys(input), ...Object.keys(held.input)]);
+  const unchanged = [...keys].every((key) =>
+    Object.is(
+      input[key as keyof SidebarSortingStrategyInput],
+      held.input[key as keyof SidebarSortingStrategyInput],
+    ),
+  );
+  if (unchanged) return held.strategy;
+  const next = { input, strategy: createSidebarSortingStrategy(input) };
+  setHeld(next);
+  return next.strategy;
 }
 
 function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
@@ -2176,7 +2196,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           activeThreads,
           workingShelfEnabled,
         });
-  const sidebarSortingStrategy = createSidebarSortingStrategy({
+  const sidebarSortingStrategy = useSidebarSortingStrategy({
     items: sidebarListItems,
     enabled: !isContextDrag,
     boundaryLabelHeight: SIDEBAR_DRAG_LABEL_HEIGHT,

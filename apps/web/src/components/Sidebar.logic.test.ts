@@ -497,10 +497,7 @@ describe("resolveThreadStatusPill", () => {
     (connectionPhase, status, label) => {
       const thread = { ...baseThread, connectionPhase };
       expect(resolveSidebarThreadStatus(thread)).toBe(status);
-      expect(resolveThreadStatusPill({ thread })).toMatchObject({
-        label,
-        pulse: status === "working",
-      });
+      expect(resolveThreadStatusPill({ thread })).toMatchObject({ label });
       expect(thread.runtime.status).toBe("running");
     },
   );
@@ -526,20 +523,14 @@ describe("resolveThreadStatusPill", () => {
     }
   });
 
-  it("shows an active thread wait without a pulse and resumes Working when it ends", () => {
+  it("shows an active thread wait as Waiting and resumes Working when it ends", () => {
     const blocked = { ...baseThread, blockedOnThreadWait: true };
     expect(resolveSidebarThreadStatus(blocked)).toBe("waiting");
-    expect(resolveThreadStatusPill({ thread: blocked })).toMatchObject({
-      label: "Waiting",
-      pulse: false,
-    });
+    expect(resolveThreadStatusPill({ thread: blocked })).toMatchObject({ label: "Waiting" });
 
     const resumed = { ...blocked, blockedOnThreadWait: false };
     expect(resolveSidebarThreadStatus(resumed)).toBe("working");
-    expect(resolveThreadStatusPill({ thread: resumed })).toMatchObject({
-      label: "Working",
-      pulse: true,
-    });
+    expect(resolveThreadStatusPill({ thread: resumed })).toMatchObject({ label: "Working" });
   });
 
   it("shows waiting for an idle thread with pending background tasks", () => {
@@ -561,7 +552,6 @@ describe("resolveThreadStatusPill", () => {
       label: "Waiting",
       colorClass: "text-sidebar-muted-foreground",
       dotClass: "bg-sidebar-muted-foreground",
-      pulse: false,
     });
   });
 
@@ -579,7 +569,7 @@ describe("resolveThreadStatusPill", () => {
           },
         },
       }),
-    ).toMatchObject({ label: "Plan Ready", pulse: false });
+    ).toMatchObject({ label: "Plan Ready" });
   });
 
   it("does not manufacture completed state without a client visit marker", () => {
@@ -613,7 +603,7 @@ describe("resolveThreadStatusPill", () => {
           },
         },
       }),
-    ).toMatchObject({ label: "Completed", pulse: false });
+    ).toMatchObject({ label: "Completed" });
   });
 
   it("shows failed, not completed, when the unseen run failed", () => {
@@ -629,10 +619,7 @@ describe("resolveThreadStatusPill", () => {
         lastError: "Provider turn failed.",
       },
     };
-    expect(resolveThreadStatusPill({ thread: failed })).toMatchObject({
-      label: "Failed",
-      pulse: false,
-    });
+    expect(resolveThreadStatusPill({ thread: failed })).toMatchObject({ label: "Failed" });
     // The failure sends the thread to the inbox, so its pill must not say it is still waiting.
     const watching = {
       ...failed,

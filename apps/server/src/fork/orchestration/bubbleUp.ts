@@ -9,7 +9,14 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { forkParked } from "../../serverActivation.ts";
 import { attemptKeyOf } from "../workflows/names.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
-import { armBubbleWake, queued, requestBubble } from "./bubbleQueue.ts";
+import {
+  armBubbleWake,
+  markPending,
+  pendingParents,
+  queued,
+  requestBubble,
+  settlePending,
+} from "./bubbleQueue.ts";
 import { linkOf } from "./context.ts";
 import { deliver } from "./outbox.ts";
 import { OrchStore, type MemberRow, type OutboxRow } from "./store.ts";
@@ -25,7 +32,7 @@ const ATTEMPT_ENDED: ReadonlySet<string> = new Set(["settled", "refused", "stopp
 const WAKE_PENDING: ReadonlySet<string> = new Set(["pending", "claimed"]);
 const FRONTS_LIMIT = 50;
 const TICK = Duration.seconds(60);
-const RECENT_MS = 24 * 60 * 60_000;
+const RESEED_EVERY_TICKS = 10;
 const ID_MAX = 48;
 const RELOCK_ROUNDS = 4;
 
@@ -532,18 +539,20 @@ const reconcileTree: (
     if (children === null) return { results, pending: true };
     const live = children.filter((row) => row.deletedAt === null);
     if (live.length === 0) return { results, pending: false };
+    // Never pre-filter children by their member row: its task_id can lag a later task on a reused child.
     const discovered = yield* episodesOf(parentThreadId, live).pipe(
       Effect.catch(deferred(parentThreadId)),
     );
+    const markers = yield* store
+      .metaMany((discovered?.episodes ?? []).map(({ episode }) => bubbledKey(episode.key)))
+      .pipe(Effect.catch(deferred(parentThreadId)));
+    if (markers === null) return { results, pending: true };
     const below = new Set([...visiting, parentThreadId]);
     const descended = new Map<string, boolean>();
     const blocked = new Set<string>();
     for (const { child, episode } of discovered?.episodes ?? []) {
       if (blocked.has(child.threadId)) continue;
-      const bubbled = yield* store
-        .getMeta(bubbledKey(episode.key))
-        .pipe(Effect.catch(deferred(child.threadId)));
-      if (bubbled !== null) continue;
+      if (markers.has(bubbledKey(episode.key))) continue;
       if (!descended.has(child.threadId)) {
         const pass = below.has(child.threadId)
           ? { pending: false }
@@ -564,23 +573,13 @@ const reconcileTree: (
     };
   });
 
-/** Processes every canonical terminal episode of this parent's children that has not bubbled yet, oldest first, descendants first. */
+/** Processes every canonical terminal episode of this parent's children that has not bubbled yet, oldest first, descendants first. A parent stays in the pending set only while its pass left work back. */
 export const reconcile = Effect.fn("OrchBubble.reconcile")(function* (parentThreadId: string) {
-  return (yield* reconcileTree(parentThreadId, new Set())).results;
-});
-
-/** Parents with a live or recently ended child: the ticker's catch-all for episodes that were not quiet yet or whose member row lags. */
-const parentsToRecheck = Effect.fn("OrchBubble.parentsToRecheck")(function* () {
-  const store = yield* OrchStore;
-  const since = DateTime.toEpochMillis(yield* DateTime.now) - RECENT_MS;
-  const parents = new Set<string>();
-  for (const mode of yield* store.listModes()) {
-    if (!mode.enabled || mode.deletedAt !== null) continue;
-    for (const row of yield* store.membersOfRoot(mode.threadId)) {
-      if (row.endedAt === null || Date.parse(row.endedAt) >= since) parents.add(row.parentThreadId);
-    }
-  }
-  return [...parents];
+  const mark = pendingParents.get(parentThreadId);
+  const pass = yield* reconcileTree(parentThreadId, new Set());
+  if (pass.pending) markPending(parentThreadId);
+  else settlePending(parentThreadId, mark);
+  return pass.results;
 });
 
 const drainQueued = Effect.gen(function* () {
@@ -589,15 +588,29 @@ const drainQueued = Effect.gen(function* () {
   for (const parent of parents) yield* reconcile(parent);
 });
 
-/** Reconciles queued parents as they arrive and every ended child on a 60-second ticker. */
+/** Reconciles queued parents as they arrive; a 60-second ticker re-queues only the pending ones, seeded from the store at boot and every 10 minutes. */
 export const bubbleLayer = Layer.effectDiscard(
   forkParked(
     Effect.gen(function* () {
+      const store = yield* OrchStore;
+      let ticks = 0;
+      let seeded = false;
       const tick = Effect.gen(function* () {
-        for (const parent of yield* parentsToRecheck()) requestBubble(parent);
+        // The periodic re-seed backstops a missed requestBubble wake; settled parents drop out on their next pass.
+        if (!seeded || ticks % RESEED_EVERY_TICKS === 0) {
+          for (const parent of yield* store.bubbleCandidateParents()) markPending(parent);
+          seeded = true;
+        }
+        for (const parent of pendingParents.keys()) requestBubble(parent);
       });
       yield* Effect.forkScoped(
-        Effect.forever(Effect.sleep(TICK).pipe(Effect.andThen(tick), Effect.ignore)),
+        Effect.forever(
+          Effect.sleep(TICK).pipe(
+            Effect.andThen(Effect.sync(() => ticks++)),
+            Effect.andThen(tick),
+            Effect.ignore,
+          ),
+        ),
       );
       yield* tick.pipe(Effect.ignore);
       return yield* Effect.forever(

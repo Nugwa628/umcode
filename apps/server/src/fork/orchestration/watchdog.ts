@@ -1,4 +1,4 @@
-import { NodeId, ThreadId, type OrchestrationV2TurnItemStatus } from "@t3tools/contracts";
+import { NodeId, RunId, ThreadId, type OrchestrationV2TurnItemStatus } from "@t3tools/contracts";
 import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -12,14 +12,14 @@ import { evaluateBloat, isLeafWorker, sweepBloat } from "./bloat.ts";
 import { linkOf } from "./context.ts";
 import { deliver } from "./outbox.ts";
 import { providerSnapshot } from "./roles/cache.ts";
-import { OrchStore, type MemberRow, type ModeRow } from "./store.ts";
+import { OrchStore, type MemberRow, type ModeRow, type OrchStoreError } from "./store.ts";
 import type { TodoRow } from "./todoStore.ts";
 import { publishTodoChange } from "./todos.ts";
 import { readShellFactsMany, type NodeShellFacts } from "./treeCache.ts";
 
 const TICK = Duration.seconds(60);
 const ANTIGRAVITY_FLOOR_MS = 30 * 60_000;
-const BACKGROUND_KINDS: ReadonlySet<string> = new Set(["command", "monitor", "background_task"]);
+const DEFAULT_QUIET_MS = 9 * 60_000;
 const LIVE_TASK: ReadonlySet<string> = new Set(["pending", "running", "waiting"]);
 const ACTIVE_ITEM: ReadonlySet<OrchestrationV2TurnItemStatus> =
   new Set<OrchestrationV2TurnItemStatus>(["pending", "running", "waiting"]);
@@ -32,6 +32,8 @@ const quietThreads = new Set<string>();
 const clears = new Set<string>();
 const liveWorkDirty = new Set<string>();
 const liveWorkWritten = new Map<string, string>();
+// Threads whose last live-work refresh saw an active run; keeps an ended member with a live run in the quiet pass.
+const liveRuns = new Set<string>();
 let wakeClears: (() => void) | undefined;
 
 /** The follower reports every member activity event here; cheap and synchronous. */
@@ -56,6 +58,7 @@ export const resetWatchdogForTests = (): void => {
   clears.clear();
   liveWorkDirty.clear();
   liveWorkWritten.clear();
+  liveRuns.clear();
 };
 
 export interface QuietNoteInput {
@@ -95,39 +98,38 @@ const workerOf = (member: MemberRow) =>
       }
     : null;
 
-/** Evaluates one live member; raises the quiet flag and queues one note per episode. */
+/** Evaluates one member from its shell facts; raises the quiet flag and queues one note per episode. */
 export const evaluateQuiet = Effect.fn("OrchWatchdog.evaluate")(function* (
   member: MemberRow,
+  facts: NodeShellFacts | null,
   quietAfterMs: number,
   nowMs: number,
 ) {
-  const store = yield* OrchStore;
-  const threads = yield* ThreadManagementService.ThreadManagementService;
   const known = lastActivity.get(member.threadId);
   if (known !== undefined && nowMs - known < quietAfterMs) return false;
-  const shell = yield* threads.getThreadShell(ThreadId.make(member.threadId));
-  if (shell === null || shell.deletedAt !== null || shell.activeRunId === null) return false;
-  const last = known ?? DateTime.toEpochMillis(shell.updatedAt);
+  if (facts === null || facts.deleted) return false;
+  const last = known ?? facts.updatedAtMs;
   if (known === undefined) lastActivity.set(member.threadId, last);
-  const bgUnknown = isAntigravity(shell.providerInstanceId);
+  const runId = facts.activeRunId;
+  if (runId === null) return false;
+  const bgUnknown = isAntigravity(facts.providerInstanceId);
   const threshold = bgUnknown ? Math.max(quietAfterMs, ANTIGRAVITY_FLOOR_MS) : quietAfterMs;
   if (nowMs - last < threshold) return false;
   if (
-    (shell.pendingBackgroundTasks ?? []).some(
-      (task) =>
-        BACKGROUND_KINDS.has(task.kind) &&
-        !isPullRequestWatchTask(task) &&
-        (task.awaited === true || task.runId === shell.activeRunId),
+    facts.backgroundTasks.some(
+      (task) => !isPullRequestWatchTask(task) && (task.awaited || task.runId === runId),
     )
   )
     return false;
-  if (shell.pendingRuntimeRequest !== null || shell.blockedOnThreadWait === true) return false;
+  if (facts.pendingRequest !== null || facts.blockedOnThreadWait) return false;
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
   const records = yield* threads.getThreadRecords(
     ThreadId.make(member.threadId),
     ["runtimeRequests", "turnItems", "subagents"],
     {
       runtimeRequestStatuses: ["pending"],
-      turnItemRunId: shell.activeRunId,
+      turnItemRunId: RunId.make(runId),
       omitSettledSubagents: true,
     },
   );
@@ -207,6 +209,8 @@ export const refreshLiveWork = Effect.fn("OrchWatchdog.refreshLiveWork")(functio
   const shells = yield* readShellFactsMany(threads, ids);
   for (const threadId of ids) {
     const work = liveWorkOf(shells.get(threadId) ?? null);
+    if (work?.run === true) liveRuns.add(threadId);
+    else liveRuns.delete(threadId);
     const value = work === null ? null : encodeLiveWork(work);
     if ((liveWorkWritten.get(threadId) ?? null) === value) continue;
     if (value === null) yield* store.deleteMeta(`${LIVE_WORK_PREFIX}${threadId}`);
@@ -216,35 +220,49 @@ export const refreshLiveWork = Effect.fn("OrchWatchdog.refreshLiveWork")(functio
   }
 });
 
-const treeThreadIds = Effect.fn("OrchWatchdog.treeThreadIds")(function* () {
+/** Unended members of enabled roots, plus ended ones whose thread still runs; history never enters. */
+const quietCandidates = Effect.fn("OrchWatchdog.candidates")(function* (
+  modeOf: (rootThreadId: string) => Effect.Effect<ModeRow | null, OrchStoreError>,
+) {
   const store = yield* OrchStore;
-  const ids: Array<string> = [];
-  for (const mode of yield* store.listModes()) {
-    if (!mode.enabled || mode.deletedAt !== null) continue;
-    ids.push(mode.threadId);
-    for (const row of yield* store.membersOfRoot(mode.threadId)) {
-      if (row.deletedAt === null) ids.push(row.threadId);
-    }
+  const candidates = [...(yield* store.liveCandidateMembersOfEnabledRoots())];
+  const listed = new Set(candidates.map((member) => member.threadId));
+  for (const threadId of liveRuns) {
+    if (listed.has(threadId)) continue;
+    const member = yield* store.getMember(threadId);
+    if (member === null || member.deletedAt !== null) continue;
+    const mode = yield* modeOf(member.rootThreadId);
+    if (mode === null || !mode.enabled || mode.deletedAt !== null) continue;
+    candidates.push(member);
   }
-  return ids;
+  return candidates;
 });
 
 export const quietPass = Effect.fn("OrchWatchdog.pass")(function* () {
   const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
   const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
   const modes = new Map<string, ModeRow | null>();
+  const modeOf = (rootThreadId: string) =>
+    Effect.suspend(() => {
+      const cached = modes.get(rootThreadId);
+      if (cached !== undefined) return Effect.succeed(cached);
+      return store
+        .getMode(rootThreadId)
+        .pipe(Effect.tap((mode) => Effect.sync(() => modes.set(rootThreadId, mode))));
+    });
   const rolesBySlug = new Map((yield* store.listRoles()).map((role) => [role.slug, role] as const));
   const keep = new Map<string, string | null>();
   const liveIds = new Set<string>();
-  for (const member of yield* store.liveMembersOfEnabledRoots()) {
-    if (member.deletedAt !== null) continue;
-    let mode = modes.get(member.rootThreadId);
-    if (mode === undefined) {
-      mode = yield* store.getMode(member.rootThreadId);
-      modes.set(member.rootThreadId, mode);
-    }
-    const after = mode?.quietAfterMs ?? 9 * 60_000;
-    yield* evaluateQuiet(member, after, nowMs).pipe(
+  const candidates = yield* quietCandidates(modeOf);
+  const facts = yield* readShellFactsMany(
+    threads,
+    candidates.map((member) => member.threadId),
+  );
+  for (const member of candidates) {
+    const mode = yield* modeOf(member.rootThreadId);
+    const after = mode?.quietAfterMs ?? DEFAULT_QUIET_MS;
+    yield* evaluateQuiet(member, facts.get(member.threadId) ?? null, after, nowMs).pipe(
       Effect.catch((error: { readonly message?: string }) =>
         Effect.logWarning("Orchestration watchdog skipped a member.", {
           threadId: member.threadId,
@@ -278,7 +296,11 @@ export const quietPass = Effect.fn("OrchWatchdog.pass")(function* () {
       }),
     ),
   );
-  yield* refreshLiveWork(yield* treeThreadIds());
+  // Other members gain live work only through events, which the 5 s dirty flush already covers.
+  const roots = (yield* store.listModes()).flatMap((mode) =>
+    mode.enabled && mode.deletedAt === null ? [mode.threadId] : [],
+  );
+  yield* refreshLiveWork([...roots, ...facts.keys(), ...liveWorkWritten.keys()]);
 });
 
 const flushDirtyLiveWork = Effect.fn("OrchWatchdog.flushDirtyLiveWork")(function* () {

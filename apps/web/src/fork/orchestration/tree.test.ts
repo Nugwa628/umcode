@@ -11,6 +11,7 @@ import {
   isRecentlyEndedTreeNode,
   nextRecentlyEndedExpiryMs,
   RECENTLY_ENDED_MS,
+  sameTreeNode,
   subtreeOf,
   type TreeFocus,
 } from "./tree";
@@ -525,5 +526,29 @@ describe("viewAgentTree", () => {
       );
       expect(nextRecentlyEndedExpiryMs(nodes, endedAt + 50_000)).toBeNull();
     });
+  });
+});
+
+describe("sameTreeNode", () => {
+  const base = () =>
+    node("a", null, 0, {
+      role: { slug: "lead", label: "Lead", kind: "core", glyph: "g", tint: "amber" } as never,
+      todo: { id: "t", title: "Work", status: "open" },
+      flags: [{ kind: "needs_recheck" }],
+      progress: { done: 1, total: 2, ownDone: 1, ownTotal: 1, childrenDone: 0, childrenTotal: 1 },
+    });
+
+  it("equals a separately built node with the same values", () => {
+    expect(sameTreeNode(base(), base())).toBe(true);
+  });
+
+  it("sees a change in a nested or optional field", () => {
+    expect(sameTreeNode(base(), { ...base(), tokens: { total: 1, unknown: false } })).toBe(false);
+    expect(sameTreeNode(base(), { ...base(), flags: [] })).toBe(false);
+    expect(
+      sameTreeNode(base(), { ...base(), todo: { id: "t", title: "Work", status: "done" } }),
+    ).toBe(false);
+    expect(sameTreeNode(base(), { ...base(), progress: null })).toBe(false);
+    expect(sameTreeNode(base(), { ...base(), callName: "x" })).toBe(false);
   });
 });

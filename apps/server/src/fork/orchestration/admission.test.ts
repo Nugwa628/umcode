@@ -646,6 +646,36 @@ it.effect("tells the dock when a lease expires on a sweep", () =>
   }).pipe(Effect.provide(env())),
 );
 
+it.effect("sweeps a route away only once its released reservation is pruned", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const key = "command:mcp:ns:delegate-task:routed";
+    const slot = yield* reserveSlot(request(key));
+    if (slot._tag !== "Reserved") return expect.unreachable("expected a reserved slot");
+    yield* store.claimRoute(
+      {
+        originCommandId: key,
+        rootThreadId: "root",
+        activeAttempt: 0,
+        activeClientRequestId: key,
+        activeCommandId: key,
+        activeReservationId: slot.row.id,
+        targetJson: "null",
+        routeJson: "{}",
+      },
+      null,
+    );
+    yield* releaseSlot(slot.row, "terminal");
+    yield* TestClock.adjust("1 day");
+    yield* sweep();
+    expect(yield* store.getRoute(key)).not.toBeNull();
+    yield* TestClock.adjust("7 days");
+    yield* sweep();
+    expect(yield* store.getReservation(slot.row.id)).toBeNull();
+    expect(yield* store.getRoute(key)).toBeNull();
+  }).pipe(Effect.provide(env())),
+);
+
 it.effect("tells the dock when a sweep abandons a receipt-less local reservation", () =>
   Effect.gen(function* () {
     const store = yield* OrchStore;

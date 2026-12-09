@@ -187,22 +187,35 @@ export const NO_MEMBER_ATOM = Atom.make<MemberRole | undefined>(undefined).pipe(
 // A snapshot answers first; a truncated one asks once per stamp, so a root switched on or a `members` event ends a cached answer.
 export const memberRoleAtomFamily = Atom.family((key: string) => {
   const { threadId } = parseThreadKey(key);
+  let previous: MemberRole | undefined;
+  // Keeps the previous answer when root and role are unchanged, so a summary-only modes update does not re-render the chrome.
+  const keep = (next: MemberRole): MemberRole => {
+    if (
+      previous !== undefined &&
+      previous.rootThreadId === next.rootThreadId &&
+      previous.role === next.role
+    ) {
+      return previous;
+    }
+    previous = next;
+    return next;
+  };
   return Atom.make((get): MemberRole | undefined => {
     const state = get(modesAtom);
     if (state?._tag !== "Ready" || state.roots.has(threadId)) return undefined;
     const hit = state.members.get(threadId);
     if (hit !== undefined) {
-      return {
+      return keep({
         rootThreadId: hit.rootThreadId,
         role: hit.roleSlug === null ? null : (state.roles.get(hit.roleSlug) ?? null),
-      };
+      });
     }
     // A snapshot that lists every member makes a miss final.
     if (!state.truncated) return undefined;
     const stamp = `${threadId}|${state.epoch}|${state.memberEpochs.get(threadId) ?? 0}`;
     const fetched = Option.getOrUndefined(AsyncResult.value(get(memberFetchAtomFamily(stamp))));
     if (fetched?._tag !== "Ok") return undefined;
-    return { rootThreadId: fetched.data.rootThreadId, role: fetched.data.role };
+    return keep({ rootThreadId: fetched.data.rootThreadId, role: fetched.data.role });
   }).pipe(Atom.withLabel(`fork-orchestration:member:${key}`));
 });
 

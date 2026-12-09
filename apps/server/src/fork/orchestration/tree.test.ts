@@ -339,6 +339,7 @@ it.effect("shows an open blocking question as waiting and counts what a parent m
     noteTreeEvent({
       type: "subagent.updated",
       threadId: "lead",
+      occurredAt: DateTime.makeUnsafe(0),
       payload: { id: "task-leaf", status: "completed" },
     } as never);
     yield* store.questions.cancelAsked(["leaf"], "test", "all");
@@ -650,6 +651,7 @@ it.effect("caches subagent statuses until the owner's subagent.updated", () => {
     noteTreeEvent({
       type: "subagent.updated",
       threadId: ThreadId.make("root"),
+      occurredAt: DateTime.makeUnsafe(0),
       payload: { id: "task-lead", status: "completed" },
     } as never);
     expect(

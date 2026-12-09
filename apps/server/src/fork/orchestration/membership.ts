@@ -188,7 +188,7 @@ export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* (
   const modes = (yield* store.listModes()).filter(
     (mode) => mode.enabled && mode.deletedAt === null,
   );
-  const members = yield* store.liveMembersOfEnabledRoots();
+  const members = yield* store.membersOfEnabledRoots();
   replaceReservedRoles(yield* store.reservedChildRoles());
   const roles = new Map<string, string>();
   for (const row of members) {
@@ -866,7 +866,6 @@ const LIVE_WORK_EVENTS: ReadonlySet<string> = new Set([
 const TREE_EVENTS: ReadonlySet<string> = new Set([
   "run.created",
   "run.updated",
-  "provider-turn.updated",
   "node.updated",
   "runtime-request.updated",
   "provider-thread.updated",
@@ -886,7 +885,7 @@ const TREE_ITEMS: ReadonlySet<string> = new Set([
   "dynamic_tool",
   "subagent",
 ]);
-// Card facts and native progress change on these; assistant streaming never pings.
+// Card facts and native progress change on these; assistant streaming never pings, and token ticks ride the burn publish.
 const changesTreeNode = (event: OrchestrationV2DomainEvent): boolean =>
   TREE_EVENTS.has(event.type) ||
   (event.type === "turn-item.updated" && TREE_ITEMS.has(event.payload.type)) ||

@@ -11,6 +11,8 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { DEFAULT_ROLE_GUIDELINES } from "./roles/catalog.ts";
@@ -2758,5 +2760,216 @@ it.effect("leaves custom roles that clash with the fan-out slugs untouched", () 
       revision: 2,
     });
     expect(roles.filter((row) => row.owned_by !== null)).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+const planDetails = (filename: string, statement: string) => {
+  const db = new NodeSqlite.DatabaseSync(filename);
+  try {
+    const params = Array.from({ length: statement.split("?").length - 1 }, () => "root");
+    return db
+      .prepare(`EXPLAIN QUERY PLAN ${statement}`)
+      .all(...params)
+      .map((row) => String(row.detail));
+  } finally {
+    db.close();
+  }
+};
+
+const preparedWhile = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const spy = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare");
+    try {
+      yield* effect;
+      return spy.mock.calls.map(([statement]) => String(statement));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+const member = (
+  threadId: string,
+  over: Partial<Parameters<OrchStore["Service"]["upsertMember"]>[0]> = {},
+) => ({
+  threadId,
+  rootThreadId: "root",
+  parentThreadId: "root",
+  depth: 1,
+  kind: "subagent" as const,
+  source: "delegate" as const,
+  ...over,
+});
+
+it.effect("keeps ended members in membersOfEnabledRoots but not in the live candidates", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.putMode("off", { enabled: false, source: "owner" }, null);
+      yield* store.upsertMember(member("live"));
+      yield* store.upsertMember(member("ended"));
+      yield* store.upsertMember(member("deleted"));
+      yield* store.upsertMember(
+        member("elsewhere", { rootThreadId: "off", parentThreadId: "off" }),
+      );
+      yield* store.markEnded("ended", "2026-12-01T00:00:00.000Z");
+      yield* store.softDeleteMember("deleted", "2026-12-01T00:00:00.000Z");
+      const ids = (rows: ReadonlyArray<{ readonly threadId: string }>) =>
+        rows.map((row) => row.threadId).toSorted();
+      expect(ids(yield* store.membersOfEnabledRoots())).toEqual(["ended", "live"]);
+      expect(ids(yield* store.liveCandidateMembersOfEnabledRoots())).toEqual(["live"]);
+    }),
+  ),
+);
+
+it.effect("reads many meta keys at once and leaves missing keys out", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.setMeta("a", "1");
+      yield* store.setMeta("b", "2");
+      const found = yield* store.metaMany(["a", "missing", "b", "a"]);
+      expect([...found]).toEqual([
+        ["a", "1"],
+        ["b", "2"],
+      ]);
+      expect((yield* store.metaMany([])).size).toBe(0);
+      const many = Array.from({ length: 5_000 }, (_, index) => `k${index}`);
+      yield* store.setMeta("k4999", "last");
+      expect([...(yield* store.metaMany(many))]).toEqual([["k4999", "last"]]);
+    }),
+  ),
+);
+
+it.effect("returns exactly the keys under a prefix, at the range boundaries", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const keys = [
+        "cascad",
+        "cascade9",
+        "cascade:",
+        "cascade:a",
+        "cascade:\u{10FFFF}",
+        "cascade;",
+        "cascadf",
+        "z\u{10FFFF}",
+        "z\u{10FFFF}x",
+        "{",
+        "a\u{1F600}",
+        "a\u{1F600}x",
+        "a\u{1F601}",
+        "a\uFFFF",
+      ];
+      for (const key of keys) yield* store.setMeta(key, key.length.toString());
+      const under = (prefix: string) =>
+        store.metaWithPrefix(prefix).pipe(Effect.map((rows) => rows.map((row) => row.key)));
+      expect(yield* under("cascade:")).toEqual(["cascade:", "cascade:a", "cascade:\u{10FFFF}"]);
+      expect(yield* under("z\u{10FFFF}")).toEqual(["z\u{10FFFF}", "z\u{10FFFF}x"]);
+      expect(yield* under("a\u{1F600}")).toEqual(["a\u{1F600}", "a\u{1F600}x"]);
+      expect(yield* under("none:")).toEqual([]);
+      expect(yield* under("")).toEqual(expect.arrayContaining(keys));
+    }),
+  ),
+);
+
+it.effect("plans metaWithPrefix and countActive as index searches", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    const statements = yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      return yield* preparedWhile(
+        Effect.gen(function* () {
+          yield* store.metaWithPrefix("cascade:");
+          yield* store.activeCount("root", { treeCapped: true });
+        }),
+      );
+    }).pipe(Effect.provide(layerFile(filename)));
+    const find = (needle: string) => statements.find((statement) => statement.includes(needle))!;
+    const prefixPlan = planDetails(filename, find("FROM fork_orch_meta"));
+    expect(prefixPlan.join("\n")).toMatch(/SEARCH fork_orch_meta USING .*key>\? AND key<\?/);
+    expect(prefixPlan.some((detail) => detail.startsWith("SCAN"))).toBe(false);
+    const countPlan = planDetails(filename, find("AS n")).join("\n");
+    expect(countPlan).toContain("fork_orch_reservations_live");
+    expect(countPlan).not.toMatch(/SCAN r\b/);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("lists parents of live or recently ended children, bubbled markers notwithstanding", () =>
+  inMemory(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-12-09T12:00:00.000Z"));
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.putMode("off", { enabled: false, source: "owner" }, null);
+      const child = (
+        threadId: string,
+        parent: string,
+        endedAt: string | null,
+        over: Partial<Parameters<OrchStore["Service"]["upsertMember"]>[0]> = {},
+      ) =>
+        Effect.gen(function* () {
+          yield* store.upsertMember(
+            member(threadId, { parentThreadId: parent, taskId: `task-${threadId}`, ...over }),
+          );
+          if (endedAt !== null) yield* store.markEnded(threadId, endedAt);
+        });
+      const recent = "2026-12-09T11:00:00.000Z";
+      yield* child("c-live", "p-live", null);
+      yield* child("c-new", "p-new", recent);
+      // The member row's task already bubbled, but a later task on the reused child may not have.
+      yield* child("c-reused", "p-reused", recent);
+      yield* store.setMeta("bubbled:c-reused:task-c-reused", recent);
+      yield* child("c-old", "p-old", "2026-12-01T00:00:00.000Z");
+      yield* child("c-gone", "p-gone", recent);
+      yield* store.softDeleteMember("c-gone", recent);
+      yield* child("w-done", "p-wdone", recent, {
+        kind: "script_worker",
+        taskId: null,
+        scriptRunId: "run",
+        callName: "call",
+        attempt: 2,
+      });
+      yield* store.setMeta("bubbled:run:call~a2", recent);
+      yield* child("c-off", "p-off", null, { rootThreadId: "off" });
+      expect((yield* store.bubbleCandidateParents()).toSorted()).toEqual([
+        "p-live",
+        "p-new",
+        "p-reused",
+        "p-wdone",
+      ]);
+    }),
+  ),
+);
+
+it.effect("prunes only routes whose reservation row is gone", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      const claim = (origin: string, reservationId: string) => ({
+        originCommandId: origin,
+        rootThreadId: "root",
+        activeAttempt: 0,
+        activeClientRequestId: origin,
+        activeCommandId: origin,
+        activeReservationId: reservationId,
+        targetJson: "null",
+        routeJson: "{}",
+      });
+      yield* store.reserve(reservation("live"), null);
+      yield* store.reserve(reservation("released"), null);
+      yield* store.releaseReservation("id-released", "terminal");
+      yield* store.claimRoute(claim("o-live", "id-live"), null);
+      yield* store.claimRoute(claim("o-released", "id-released"), null);
+      yield* store.claimRoute(claim("o-missing", "id-missing"), null);
+      expect(yield* store.pruneOrphanRoutes()).toBe(1);
+      expect(yield* store.getRoute("o-missing")).toBeNull();
+      expect(yield* store.getRoute("o-live")).not.toBeNull();
+      expect(yield* store.getRoute("o-released")).not.toBeNull();
+      expect(yield* store.pruneOrphanRoutes()).toBe(0);
+    }).pipe(Effect.provide(layerFile(filename)));
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

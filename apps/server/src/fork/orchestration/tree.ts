@@ -20,7 +20,7 @@ import {
   subagentStatusCache,
   type NodeShellFacts,
 } from "./treeCache.ts";
-import { threadBurn } from "./usage/burn.ts";
+import { threadBurn, type ThreadBurn } from "./usage/burn.ts";
 import {
   QUESTION_OPEN_PER_ROOT,
   TREE_NODE_LIMIT,
@@ -150,32 +150,29 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
   }
   const records = yield* readTaskStatuses(threads, owners);
   const shells = yield* readShellFactsMany(threads, picked);
-  const marks = yield* treeMarks(picked);
-  const rawNodes = yield* Effect.forEach(
-    picked,
-    (id) =>
-      nodeOf(
-        shells.get(id) ?? null,
-        id,
-        byThread.get(id) ?? null,
-        request.rootThreadId,
-        records,
-        asked.get(id) ?? null,
-        toAnswer.get(id) ?? 0,
-      ).pipe(
-        Effect.map((node): OpsTreeNode | null =>
-          node === null
-            ? null
-            : {
-                ...node,
-                todo: marks.todos.get(id) ?? null,
-                flags: marks.flags.get(id) ?? [],
-              },
-        ),
-      ),
+  const readable = picked.flatMap((id) => {
+    const facts = shells.get(id) ?? null;
+    return facts === null ? [] : [{ id, facts }];
+  });
+  const burned = yield* Effect.forEach(
+    readable,
+    ({ id, facts }) => Effect.map(threadBurn(id), (usage) => ({ id, facts, usage })),
     { concurrency: 8 },
   );
-  const builtNodes = rawNodes.filter((node): node is OpsTreeNode => node !== null);
+  const marks = yield* treeMarks(picked);
+  const builtNodes: ReadonlyArray<OpsTreeNode> = burned.map(({ id, facts, usage }) => {
+    const node = nodeOf(
+      facts,
+      id,
+      byThread.get(id) ?? null,
+      request.rootThreadId,
+      records,
+      asked.get(id) ?? null,
+      toAnswer.get(id) ?? 0,
+      usage,
+    );
+    return { ...node, todo: marks.todos.get(id) ?? null, flags: marks.flags.get(id) ?? [] };
+  });
   const progress =
     request.progress === true
       ? yield* buildProgress({
@@ -193,6 +190,7 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
           return nodeProgress === undefined ? node : { ...node, progress: nodeProgress };
         });
   const active = yield* store.activeCount(request.rootThreadId);
+  yield* Effect.annotateCurrentSpan({ nodes: nodes.length, truncated });
   return { nodes, truncated, active };
 });
 
@@ -406,18 +404,17 @@ const resolveNodeStatus = (input: {
       : settled;
 };
 
-const nodeOf = Effect.fn("OrchTree.node")(function* (
-  facts: NodeShellFacts | null,
+const nodeOf = (
+  facts: NodeShellFacts,
   threadId: string,
   row: MemberRow | null,
   rootThreadId: string,
   taskStatuses: ReadonlyMap<string, string>,
   openQuestion: QuestionRow | null,
   questionsToAnswer: number,
-) {
+  usage: ThreadBurn,
+): TreeNode => {
   const id = ThreadId.make(threadId);
-  if (facts === null) return null;
-  const usage = yield* threadBurn(threadId);
   const status = resolveNodeStatus({
     taskStatus: row?.taskId == null ? undefined : taskStatuses.get(row.taskId),
     ended: row?.endedAt != null,
@@ -467,4 +464,4 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
     endedAt: row?.endedAt ?? null,
   };
   return rootThreadId === threadId ? { ...node, kind: "root" as const } : node;
-});
+};

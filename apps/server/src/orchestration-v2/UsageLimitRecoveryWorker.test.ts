@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { RunId, ThreadId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import { OrchestrationV2DomainEvent, RunId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -14,7 +14,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
-import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import { affectsLimitRecovery, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {
@@ -69,6 +69,139 @@ it.effect("idle sweeps skip SQL until the next wake time or a relevant event", (
     }).pipe(Effect.provide(layer));
   }),
 );
+
+it.effect("forces a sweep after 60 seconds with no relevant events", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+    const startMs = Date.parse("2026-07-01T09:00:00.000Z");
+    const queries = yield* Queue.unbounded<number>();
+    const layer = UsageLimitRecoveryWorker.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Scheduler.layer,
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getLimitRecoveryCandidates: () =>
+              Clock.currentTimeMillis.pipe(
+                Effect.flatMap((nowMs) => Queue.offer(queries, nowMs - startMs)),
+                Effect.as([]),
+              ),
+            // Nothing is armed, so only the forced sweep can scan again.
+            getLimitRecoveryWakeAt: () => Effect.succeed(null),
+          }),
+          Layer.mock(ThreadManagement.ThreadManagementService)({}),
+          Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed({
+              autoResumeLimitedThreads: true,
+              snoozeLimitedThreads: false,
+            } as never),
+            streamChanges: Stream.never,
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      assert.equal(yield* Queue.take(queries), 0);
+      yield* TestClock.adjust("55 seconds");
+      assert.equal(yield* Queue.size(queries), 0);
+      yield* TestClock.adjust("5 seconds");
+      assert.equal(yield* Queue.take(queries), 60_000);
+      yield* TestClock.adjust("55 seconds");
+      assert.equal(yield* Queue.size(queries), 0);
+      yield* TestClock.adjust("5 seconds");
+      assert.equal(yield* Queue.take(queries), 120_000);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+const domainEventTypes = OrchestrationV2DomainEvent.members.flatMap((member) => {
+  const type = member.fields.type;
+  return "literals" in type ? type.literals : [type.literal];
+});
+
+describe("affectsLimitRecovery", () => {
+  it("classifies every domain event type", () => {
+    assert.deepEqual(
+      Object.keys(UsageLimitRecoveryWorker.limitRecoveryTriggers).toSorted(),
+      domainEventTypes.toSorted(),
+    );
+  });
+
+  it("invalidates for the events that can change recovery", () => {
+    for (const type of [
+      "thread.archived",
+      "thread.unarchived",
+      "thread.deleted",
+      "thread.settled",
+      "thread.unsettled",
+      "thread.snoozed",
+      "thread.unsnoozed",
+      "thread.pinned",
+      "thread.provider-switched",
+      "thread.metadata-updated",
+      "runtime-request.updated",
+      "provider-session.attached",
+      "provider-session.updated",
+      "provider-session.detached",
+    ]) {
+      assert.isTrue(affectsLimitRecovery({ type, payload: {} } as never), type);
+    }
+  });
+
+  it("ignores high-volume events that cannot change recovery", () => {
+    for (const type of [
+      "thread.visited",
+      "thread.marked-unread",
+      "run.created",
+      "run-attempt.updated",
+      "node.updated",
+      "provider-turn.updated",
+      "message.updated",
+      "checkpoint.captured",
+    ]) {
+      assert.isFalse(affectsLimitRecovery({ type, payload: {} } as never), type);
+    }
+  });
+
+  it("checks the run status", () => {
+    assert.isTrue(
+      affectsLimitRecovery({ type: "run.updated", payload: { status: "failed" } } as never),
+    );
+    assert.isTrue(
+      affectsLimitRecovery({
+        type: "run.updated",
+        payload: { status: "cancelled", startedAt: null },
+      } as never),
+    );
+    assert.isFalse(
+      affectsLimitRecovery({
+        type: "run.updated",
+        payload: { status: "cancelled", startedAt: "2026-07-01T10:00:00.000Z" },
+      } as never),
+    );
+    for (const status of ["running", "completed", "interrupted", "waiting"]) {
+      assert.isFalse(
+        affectsLimitRecovery({
+          type: "run.updated",
+          payload: { status, startedAt: null },
+        } as never),
+        status,
+      );
+    }
+  });
+
+  it("checks the turn item type", () => {
+    assert.isTrue(
+      affectsLimitRecovery({ type: "turn-item.updated", payload: { type: "error" } } as never),
+    );
+    assert.isFalse(
+      affectsLimitRecovery({
+        type: "turn-item.updated",
+        payload: { type: "assistant_message" },
+      } as never),
+    );
+  });
+});
 
 const HOUR_MS = 60 * 60 * 1000;
 const nowMs = Date.parse("2026-10-19T12:00:00.000Z");

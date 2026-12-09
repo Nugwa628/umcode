@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -16,7 +16,9 @@ import {
   guidelineContext,
   guidelineSummaries,
   readRepoGuideline,
+  readRepoGuidelineCached,
   renderRoleGuidelines,
+  resetGuidelineCacheForTests,
   roleGuidelinesFor,
   roleGuidelinesOrNull,
   roleGuidelinesPreview,
@@ -747,6 +749,121 @@ describe("guideline context", () => {
         } finally {
           NodeFS.rmSync(root, { recursive: true, force: true });
         }
+      }),
+    ),
+  );
+});
+
+describe("readRepoGuidelineCached", () => {
+  const withCountedCheckout = (
+    body: (checkout: {
+      readonly root: string;
+      readonly file: string;
+      readonly reads: () => number;
+      readonly read: (slug?: string) => Effect.Effect<RepoSection>;
+    }) => Effect.Effect<void>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        resetGuidelineCacheForTests();
+        const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "guidelines-cache-"));
+        const open = vi.spyOn(NodeFS.promises, "open");
+        return { root, open };
+      }),
+      ({ root, open }) =>
+        body({
+          root,
+          file: NodePath.join(root, ".umcode", "roles", "tester.md"),
+          reads: () => open.mock.calls.length,
+          read: (slug = "tester") => readRepoGuidelineCached(root, slug),
+        }),
+      ({ root, open }) =>
+        Effect.sync(() => {
+          open.mockRestore();
+          NodeFS.rmSync(root, { recursive: true, force: true });
+        }),
+    );
+
+  const write = (file: string, text: string) => {
+    NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+    NodeFS.writeFileSync(file, text);
+  };
+
+  it.effect("does not re-read a file whose stat is unchanged", () =>
+    withCountedCheckout(({ file, reads, read }) =>
+      Effect.gen(function* () {
+        write(file, "Run the suite.");
+        expect((yield* read()).text).toBe("Run the suite.");
+        const afterFirst = reads();
+        expect(afterFirst).toBeGreaterThan(0);
+        expect((yield* read()).text).toBe("Run the suite.");
+        expect((yield* read()).text).toBe("Run the suite.");
+        expect(reads()).toBe(afterFirst);
+      }),
+    ),
+  );
+
+  it.effect("returns new content when the size or the mtime changes", () =>
+    withCountedCheckout(({ file, reads, read }) =>
+      Effect.gen(function* () {
+        write(file, "Run the suite.");
+        yield* read();
+        write(file, "Run the whole suite.");
+        expect((yield* read()).text).toBe("Run the whole suite.");
+        const afterSize = reads();
+        write(file, "Run the whole SUITE.");
+        const farFutureSeconds = 4_102_444_800;
+        NodeFS.utimesSync(file, farFutureSeconds, farFutureSeconds);
+        expect((yield* read()).text).toBe("Run the whole SUITE.");
+        expect(reads()).toBeGreaterThan(afterSize);
+      }),
+    ),
+  );
+
+  it.effect(
+    "caches an absent file and picks it up when it appears, then drops it when deleted",
+    () =>
+      withCountedCheckout(({ file, reads, read }) =>
+        Effect.gen(function* () {
+          expect((yield* read()).status).toBe("missing");
+          const afterFirst = reads();
+          expect((yield* read()).status).toBe("missing");
+          expect(reads()).toBe(afterFirst);
+
+          write(file, "Now present.");
+          expect(yield* read()).toMatchObject({ status: "ok", text: "Now present." });
+
+          NodeFS.rmSync(file);
+          expect((yield* read()).status).toBe("missing");
+          const afterDelete = reads();
+          expect((yield* read()).status).toBe("missing");
+          expect(reads()).toBe(afterDelete);
+        }),
+      ),
+  );
+
+  it.effect("keys the cache by checkout and slug", () =>
+    withCountedCheckout(({ root, file, read }) =>
+      Effect.gen(function* () {
+        write(file, "Tester rule");
+        write(NodePath.join(root, ".umcode", "roles", "reviewer.md"), "Reviewer rule");
+        expect((yield* read("tester")).text).toBe("Tester rule");
+        expect((yield* read("reviewer")).text).toBe("Reviewer rule");
+        expect((yield* read("tester")).text).toBe("Tester rule");
+      }),
+    ),
+  );
+
+  it.effect("does not cache a swapped-in symlink as the earlier regular file", () =>
+    withCountedCheckout(({ root, file, read }) =>
+      Effect.gen(function* () {
+        write(file, "Real rule");
+        expect((yield* read()).status).toBe("ok");
+        const target = NodePath.join(root, "elsewhere.md");
+        NodeFS.writeFileSync(target, "Real rule");
+        NodeFS.rmSync(file);
+        NodeFS.symlinkSync(target, file);
+        expect((yield* read()).status).toBe("symlink");
       }),
     ),
   );
