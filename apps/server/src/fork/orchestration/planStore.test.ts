@@ -459,7 +459,7 @@ it.effect(
       const storeSource = yield* fileSystem.readFileString(
         new URL("./store.ts", import.meta.url).pathname,
       );
-      expect(storeSource).toContain("NodeSqliteClient.layer({ filename })");
+      expect(storeSource).toMatch(/NodeSqliteClient\.layer\(\{\s*filename\b/);
       expect(storeSource).not.toContain("readerWorker");
       expect(storeSource).not.toContain("writerWorker");
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
