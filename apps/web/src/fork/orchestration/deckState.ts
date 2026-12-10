@@ -157,6 +157,9 @@ function untrackedMemberNode(threadId: string, rootThreadId: string, title: stri
     flags: [],
     activeBackground: 0,
     pendingQuestion: false,
+    pendingRequestKind: null,
+    openQuestion: null,
+    questionsToAnswer: 0,
     startedAt: null,
     endedAt: null,
   };

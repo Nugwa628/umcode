@@ -8,6 +8,7 @@ import "~/index.css";
 import { UsageLimitsSection } from "../../../components/usage/UsageLimits";
 import { act, render } from "../../../../test/render";
 import { cooldownsAtom } from "../clientAtoms";
+import { serveFakeOps } from "../opsFakeStream";
 import { UsageCooldowns } from "./UsageCooldowns";
 
 const PRIMARY = "environment-primary" as EnvironmentId;
@@ -26,6 +27,17 @@ vi.mock("~/state/environments", async (importOriginal) => ({
   usePrimaryEnvironmentId: () => "environment-primary",
   useEnvironmentProviders: () => new Map([["environment-primary", state.providers]]),
 }));
+
+vi.mock("~/state/primaryEnvironment", async (importOriginal) => {
+  const [actual, { Atom }] = await Promise.all([
+    importOriginal<typeof import("~/state/primaryEnvironment")>(),
+    import("effect/reactivity"),
+  ]);
+  return {
+    ...actual,
+    primaryEnvironmentIdAtom: Atom.make(() => "environment-primary" as EnvironmentId | null),
+  };
+});
 
 vi.mock("~/hooks/useNowMinute", () => ({ useNowMinute: () => "2026-12-04T12:00" }));
 
@@ -75,15 +87,24 @@ const json = (status: number, body: unknown) =>
 
 let current: Stub | undefined;
 let installed = false;
-let modesStream: ReadableStreamDefaultController<Uint8Array> | undefined;
+let stream: ReturnType<typeof serveFakeOps> | undefined;
 const originalFetch = globalThis.fetch;
-const encoder = new TextEncoder();
 
 function install(over: Partial<Stub> = {}): Stub & Disposable {
   const stub: Stub = { cooldowns: [], deleted: true, calls: [], ...over };
   state.scopes = new Set(["orchestration:operate"]);
   state.providers = [antigravity];
   current = stub;
+  const served = serveFakeOps({
+    modes: () => ({
+      roots: [],
+      members: [],
+      roles: [],
+      truncated: false,
+      cooldowns: stub.cooldowns as never,
+    }),
+  });
+  stream = served;
   if (!installed) {
     installed = true;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -93,27 +114,6 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
       const url = new URL(request.url);
       if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
       const path = url.pathname.slice(API.length);
-      if (path === "/modes/events") {
-        return new Response(
-          new ReadableStream<Uint8Array>({
-            start(started) {
-              modesStream = started;
-              started.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
-            },
-          }),
-          { headers: { "content-type": "text/event-stream" } },
-        );
-      }
-      if (path === "/modes") {
-        return json(200, {
-          version: 1,
-          roots: [],
-          members: [],
-          roles: [],
-          truncated: false,
-          cooldowns: active.cooldowns,
-        });
-      }
       if (request.method === "DELETE" && path.startsWith("/cooldowns/")) {
         active.calls.push({ method: request.method, path });
         return json(200, { version: 1, deleted: active.deleted });
@@ -123,15 +123,17 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
   }
   return Object.assign(stub, {
     [Symbol.dispose]: () => {
+      served[Symbol.dispose]();
+      stream = undefined;
       current = undefined;
     },
   });
 }
 
-/** The modes atom is keepAlive, so a later test sees the earlier snapshot until a `roles` event refetches. */
+/** The modes atom is keepAlive, so a later test sees the earlier snapshot until a fresh modes snapshot arrives. */
 const refetchModes = async () => {
-  await expect.poll(() => modesStream).toBeDefined();
-  modesStream!.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "roles" })}\n\n`));
+  await expect.poll(() => stream?.inputs.some((input) => input.modes)).toBe(true);
+  stream!.refreshModes();
 };
 
 /** Opens the modes stream on its own, so a section without the wiring fails on its assertion. */

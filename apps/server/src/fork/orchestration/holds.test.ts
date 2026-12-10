@@ -4,13 +4,21 @@ import * as Layer from "effect/Layer";
 
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { forkOrchestrationNotes } from "./context.ts";
-import { computeHolds } from "./holds.ts";
+import {
+  aggregateHolds,
+  computeHolds,
+  decisionHoldItems,
+  remoteHoldItems,
+  shellHoldItems,
+  todoHoldItems,
+} from "./holds.ts";
 import { STATUS_NOTE_KEY, STATUS_NOTE_MAX_BYTES, statusNote } from "./instructions.ts";
 import { putMember } from "./membershipCache.ts";
+import * as OpsHub from "./opsHub.ts";
 import { endMember, member, Phase3World, seedTodos } from "./phase3.testkit.ts";
 import { statusLayer, statusNoteFor } from "./status.ts";
 import { OrchStore } from "./store.ts";
-import { layerWithRoots } from "./testkit.ts";
+import { FakeRouting, layerWithRoots } from "./testkit.ts";
 import { upsertTodo } from "./todos.ts";
 import { noteTreeEvent } from "./treeCache.ts";
 
@@ -61,8 +69,12 @@ const world = () =>
     })
     .idle(LEAF, { pendingRuntimeRequest: { id: "req-1", kind: "approval" } as never });
 
-const provide = (phase3: Phase3World) =>
-  Effect.provide(Layer.mergeAll(layerWithRoots([ROOT]), phase3.layer, jobsLayer));
+const provide = (phase3: Phase3World, withJobs = true) => {
+  const base = withJobs
+    ? Layer.mergeAll(layerWithRoots([ROOT]), phase3.layer, jobsLayer, new FakeRouting().layer())
+    : Layer.mergeAll(layerWithRoots([ROOT]), phase3.layer, new FakeRouting().layer());
+  return Effect.provide(OpsHub.makeLayer().pipe(Layer.provideMerge(base)));
+};
 
 const tree = Effect.gen(function* () {
   yield* member(LEAD, ROOT, ROOT, { taskId: "task-lead" });
@@ -405,7 +417,7 @@ it.effect(
       const quietWithActivePlan = yield* statusNoteFor(ROOT);
       expect(quietWithActivePlan).not.toBeNull();
       expect(quietWithActivePlan!.text).toContain('Plan "Phase 6 Plan":');
-    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots([ROOT]), quiet.layer)));
+    }).pipe(provide(quiet, false));
   },
 );
 
@@ -431,4 +443,106 @@ it.effect("holds read each shell once while warm and again after that thread's e
     expect(reads).toEqual([LEAD]);
     expect(fresh.running.map((item) => item.kind)).not.toContain("background_task");
   }).pipe(provide(phase3));
+});
+
+it("pure per-thread and root hold builders aggregate to a HoldsView", () => {
+  const leadBucket = shellHoldItems(ROOT, LEAD, {
+    title: "Lead",
+    deleted: false,
+    activeRunId: "run-1",
+    status: "running",
+    activityRunStatus: "running",
+    providerInstanceId: "codex",
+    modelInstanceId: "codex",
+    model: "gpt",
+    activeBackground: 1,
+    activeSubagents: 0,
+    pendingRequestKind: "approval",
+    pendingRequest: { id: "req-1", kind: "approval" },
+    backgroundTasks: [
+      {
+        taskId: "bg-1",
+        kind: "command",
+        title: "vp test",
+        identity: "bg-1",
+        awaited: false,
+        runId: null,
+      },
+    ],
+    watchedPullRequests: [{ url: PR, number: 3 }],
+    updatedAtMs: 0,
+    blockedOnThreadWait: false,
+  });
+  const rootDeleted = shellHoldItems(ROOT, ROOT, {
+    title: "Root",
+    deleted: true,
+    activeRunId: "run-0",
+    status: "running",
+    activityRunStatus: "running",
+    providerInstanceId: "codex",
+    modelInstanceId: "codex",
+    model: "gpt",
+    activeBackground: 0,
+    activeSubagents: 0,
+    pendingRequestKind: null,
+    pendingRequest: null,
+    backgroundTasks: [],
+    watchedPullRequests: [],
+    updatedAtMs: 0,
+    blockedOnThreadWait: false,
+  });
+  const remote = remoteHoldItems([
+    {
+      id: "r1",
+      rootThreadId: ROOT,
+      parentThreadId: LEAD,
+      kind: "remote_delegate",
+      state: "bound",
+      requestKey: "k",
+      requestNamespace: "ns",
+      clientRequestId: "k",
+      taskId: "t1",
+      childThreadId: null,
+      childRunId: null,
+      environmentId: "env-a",
+      roleSlug: null,
+      roleSource: null,
+      routeJson: null,
+      reviewSubject: null,
+      releaseReason: null,
+      leaseUntil: null,
+      createdAt: "2026-12-04T00:00:00.000Z",
+      updatedAt: "2026-12-04T00:00:00.000Z",
+    },
+  ]);
+  const decisions = decisionHoldItems(ROOT, [
+    {
+      planId: "plan_1",
+      decisionId: "D1",
+      nodeId: "n1",
+      rootThreadId: ROOT,
+      question: "Ship it?",
+      createdAt: "2026-12-04T00:00:00.000Z",
+      prerequisitesPending: 0,
+    },
+  ]);
+  const todos = todoHoldItems([], []);
+  const view = aggregateHolds([
+    rootDeleted,
+    leadBucket,
+    { running: remote },
+    { waiting: todos },
+    { waiting: decisions },
+  ]);
+  expect(view.total).toBe(6);
+  expect(view.running.map((item) => item.id)).toEqual([
+    `working:${LEAD}`,
+    `bg:${LEAD}:bg-1`,
+    "remote:r1",
+  ]);
+  expect(view.waiting.map((item) => item.id)).toEqual([
+    `request:${LEAD}:req-1`,
+    `pr:${LEAD}:${PR}`,
+    "decision:plan_1:D1",
+  ]);
 });

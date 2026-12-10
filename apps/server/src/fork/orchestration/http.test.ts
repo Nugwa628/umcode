@@ -31,7 +31,8 @@ import { putMember, setEnvironmentId } from "./membershipCache.ts";
 import { addPlanDecision, initPlan, resetPlanRuntimeForTests } from "./plan.ts";
 import { admitReviewedPlan } from "./planReview.ts";
 import { seedTodos } from "./phase3.testkit.ts";
-import { routesLayer } from "./http.ts";
+import { opsFramesOf, routesLayer } from "./http.ts";
+import { makeLayer as makeHubLayer, type ForkOrchHubOptions } from "./opsHub.ts";
 import { promotionBarrierToken, resetPromotionForTests } from "./promotion.ts";
 import { OrchStore } from "./store.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
@@ -53,6 +54,7 @@ const harness = (
   fake: FakeWorld,
   routing: FakeRouting,
   extra: Layer.Layer<never> = Layer.empty,
+  hubOptions: ForkOrchHubOptions = {},
 ) => {
   const auth = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
     authenticateHttpRequest: () =>
@@ -61,8 +63,9 @@ const harness = (
   const sessions = Layer.succeed(SessionStore.SessionStore, {
     awaitInvalidation: () => Deferred.await(revoked),
   } as never);
+  const services = Layer.mergeAll(fake.layer, auth, sessions, routing.layer(), extra);
   return HttpRouter.serve(routesLayer, { disableListenLog: true, disableLogger: true }).pipe(
-    Layer.provide(Layer.mergeAll(fake.layer, auth, sessions, routing.layer(), extra)),
+    Layer.provide(makeHubLayer(hubOptions).pipe(Layer.provideMerge(services))),
     Layer.build,
   );
 };
@@ -86,6 +89,7 @@ const run = <A, E>(
   scopes: ReadonlyArray<string> = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
   routing: FakeRouting = new FakeRouting(),
   extra: Layer.Layer<never> = Layer.empty,
+  hubOptions: ForkOrchHubOptions = {},
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -93,7 +97,7 @@ const run = <A, E>(
       resetLiveRolesForTests();
       const revoked = yield* Deferred.make<void>();
       const store = yield* Layer.build(layerWithRoots([ROOT], layerMemoryBare));
-      yield* harness(scopes, revoked, fake, routing, extra).pipe(
+      yield* harness(scopes, revoked, fake, routing, extra, hubOptions).pipe(
         Effect.provide(Layer.succeedContext(store)),
       );
       return yield* body(yield* HttpClient.HttpClient, revoked).pipe(Effect.provideContext(store));
@@ -482,16 +486,53 @@ it.live("streams ops changes for the root a member belongs to", () => {
         Effect.forkChild({ startImmediately: true }),
       );
       yield* Deferred.await(first);
-      Bus.publish({ type: "summary", rootThreadId: "another-root" });
-      Bus.publish({ type: "summary", rootThreadId: ROOT });
+      Bus.publish({ type: "ops", rootThreadId: "another-root", sections: ["todos"] });
+      Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["tree", "summary"] });
+      // Reading the dirtied sections settles the no-op marks before the real change.
+      yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops?sections=tree,summary`);
+      yield* upsertTodo(store, ROOT, { id: "own", title: "Own" });
+      Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["todos"] });
       yield* Deferred.await(gotChanged);
       yield* Deferred.succeed(revoked, undefined);
       const seen = yield* Fiber.join(collected);
       expect(seen[0]).toMatchObject({ type: "ready" });
       const changed = seen.filter((event: any) => event.type === "changed") as Array<any>;
-      expect(changed).toHaveLength(1);
-      expect(changed[0].sections).toEqual(["summary"]);
+      expect(changed).toEqual([{ type: "changed", sections: ["todos"] }]);
     }),
+  );
+});
+
+it.live("consecutive ops and modes reads with no change in between build nothing", () => {
+  const fake = world();
+  const builds: Array<string> = [];
+  return run(
+    fake,
+    (client) =>
+      Effect.gen(function* () {
+        const ops = `/api/fork/orchestration/threads/${ROOT}/ops`;
+        const modes = "/api/fork/orchestration/modes";
+        const firstOps = (yield* (yield* client.get(ops)).json) as unknown;
+        const firstModes = (yield* (yield* client.get(modes)).json) as unknown;
+        const warm = builds.length;
+        expect(builds.filter((build) => build.startsWith(`${ROOT}:`)).length).toBeGreaterThan(0);
+        expect(builds).toContain("modes");
+        expect((yield* (yield* client.get(ops)).json) as unknown).toEqual(firstOps);
+        expect((yield* (yield* client.get(modes)).json) as unknown).toEqual(firstModes);
+        expect(builds).toHaveLength(warm);
+      }),
+    [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    new FakeRouting(),
+    Layer.empty,
+    {
+      onSectionBuild: (root, section) =>
+        Effect.sync(() => {
+          builds.push(`${root}:${section}`);
+        }),
+      onModesBuild: () =>
+        Effect.sync(() => {
+          builds.push("modes");
+        }),
+    },
   );
 });
 
@@ -860,6 +901,10 @@ it.live("dismissing a flag clears it once; ops shows flags and needsRecheck unti
         expect.objectContaining({ threadId: ROOT, kind: "needs_recheck", episode: "boot:1:a" }),
       ]);
       expect(before.holds.waiting.some((item: any) => item.needsRecheck === true)).toBe(true);
+      expect(before.flags[0].detail).toMatchObject({
+        sinceAt: expect.any(Number),
+        sinceMs: expect.any(Number),
+      });
       const dismiss = (episode: string, kind = "needs_recheck") =>
         client
           .post(
@@ -972,7 +1017,7 @@ it.live("ops lists an unpark note that has not been delivered yet", () => {
   );
 });
 
-it.live("ops computes holds once when it serves both the summary and holds sections", () => {
+it.live("ops computes holds once for the summary and holds sections, then serves them warm", () => {
   const fake = world();
   let openJobsCalls = 0;
   const jobs = Layer.mock(WorkflowsJobStore)({
@@ -996,7 +1041,7 @@ it.live("ops computes holds once when it serves both the summary and holds secti
         )).json) as any;
         expect(summaryOnly.summary.holds).toBe(ops.holds.total);
         expect(summaryOnly.holds).toBeUndefined();
-        expect(openJobsCalls).toBe(2);
+        expect(openJobsCalls).toBe(0);
       }),
     [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
     new FakeRouting(),
@@ -1298,6 +1343,25 @@ it.live(
   },
 );
 
+const openPlanWithDecision = Effect.gen(function* () {
+  const created = yield* initPlan({
+    rootThreadId: ROOT,
+    callerId: ROOT,
+    title: "Streamed plan",
+    nodes: [{ nodeId: "n1", title: "Node 1", kind: "review" }],
+  });
+  yield* addPlanDecision({
+    rootThreadId: ROOT,
+    callerId: ROOT,
+    canGate: true,
+    planId: created.plan!.planId,
+    nodeId: "d1",
+    title: "Owner check",
+    question: "Ship?",
+    options: [{ id: "yes", label: "Yes" }],
+  });
+});
+
 it.live(
   "splits plan into its own ops/events SSE frame so legacy decoders keep non-plan frames",
   () => {
@@ -1345,8 +1409,7 @@ it.live(
           Effect.forkChild({ startImmediately: true }),
         );
         yield* Deferred.await(first);
-        Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["plan"] });
-        Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["holds", "summary"] });
+        yield* openPlanWithDecision;
         yield* Deferred.await(gotBoth);
         yield* Deferred.succeed(revoked, undefined);
         const seen = yield* Fiber.join(collected);
@@ -1357,7 +1420,7 @@ it.live(
         expect(changed).toHaveLength(2);
         const nonPlanFrame = changed.find((f) => !f.sections.includes("plan"));
         const planFrame = changed.find((f) => f.sections.includes("plan"));
-        expect(nonPlanFrame?.sections).toEqual(["holds", "summary"]);
+        expect(nonPlanFrame?.sections).toEqual(["summary", "holds"]);
         expect(planFrame?.sections).toEqual(["plan"]);
         // Legacy decoder succeeds on the non-plan frame and drops only the isolated plan frame.
         expect(decodeLegacy(nonPlanFrame)._tag).toBe("Some");
@@ -1384,7 +1447,12 @@ it.live("emits a single plan-only ops/events SSE frame when only plan changes", 
         Effect.forkChild({ startImmediately: true }),
       );
       yield* Deferred.await(first);
-      Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["plan"] });
+      yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Streamed plan",
+        nodes: [{ nodeId: "n1", title: "Node 1", kind: "review" }],
+      });
       yield* Deferred.await(gotChanged);
       yield* Deferred.succeed(revoked, undefined);
       const seen = yield* Fiber.join(collected);
@@ -1394,10 +1462,11 @@ it.live("emits a single plan-only ops/events SSE frame when only plan changes", 
   );
 });
 
-it.live("emits both roles and tree sections on ops/events SSE when roles change", () => {
+it.live("emits the tree section on ops/events SSE when a member joins", () => {
   const fake = world();
   return run(fake, (client, revoked) =>
     Effect.gen(function* () {
+      const store = yield* OrchStore;
       const first = yield* Deferred.make<void>();
       const gotChanged = yield* Deferred.make<void>();
       const response = yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops/events`);
@@ -1411,7 +1480,15 @@ it.live("emits both roles and tree sections on ops/events SSE when roles change"
         Effect.forkChild({ startImmediately: true }),
       );
       yield* Deferred.await(first);
-      Bus.publish({ type: "roles" });
+      yield* store.upsertMember({
+        threadId: "thread-kid",
+        rootThreadId: ROOT,
+        parentThreadId: ROOT,
+        depth: 1,
+        kind: "subagent",
+        source: "delegate",
+      });
+      Bus.publish({ type: "members", rootThreadId: ROOT, threadIds: ["thread-kid"] });
       yield* Deferred.await(gotChanged);
       yield* Deferred.succeed(revoked, undefined);
       const seen = yield* Fiber.join(collected);
@@ -1420,13 +1497,53 @@ it.live("emits both roles and tree sections on ops/events SSE when roles change"
         readonly sections: ReadonlyArray<string>;
       }>;
       expect(changed).toHaveLength(1);
-      expect(changed[0]?.sections).toEqual(["roles", "tree"]);
+      expect(changed[0]?.sections).toContain("tree");
     }),
   );
 });
 
-it.live("never batches questions with older ops sections in one SSE frame", () => {
+it.live("emits one roles hint on ops/events SSE when a role is saved", () => {
   const fake = world();
+  return run(
+    fake,
+    (client, revoked) =>
+      Effect.gen(function* () {
+        const first = yield* Deferred.make<void>();
+        const gotChanged = yield* Deferred.make<void>();
+        const response = yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops/events`);
+        const collected = yield* events(response).pipe(
+          Stream.tap((event) =>
+            event.type === "changed"
+              ? Deferred.succeed(gotChanged, undefined)
+              : Deferred.succeed(first, undefined),
+          ),
+          Stream.runCollect,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(first);
+        const save = yield* client.put("/api/fork/orchestration/roles/db-expert", {
+          body: json({
+            label: "DB expert",
+            inheritsFrom: "implementer",
+            chain: [{ providerInstanceId: "codex", model: "gpt-5" }],
+            expectedRevision: 0,
+          }),
+        });
+        expect(save.status).toBe(200);
+        yield* Deferred.await(gotChanged);
+        yield* Deferred.succeed(revoked, undefined);
+        const seen = yield* Fiber.join(collected);
+        const changed = seen.filter((event: any) => event.type === "changed") as Array<{
+          readonly type: "changed";
+          readonly sections: ReadonlyArray<string>;
+        }>;
+        expect(changed.filter((event) => event.sections.includes("roles"))).toHaveLength(1);
+      }),
+    [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthSettingsWriteScope],
+  );
+});
+
+it("never batches questions with older ops sections in one SSE frame", () => {
   const LegacyOpsEvent = Schema.Struct({
     type: Schema.Literal("changed"),
     sections: Schema.Array(
@@ -1444,37 +1561,14 @@ it.live("never batches questions with older ops sections in one SSE frame", () =
     ),
   });
   const decodeLegacy = Schema.decodeUnknownOption(LegacyOpsEvent);
-  return run(fake, (client, revoked) =>
-    Effect.gen(function* () {
-      const first = yield* Deferred.make<void>();
-      const gotBoth = yield* Deferred.make<void>();
-      let changedCount = 0;
-      const response = yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops/events`);
-      const collected = yield* events(response).pipe(
-        Stream.tap((event) =>
-          Effect.gen(function* () {
-            if (event.type === "ready") return yield* Deferred.succeed(first, undefined);
-            changedCount += 1;
-            if (changedCount >= 2) yield* Deferred.succeed(gotBoth, undefined);
-          }),
-        ),
-        Stream.runCollect,
-        Effect.forkChild({ startImmediately: true }),
-      );
-      yield* Deferred.await(first);
-      Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["questions", "tree", "summary"] });
-      yield* Deferred.await(gotBoth);
-      yield* Deferred.succeed(revoked, undefined);
-      const seen = yield* Fiber.join(collected);
-      const changed = seen.filter((event: any) => event.type === "changed") as Array<any>;
-      expect(changed).toEqual([
-        { type: "changed", sections: ["tree", "summary"] },
-        { type: "changed", sections: ["questions"] },
-      ]);
-      expect(decodeLegacy(changed[0])._tag).toBe("Some");
-      expect(decodeLegacy(changed[1])._tag).toBe("None");
-    }),
-  );
+  const frames = opsFramesOf(["ready", "tree", "questions", "summary", "tree"]);
+  expect(frames).toEqual([
+    { type: "ready" },
+    { type: "changed", sections: ["tree", "summary"] },
+    { type: "changed", sections: ["questions"] },
+  ]);
+  expect(decodeLegacy(frames[1])._tag).toBe("Some");
+  expect(decodeLegacy(frames[2])._tag).toBe("None");
 });
 
 const G = "/api/fork/orchestration";

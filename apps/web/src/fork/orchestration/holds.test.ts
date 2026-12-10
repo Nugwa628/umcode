@@ -6,7 +6,7 @@ import {
   checklistProgress,
   dismissibleFlag,
   findFlag,
-  flagLabel,
+  flagLabelAt,
   holdBadgeLabel,
   holdSections,
   holdTarget,
@@ -126,28 +126,41 @@ describe("todosBadgeCount", () => {
 });
 
 describe("flag labels", () => {
+  const NOW = 1_700_000_000_000;
+
   it("names each kind, with minutes and the background caveat for quiet", () => {
-    expect(flagLabel({ kind: "silent_exit" })).toBe("Silent exit");
-    expect(flagLabel({ kind: "needs_recheck" })).toBe("Needs recheck");
-    expect(flagLabel({ kind: "quiet", sinceMs: 720_000 })).toBe("Quiet 12m");
-    expect(flagLabel({ kind: "quiet", sinceMs: 1_920_000, bgUnknown: true })).toBe(
+    expect(flagLabelAt({ kind: "silent_exit" }, NOW)).toBe("Silent exit");
+    expect(flagLabelAt({ kind: "needs_recheck" }, NOW)).toBe("Needs recheck");
+    expect(flagLabelAt({ kind: "quiet", sinceMs: 720_000 }, NOW)).toBe("Quiet 12m");
+    expect(flagLabelAt({ kind: "quiet", sinceMs: 1_920_000, bgUnknown: true }, NOW)).toBe(
       "Quiet 32m · background unknown",
     );
-    expect(flagLabel({ kind: "quiet" })).toBe("Quiet");
+    expect(flagLabelAt({ kind: "quiet" }, NOW)).toBe("Quiet");
   });
 
   it("names a bloated worker with its tokens and items when known", () => {
-    expect(flagLabel({ kind: "worker_bloat", tokens: 412_000, items: 183 })).toBe(
+    expect(flagLabelAt({ kind: "worker_bloat", tokens: 412_000, items: 183 }, NOW)).toBe(
       "Bloated · 412k tokens · 183 items",
     );
-    expect(flagLabel({ kind: "worker_bloat", items: 183 })).toBe("Bloated · 183 items");
-    expect(flagLabel({ kind: "worker_bloat" })).toBe("Bloated");
+    expect(flagLabelAt({ kind: "worker_bloat", items: 183 }, NOW)).toBe("Bloated · 183 items");
+    expect(flagLabelAt({ kind: "worker_bloat" }, NOW)).toBe("Bloated");
   });
 
   it("rounds to whole minutes with a one minute floor", () => {
-    expect(flagLabel({ kind: "quiet", sinceMs: 20_000 })).toBe("Quiet 1m");
-    expect(flagLabel({ kind: "quiet", sinceMs: 89_000 })).toBe("Quiet 1m");
-    expect(flagLabel({ kind: "quiet", sinceMs: 91_000 })).toBe("Quiet 2m");
+    expect(flagLabelAt({ kind: "quiet", sinceMs: 20_000 }, NOW)).toBe("Quiet 1m");
+    expect(flagLabelAt({ kind: "quiet", sinceMs: 89_000 }, NOW)).toBe("Quiet 1m");
+    expect(flagLabelAt({ kind: "quiet", sinceMs: 91_000 }, NOW)).toBe("Quiet 2m");
+  });
+
+  it("computes elapsed minutes from absolute sinceAt and falls back to sinceMs", () => {
+    expect(flagLabelAt({ kind: "quiet", sinceAt: NOW - 720_000 }, NOW)).toBe("Quiet 12m");
+    expect(flagLabelAt({ kind: "quiet", sinceAt: NOW - 1_920_000, bgUnknown: true }, NOW)).toBe(
+      "Quiet 32m · background unknown",
+    );
+    expect(flagLabelAt({ kind: "quiet", sinceAt: NOW + 5_000 }, NOW)).toBe("Quiet 1m");
+    expect(flagLabelAt({ kind: "quiet", sinceAt: NOW - 120_000, sinceMs: 600_000 }, NOW)).toBe(
+      "Quiet 2m",
+    );
   });
 });
 

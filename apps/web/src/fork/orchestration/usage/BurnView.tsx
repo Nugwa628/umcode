@@ -2,8 +2,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { ProviderDriverKind, type ScopedThreadRef } from "@t3tools/contracts";
-import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
 import { NetworkIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
@@ -11,7 +9,7 @@ import { ProviderInstanceIcon } from "~/components/chat/ProviderInstanceIcon";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { UsageShareBar, type ShareSegment } from "~/components/usage/UsageShareBar";
 import { useEnvironmentProviders } from "~/state/environments";
-import { burnOpsAtomFamily } from "../clientAtoms";
+import { burnAtom, rootOpsAtom } from "../clientAtoms";
 import { RoleGlyph, ROLE_TINT_COLOR } from "../roles/RoleGlyph";
 import { ROLE_TINT_KEYS } from "../roles/catalog";
 import type { RoleConfigView, TreeBurn } from "../wire";
@@ -212,23 +210,19 @@ export function BurnView({
   readonly shown: ScopedThreadRef;
   readonly roles: ReadonlyArray<RoleConfigView>;
 }) {
-  const ops = Option.getOrUndefined(
-    AsyncResult.value(useAtomValue(burnOpsAtomFamily(threadKey(shown)))),
-  );
-  if (ops === undefined) return <p className="text-sm text-muted-foreground">Loading…</p>;
-  if (ops._tag !== "Ok") {
+  const viewerKey = threadKey(shown);
+  const availability = useAtomValue(rootOpsAtom(viewerKey));
+  const burn = useAtomValue(burnAtom(viewerKey));
+  if (availability._tag === "NotFound" || availability._tag === "Unsupported") {
     return (
       <p className="text-sm text-muted-foreground">
-        {ops._tag === "NotFound"
+        {availability._tag === "NotFound"
           ? "This thread is not part of an orchestration."
           : "Orchestration is not available on this server."}
       </p>
     );
   }
-  const burn = ops.data.burn;
-  if (burn === undefined) {
-    return <p className="text-sm text-muted-foreground">Burn is not available on this server.</p>;
-  }
+  if (burn === undefined) return <p className="text-sm text-muted-foreground">Loading…</p>;
   const note = unknownNote(burn);
   return (
     <div className="flex flex-col gap-4">

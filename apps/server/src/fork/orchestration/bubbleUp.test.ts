@@ -10,12 +10,13 @@ import { attemptKeyOf } from "../workflows/names.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { pendingParents, queued } from "./bubbleQueue.ts";
 import { bubbledKey, bubbleLayer, reconcile, requestBubble } from "./bubbleUp.ts";
+import { makeLayer as makeHubLayer } from "./opsHub.ts";
 import { deliver } from "./outbox.ts";
 import { putMember } from "./membershipCache.ts";
 import { endMember, member, Phase3World, seedTodos } from "./phase3.testkit.ts";
 import { layerMemory, OrchStore, OrchStoreError, type OutboxRow } from "./store.ts";
 import { statusNoteFor } from "./status.ts";
-import { layerWithRoots } from "./testkit.ts";
+import { FakeRouting, layerWithRoots } from "./testkit.ts";
 import { isOpenTodo } from "./todoStore.ts";
 import { afterAgentWrite, logTodo, ownerTodoAction, upsertTodo } from "./todos.ts";
 
@@ -24,8 +25,14 @@ const CHILD = "thread:bub-child";
 const OTHER = "thread:bub-other";
 const GRAND = "thread:bub-grand";
 
-const provide = (world: Phase3World, base: typeof layerMemory = layerMemory) =>
-  Effect.provide(Layer.mergeAll(layerWithRoots([ROOT], base), world.layer));
+const provide = (world: Phase3World, base: typeof layerMemory = layerMemory) => {
+  const services = Layer.mergeAll(
+    layerWithRoots([ROOT], base),
+    world.layer,
+    new FakeRouting().layer(),
+  );
+  return Effect.provide(makeHubLayer().pipe(Layer.provideMerge(services)));
+};
 
 const openOn = (threadId: string) =>
   Effect.gen(function* () {

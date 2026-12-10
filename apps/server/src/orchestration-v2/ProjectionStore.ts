@@ -98,6 +98,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -112,6 +113,7 @@ import {
   JAVASCRIPT_TRIM_WHITESPACE,
 } from "./deferredCommandMessage.ts";
 import { readableSearchText } from "./messageSearchIndex.ts";
+import { makeShellCache, type CachedShell } from "./shellCache.ts";
 import {
   isFoldableWorkItem,
   isThreadHistoryUserTurn,
@@ -634,9 +636,13 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<RunId>, ProjectionStoreV2Error>;
 
+  /** `sequence` is the stored event's, so a cached shell read before its commit is not kept. */
   readonly apply: (
     event: OrchestrationV2DomainEvent,
+    sequence?: number,
   ) => Effect.Effect<void, ProjectionStoreV2Error>;
+  /** For a rebuild that wipes the projection tables outside `apply`. */
+  readonly clearShellCache: Effect.Effect<void>;
   readonly getPullRequestSnapshot: (options: {
     readonly threadId?: ThreadId;
     readonly unsettledOnly?: boolean;
@@ -689,6 +695,10 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadShell: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, ProjectionStoreV2Error>;
+  /** Shells of the threads that exist and are not deleted; cached ones cost no read. */
+  readonly getThreadShells: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>, ProjectionStoreV2Error>;
   readonly hasProviderThread: (
     threadId: ThreadId,
     providerThreadId: ProviderThreadId,
@@ -2562,13 +2572,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       { readonly sequence: number; readonly index: TimelineIndex }
     >();
 
-    const apply: ProjectionStoreV2Shape["apply"] =
+    // A live projection write outside `apply` must invalidate the shells it changes.
+    const SHELL_CACHE_LIMIT = 4096;
+    const shellCache = makeShellCache<OrchestrationV2ThreadShell | null>(SHELL_CACHE_LIMIT);
+    const payloadThreadId = (payload: unknown): ReadonlyArray<ThreadId> =>
+      typeof payload === "object" &&
+      payload !== null &&
+      "threadId" in payload &&
+      typeof payload.threadId === "string"
+        ? [ThreadId.make(payload.threadId)]
+        : [];
+
+    const applyEvent =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(
-        function* (event) {
+        function* (
+          event: OrchestrationV2DomainEvent,
+          sequence: number | undefined,
+          invalidateShells: (threadIds: ReadonlyArray<ThreadId>) => void,
+        ) {
           for (const [key, cached] of timelineIndexes) {
             if (cached.index.threadIds.includes(event.threadId)) timelineIndexes.delete(key);
           }
+          invalidateShells([event.threadId, ...payloadThreadId(event.payload)]);
           const batch = yield* ProviderBatchProjectionState;
           // These rewrite the thread row from what they read, so a deferred bump must land first.
           const rewrittenThreadId = event.type.startsWith("thread.")
@@ -2589,20 +2615,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           switch (event.type) {
             case "thread.pull-request-link-updated": {
               const thread = yield* getThread(event.threadId);
-              yield* apply({
-                ...event,
-                type: "thread.pull-request-synced",
-                payload: applyThreadPullRequestLinkUpdate(thread, event.payload),
-              });
+              yield* apply(
+                {
+                  ...event,
+                  type: "thread.pull-request-synced",
+                  payload: applyThreadPullRequestLinkUpdate(thread, event.payload),
+                },
+                sequence,
+              );
               break;
             }
             case "thread.visit-recorded": {
               const thread = yield* getThread(event.threadId);
-              yield* apply({
-                ...event,
-                type: "thread.visited",
-                payload: applyOrchestrationV2ThreadVisit(thread, event.payload),
-              });
+              yield* apply(
+                {
+                  ...event,
+                  type: "thread.visited",
+                  payload: applyOrchestrationV2ThreadVisit(thread, event.payload),
+                },
+                sequence,
+              );
               break;
             }
             case "thread.created":
@@ -2988,6 +3020,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 VALUES (${event.payload.id}, ${event.threadId})
               `;
               }
+              // Every bound thread's shell shows this session's last error.
+              const bound = yield* sql<{ readonly thread_id: string }>`
+                SELECT thread_id FROM orchestration_v2_projection_provider_session_bindings
+                WHERE provider_session_id = ${event.payload.id}
+              `;
+              invalidateShells(bound.map((row) => ThreadId.make(row.thread_id)));
               break;
             }
             case "provider-session.detached": {
@@ -2999,21 +3037,44 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               break;
             }
             case "provider-thread.updated": {
-              const existingRows = (event.payload.pendingBackgroundTasks ?? []).some(
-                (task) => task.runId === undefined,
-              )
-                ? yield* sql<PayloadRow>`
-                    SELECT payload_json
-                    FROM orchestration_v2_projection_provider_threads
-                    WHERE provider_thread_id = ${event.payload.id}
-                    LIMIT 1
-                  `
-                : [];
+              const existingRows = yield* sql<
+                PayloadRow & {
+                  readonly thread_id: string | null;
+                  readonly provider_instance_id: string | null;
+                }
+              >`
+                SELECT thread_id, provider_instance_id, payload_json
+                FROM orchestration_v2_projection_provider_threads
+                WHERE provider_thread_id = ${event.payload.id}
+                LIMIT 1
+              `;
               const existing = existingRows[0];
+              // The upsert can move the provider thread off its previous app thread's shell.
+              if (existing?.thread_id != null) {
+                invalidateShells([ThreadId.make(existing.thread_id)]);
+              }
+              if (event.payload.appThreadId !== null) {
+                invalidateShells([event.payload.appThreadId]);
+              }
+              // Pending turn items of any thread resolve their owning instance through this row.
+              if (existing?.provider_instance_id !== event.payload.providerInstanceId) {
+                const readers = yield* sql<{ readonly thread_id: string }>`
+                  SELECT DISTINCT thread_id
+                  FROM orchestration_v2_projection_turn_items
+                    INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx
+                  WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
+                    AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+                    AND provider_thread_id = ${event.payload.id}
+                `;
+                invalidateShells(readers.map((row) => ThreadId.make(row.thread_id)));
+              }
               const payloadJson = yield* encodeProviderThreadPayload(
                 attributePendingBackgroundTasks(
                   event.payload,
-                  existing === undefined
+                  existing === undefined ||
+                    (event.payload.pendingBackgroundTasks ?? []).every(
+                      (task) => task.runId !== undefined,
+                    )
                     ? undefined
                     : yield* decodeProviderThreadPayload(existing.payload_json),
                   event.runId,
@@ -3524,6 +3585,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ),
           ),
       );
+
+    const apply: ProjectionStoreV2Shape["apply"] = (event, sequence) => {
+      if (sequence !== undefined) {
+        return applyEvent(event, sequence, (threadIds) =>
+          shellCache.invalidate(threadIds, sequence),
+        );
+      }
+      // Without a sequence a reader can cache the pre-write shell after the first invalidation.
+      return Effect.suspend(() => {
+        const touched = new Set<ThreadId>();
+        return applyEvent(event, undefined, (threadIds) => {
+          for (const threadId of threadIds) touched.add(threadId);
+          shellCache.invalidate(threadIds);
+        }).pipe(Effect.ensuring(Effect.sync(() => shellCache.invalidate(touched))));
+      });
+    };
 
     // Share selection so counting discarded ancestry preserves payload-read positions.
     const retainedWindowRows = Effect.fn("ProjectionStore.retainedWindowRows")(function* (
@@ -9939,6 +10016,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const readShellSnapshotRows = Effect.fn("ProjectionStore.readShellSnapshotRows")(function* (
       options: ShellSnapshotOptions | undefined,
+      includeSequence = true,
     ) {
       const worktreeKey =
         options?.worktreePath === undefined
@@ -9984,12 +10062,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         readForThreadIds(selectShellRunRows, forkSourceIds),
         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
         readForThreadIds(selectShellItemCounts),
-        sql<{ readonly snapshot_sequence: number | null }>`
+        includeSequence
+          ? sql<{ readonly snapshot_sequence: number | null }>`
         SELECT MAX(sequence) AS snapshot_sequence
         FROM orchestration_events
         WHERE application_event_version = 2
           AND aggregate_kind = 'thread'
-      `,
+      `
+          : Effect.succeed([] as ReadonlyArray<{ readonly snapshot_sequence: number | null }>),
         readForThreadIds(selectShellProviderThreadRows),
         readForThreadIds((ids) =>
           selectShellPendingTurnItemRows(
@@ -10014,13 +10094,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       };
     });
 
-    const decodeShellSnapshot = Effect.fn("ProjectionStore.decodeShellSnapshot")(function* ({
-      targetThreadIds,
+    // Decodes every row read, fork sources included; its callers own the span.
+    const decodeShellStates = Effect.fnUntraced(function* ({
       threadRows,
       runRows,
       itemCountRows,
       shellItemCountRows,
-      sequenceRows,
       providerThreadRows,
       pendingTurnItemRows,
     }: Effect.Success<ReturnType<typeof readShellSnapshotRows>>) {
@@ -10041,10 +10120,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           pendingTurnItemsByThreadId,
         }),
       );
-      const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
+      return new Map(states.map((state) => [state.thread.id, state]));
+    });
 
-      const shells = states
-        .filter((state) => targetThreadIds.has(state.thread.id))
+    const decodeShellSnapshot = Effect.fn("ProjectionStore.decodeShellSnapshot")(function* (
+      rows: Effect.Success<ReturnType<typeof readShellSnapshotRows>>,
+    ) {
+      const statesByThreadId = yield* decodeShellStates(rows);
+      const shells = [...statesByThreadId.values()]
+        .filter((state) => rows.targetThreadIds.has(state.thread.id))
         .map((state) =>
           shellFromState({
             state,
@@ -10057,7 +10141,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
       return {
         schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
-        snapshotSequence: sequenceRows[0]?.snapshot_sequence ?? 0,
+        snapshotSequence: rows.sequenceRows[0]?.snapshot_sequence ?? 0,
         threads: shells.filter((thread) => thread.archivedAt === null),
         archivedThreads: shells.filter((thread) => thread.archivedAt !== null),
       };
@@ -10488,89 +10572,233 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       };
     }, Effect.mapError(shellSnapshotReadError));
 
-    const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId) =>
-      sql
-        .withTransaction(
-          Effect.gen(function* () {
-            const rowsByThreadId = new Map<ThreadId, ShellThreadRow>();
-            const pending: Array<ThreadId> = [threadId];
-            while (pending.length > 0) {
-              const nextId = pending.pop();
-              if (nextId === undefined || rowsByThreadId.has(nextId)) {
-                continue;
-              }
-              const rows = yield* selectShellThreadRows(nextId, {
-                includeDeleted: nextId !== threadId,
-              });
-              const row = rows[0];
-              if (row === undefined) {
-                continue;
-              }
-              rowsByThreadId.set(nextId, row);
-              if (row.forked_from_run_source_thread_id !== null) {
-                pending.push(ThreadId.make(row.forked_from_run_source_thread_id));
-              }
-            }
-            if (!rowsByThreadId.has(threadId)) {
-              return null;
-            }
+    // The thread and its fork sources, missing ones included, so any of them changing evicts it.
+    const shellDependencies = (
+      threadId: ThreadId,
+      rowsByThreadId: ReadonlyMap<ThreadId, ShellThreadRow>,
+    ) => {
+      const threadIds: Array<ThreadId> = [];
+      let next: ThreadId | null = threadId;
+      while (next !== null && !threadIds.includes(next)) {
+        threadIds.push(next);
+        const source: string | null =
+          rowsByThreadId.get(next)?.forked_from_run_source_thread_id ?? null;
+        next = source === null ? null : ThreadId.make(source);
+      }
+      return threadIds;
+    };
 
-            const threadIds = [...rowsByThreadId.keys()];
-            const forkSourceIds = shellForkSourceIds([...rowsByThreadId.values()]);
-            const [
-              runRows,
-              itemCountRows,
-              shellItemCountRows,
-              providerThreadRows,
-              pendingTurnItemRows,
-            ] = yield* Effect.all([
-              forkSourceIds.length === 0
-                ? Effect.succeed([] as ReadonlyArray<ShellRunRow>)
-                : selectShellRunRows(forkSourceIds),
-              forkSourceIds.length === 0
-                ? Effect.succeed([] as ReadonlyArray<ShellRunItemCountRow>)
-                : selectShellRunItemCounts(forkSourceIds),
-              selectShellItemCounts(threadIds),
-              selectShellProviderThreadRows(threadIds),
-              selectShellPendingTurnItemRows(
-                threadIds,
-                [...rowsByThreadId.values()].flatMap((row) =>
-                  row.active_run_id !== null && row.active_run_status === "running"
-                    ? [row.active_run_id]
-                    : [],
+    type LoadedShells = ReadonlyMap<ThreadId, CachedShell<OrchestrationV2ThreadShell | null>>;
+
+    // Runs inside the read transaction, which the cache-aware read below owns and traces.
+    const readThreadShell = Effect.fnUntraced(function* (threadId: ThreadId) {
+      const rowsByThreadId = new Map<ThreadId, ShellThreadRow>();
+      const shell = yield* Effect.gen(function* () {
+        const pending: Array<ThreadId> = [threadId];
+        while (pending.length > 0) {
+          const nextId = pending.pop();
+          if (nextId === undefined || rowsByThreadId.has(nextId)) {
+            continue;
+          }
+          const rows = yield* selectShellThreadRows(nextId, {
+            includeDeleted: nextId !== threadId,
+          });
+          const row = rows[0];
+          if (row === undefined) {
+            continue;
+          }
+          rowsByThreadId.set(nextId, row);
+          if (row.forked_from_run_source_thread_id !== null) {
+            pending.push(ThreadId.make(row.forked_from_run_source_thread_id));
+          }
+        }
+        if (!rowsByThreadId.has(threadId)) {
+          return null;
+        }
+
+        const threadIds = [...rowsByThreadId.keys()];
+        const forkSourceIds = shellForkSourceIds([...rowsByThreadId.values()]);
+        const [
+          runRows,
+          itemCountRows,
+          shellItemCountRows,
+          providerThreadRows,
+          pendingTurnItemRows,
+        ] = yield* Effect.all([
+          forkSourceIds.length === 0
+            ? Effect.succeed([] as ReadonlyArray<ShellRunRow>)
+            : selectShellRunRows(forkSourceIds),
+          forkSourceIds.length === 0
+            ? Effect.succeed([] as ReadonlyArray<ShellRunItemCountRow>)
+            : selectShellRunItemCounts(forkSourceIds),
+          selectShellItemCounts(threadIds),
+          selectShellProviderThreadRows(threadIds),
+          selectShellPendingTurnItemRows(
+            threadIds,
+            [...rowsByThreadId.values()].flatMap((row) =>
+              row.active_run_id !== null && row.active_run_status === "running"
+                ? [row.active_run_id]
+                : [],
+            ),
+          ),
+        ]);
+        const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
+          runRows,
+          itemCountRows,
+        });
+        const shellItemCountsByThreadId = shellItemCountMap(shellItemCountRows);
+        const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
+          yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
+
+        const states = yield* Effect.forEach([...rowsByThreadId.values()], (row) =>
+          shellThreadStateFromRow({
+            row,
+            runsByThreadId,
+            itemCountsByThreadId,
+            shellItemCountsByThreadId,
+            providerThreadsByThreadId,
+            pendingTurnItemsByThreadId,
+          }),
+        );
+        const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
+        const state = statesByThreadId.get(threadId);
+        if (state === undefined) {
+          return null;
+        }
+        return shellFromState({
+          state,
+          visibleItemCount: visibleItemCountForShell({ threadId, statesByThreadId }),
+        });
+      });
+      const loaded: LoadedShells = new Map([
+        [threadId, { shell, threadIds: shellDependencies(threadId, rowsByThreadId) }],
+      ]);
+      return Effect.succeed(loaded);
+    });
+
+    // Rows in the read transaction; the returned decode runs after it releases the reader.
+    const readThreadShellBatch = Effect.fnUntraced(function* (threadIds: ReadonlyArray<ThreadId>) {
+      const rows = yield* readShellSnapshotRows({ threadIds }, false);
+      return decodeShellStates(rows).pipe(
+        Effect.map((statesByThreadId): LoadedShells => {
+          const rowsByThreadId = new Map(
+            rows.threadRows.map((row) => [ThreadId.make(row.thread_id), row] as const),
+          );
+          return new Map(
+            threadIds.map((threadId) => {
+              const state = rows.targetThreadIds.has(threadId)
+                ? statesByThreadId.get(threadId)
+                : undefined;
+              const shell =
+                state === undefined
+                  ? null
+                  : shellFromState({
+                      state,
+                      visibleItemCount: visibleItemCountForShell({ threadId, statesByThreadId }),
+                    });
+              return [
+                threadId,
+                { shell, threadIds: shellDependencies(threadId, rowsByThreadId) },
+              ] as const;
+            }),
+          );
+        }),
+      );
+    });
+
+    const readProjectedSequence = () => sql<{ readonly last_sequence: number }>`
+      SELECT last_sequence FROM orchestration_v2_projection_metadata
+      WHERE projection_name = 'thread-projections'
+    `;
+
+    // One span per uncached read, never per cache hit.
+    const readThreadShells = (threadIds: ReadonlyArray<ThreadId>) =>
+      Effect.flatMap(Effect.serviceOption(sql.transactionService), (transaction) => {
+        // A write transaction reads its own uncommitted rows, which a rollback would leave cached.
+        const cacheable = Option.isNone(transaction);
+        let sequence: number | undefined;
+        return Effect.acquireUseRelease(
+          Effect.sync(() => (cacheable ? shellCache.beginRead() : undefined)),
+          (read) =>
+            sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const decode =
+                    threadIds.length === 1
+                      ? yield* readThreadShell(threadIds[0]!)
+                      : yield* readThreadShellBatch(threadIds);
+                  if (read !== undefined) {
+                    sequence = (yield* readProjectedSequence())[0]?.last_sequence ?? 0;
+                  }
+                  return decode;
+                }),
+              )
+              .pipe(
+                Effect.flatten,
+                Effect.tap((loaded) =>
+                  Effect.sync(() => {
+                    if (read === undefined || sequence === undefined) return;
+                    for (const [threadId, cached] of loaded) {
+                      shellCache.insert(read, sequence, threadId, cached);
+                    }
+                  }),
                 ),
               ),
-            ]);
-            const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
-              runRows,
-              itemCountRows,
-            });
-            const shellItemCountsByThreadId = shellItemCountMap(shellItemCountRows);
-            const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
-              yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
+          (read) =>
+            Effect.sync(() => {
+              if (read !== undefined) shellCache.endRead(sequence);
+            }),
+        );
+      }).pipe(
+        Effect.mapError((cause) =>
+          threadIds.length === 1
+            ? new ProjectionStoreReadError({ threadId: threadIds[0]!, cause })
+            : shellSnapshotReadError(cause),
+        ),
+        NodeSqliteClient.readOnly,
+        Effect.withSpan("ProjectionStore.readThreadShells", {
+          attributes: { ...routineSpan, "orchestration_v2.thread_count": threadIds.length },
+        }),
+      );
 
-            const states = yield* Effect.forEach([...rowsByThreadId.values()], (row) =>
-              shellThreadStateFromRow({
-                row,
-                runsByThreadId,
-                itemCountsByThreadId,
-                shellItemCountsByThreadId,
-                providerThreadsByThreadId,
-                pendingTurnItemsByThreadId,
-              }),
+    const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId) =>
+      Effect.suspend(() => {
+        const cached = shellCache.get(threadId);
+        return cached !== undefined
+          ? Effect.succeed(cached.shell)
+          : readThreadShells([threadId]).pipe(
+              Effect.map((loaded) => loaded.get(threadId)?.shell ?? null),
             );
-            const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
-            const state = statesByThreadId.get(threadId);
-            if (state === undefined) {
-              return null;
+      });
+
+    const getThreadShells: ProjectionStoreV2Shape["getThreadShells"] = (threadIds) =>
+      Effect.suspend(() => {
+        const unique = new Set(threadIds);
+        const found = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const misses: Array<ThreadId> = [];
+        for (const threadId of unique) {
+          const cached = shellCache.get(threadId);
+          if (cached === undefined) misses.push(threadId);
+          else if (cached.shell !== null) found.set(threadId, cached.shell);
+        }
+        const inInputOrder = () => {
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell>();
+          for (const threadId of unique) {
+            const shell = found.get(threadId);
+            if (shell !== undefined) shells.set(threadId, shell);
+          }
+          return shells;
+        };
+        if (misses.length === 0) return Effect.succeed(inInputOrder());
+        return readThreadShells(misses).pipe(
+          Effect.map((loaded) => {
+            for (const [threadId, { shell }] of loaded) {
+              if (shell !== null) found.set(threadId, shell);
             }
-            return shellFromState({
-              state,
-              visibleItemCount: visibleItemCountForShell({ threadId, statesByThreadId }),
-            });
+            return inInputOrder();
           }),
-        )
-        .pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
+        );
+      });
 
     const readOnReader =
       <Args extends ReadonlyArray<unknown>, A, E, R>(
@@ -10581,6 +10809,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     return {
       apply,
+      clearShellCache: Effect.sync(() => shellCache.clear()),
       getAgentAwarenessSnapshot: readOnReader(getAgentAwarenessSnapshot),
       getShellSnapshot: readOnReader(getShellSnapshot),
       getPullRequestSnapshot: readOnReader(getPullRequestSnapshot),
@@ -10590,7 +10819,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       listActiveThreads: readOnReader(listActiveThreads),
       readShellSnapshot: readOnReader(readShellSnapshot),
       listOlderSettledThreads: readOnReader(listOlderSettledThreads),
-      getThreadShell: readOnReader(getThreadShell),
+      getThreadShell,
+      getThreadShells,
       hasProviderThread: readOnReader(hasProviderThread),
       findGuestShareThreadId: readOnReader(findGuestShareThreadId),
       getThread: readOnReader(getThread),

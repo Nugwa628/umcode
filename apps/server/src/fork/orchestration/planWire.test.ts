@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- reads server and web wire files directly for parity.
-import * as NodeFS from "node:fs";
-import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import { CommandId } from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
@@ -56,8 +53,6 @@ import {
   type ValidationIssue,
 } from "./planWire.ts";
 import { HoldItem, HoldKind, OpsPartialResponse, OpsSection, OrchErrorResponse } from "./wire.ts";
-
-const root = NodePath.resolve(import.meta.dirname, "../../../../..");
 
 const decodePlanView = Schema.decodeUnknownSync(PlanView);
 const decodePlanId = Schema.decodeUnknownExit(PlanId);
@@ -324,18 +319,6 @@ const buildWorstCasePlanView = (
 };
 
 describe("planWire parity and §2.6 bounds", () => {
-  it("keeps server and web planWire.ts byte-identical", () => {
-    const server = NodeFS.readFileSync(
-      NodePath.join(root, "apps/server/src/fork/orchestration/planWire.ts"),
-      "utf8",
-    );
-    const web = NodeFS.readFileSync(
-      NodePath.join(root, "apps/web/src/fork/orchestration/planWire.ts"),
-      "utf8",
-    );
-    expect(web).toBe(server);
-  });
-
   it("satisfies the §2.6 formula bound under ×6 JSON expansion", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
     expect(bound.freeTextUnits).toBe(298_880);

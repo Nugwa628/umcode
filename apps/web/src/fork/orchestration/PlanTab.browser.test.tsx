@@ -9,6 +9,7 @@ import { act, render } from "../../../test/render";
 import { getClientSettings } from "~/hooks/useSettings";
 import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
 import { PlanTab } from "./PlanTab";
+import { serveFakeOps } from "./opsFakeStream";
 import {
   emptyPlanView,
   type DecisionView,
@@ -135,40 +136,45 @@ interface Stub {
   mutationResponse: { status: number; body: unknown };
   postHandler?: (posted: Posted) => Promise<{ status: number; body: unknown }>;
   planFetches: number;
-  opsEventConnections: number;
+  stream: ReturnType<typeof serveFakeOps>;
+  subscriptionsFor: (threadId: string) => number;
   posts: Array<Posted>;
   publishPlanChanged: () => Promise<void>;
 }
 
-const encoder = new TextEncoder();
 const originalFetch = globalThis.fetch;
 let installed = false;
 let wrapper: typeof fetch = originalFetch;
 let current: Stub | undefined;
-let controllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+// A store kept alive from an earlier test resubscribes its old thread; only this test's threads count as reads.
+const minted = new Set<string>();
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 function installStub(planView: PlanView = activePlan()): Stub & Disposable {
-  controllers = [];
   const stub: Stub = {
     planResponse: { status: 200, body: { version: 1, plan: planView } },
     mutationResponse: { status: 200, body: null },
     planFetches: 0,
-    opsEventConnections: 0,
+    stream: serveFakeOps({
+      sections: (root) => {
+        const reply =
+          stub.planHandler === undefined
+            ? stub.planResponse
+            : stub.planHandler(`/threads/${root}/ops`);
+        return reply.body as { plan: PlanView };
+      },
+      onSnapshot: (root, interests) => {
+        if (minted.has(root) && interests.has("plan")) stub.planFetches += 1;
+      },
+    }),
+    subscriptionsFor: (threadId) =>
+      stub.stream.inputs.filter((input) => input.roots.some((root) => root.threadId === threadId))
+        .length,
     posts: [],
     publishPlanChanged: async () => {
-      const frame = encoder.encode(
-        `data: ${JSON.stringify({ type: "changed", sections: ["plan"] })}\n\n`,
-      );
-      for (const controller of controllers) {
-        try {
-          controller.enqueue(frame);
-        } catch {
-          // Closed controller from an unmounted subscription.
-        }
-      }
+      stub.stream.refresh();
       await act(async () => undefined);
     },
   };
@@ -181,7 +187,8 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
     [Symbol.dispose]: () => {
       globalThis.fetch = originalFetch;
       current = undefined;
-      controllers = [];
+      stub.stream[Symbol.dispose]();
+      minted.clear();
     },
   });
   if (installed) {
@@ -196,44 +203,6 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
     const url = new URL(request.url);
     if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
     const path = url.pathname.slice(API.length);
-
-    if (/^\/threads\/[^/]+\/ops\/events$/.test(path)) {
-      active.opsEventConnections += 1;
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          start(started) {
-            controllers.push(started);
-          },
-        }),
-        { headers: { "content-type": "text/event-stream" } },
-      );
-    }
-
-    if (/^\/threads\/[^/]+\/ops$/.test(path)) {
-      const sections = url.searchParams.get("sections");
-      if (sections === "plan") {
-        active.planFetches += 1;
-        const reply =
-          active.planHandler === undefined ? active.planResponse : active.planHandler(path);
-        return json(reply.status, reply.body);
-      }
-      return json(200, {
-        version: 1,
-        mode: {
-          threadId: "root",
-          enabled: true,
-          revision: 1,
-          source: "owner",
-          maxDepth: 3,
-          maxActive: 16,
-          quietAfterMs: 540_000,
-          scriptsForLeads: true,
-          unassignedCanDelegate: false,
-        },
-        summary: { active: 0, activeScripts: 0 },
-        tree: [],
-      });
-    }
 
     if (request.method === "POST" && /^\/threads\/[^/]+\/plans\//.test(path)) {
       const text = await request.text();
@@ -256,7 +225,11 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
 }
 
 let seq = 0;
-const nextThread = (prefix: string) => `${prefix}-${++seq}`;
+const nextThread = (prefix: string) => {
+  const threadId = `${prefix}-${++seq}`;
+  minted.add(threadId);
+  return threadId;
+};
 
 const mountPlan = async (threadId: string) => {
   const rootRef = ref(threadId);
@@ -283,17 +256,14 @@ const typeInto = async (element: HTMLInputElement | HTMLTextAreaElement, value: 
 };
 
 describe("PlanTab states and lazy fetch", () => {
-  it("renders Unsupported on HTTP 400 in a single request without opening SSE or retrying", async () => {
+  it("renders Unsupported on an unsupported server in a single subscription without retrying", async () => {
     using stub = installStub();
-    stub.planResponse = {
-      status: 400,
-      body: { error: "bad_request", message: "Unknown section: plan" },
-    };
+    stub.stream.unsupported = true;
     const threadId = nextThread("old-server");
     await using _screen = await mountPlan(threadId);
     await expect.element(page.getByText("Plan DAG requires a newer server build.")).toBeVisible();
-    expect(stub.planFetches).toBe(1);
-    expect(stub.opsEventConnections).toBe(0);
+    expect(stub.planFetches).toBe(0);
+    expect(stub.subscriptionsFor(threadId)).toBe(1);
   });
 
   it("renders empty state explaining t3_orch_plan when plan is null", async () => {
@@ -538,14 +508,22 @@ describe("PlanTab pending and resolved decisions", () => {
     await act(() => d2Resolve.click());
     await expect.element(page.getByText("Malformed request payload.")).toBeVisible();
 
-    const fetchesBefore = stub.planFetches;
     stub.mutationResponse = {
       status: 404,
       body: { error: "not_found", message: "Missing." },
     };
     await act(() => d2Resolve.click());
     await expect.element(page.getByText("This decision no longer exists.")).toBeVisible();
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBefore);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: activePlan({ decisions: plan.decisions.filter((d) => d.decisionId !== "D2") }),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.poll(() => document.querySelector('[data-umcode-plan-decision="D2"]')).toBeNull();
+    await expect.element(page.getByText("Resolved decision")).toBeVisible();
 
     stub.mutationResponse = {
       status: 409,
@@ -753,7 +731,6 @@ describe("PlanTab pending and resolved decisions", () => {
       new Promise((resolve) => {
         finishBatch = resolve;
       });
-    const fetchesBefore = stub.planFetches;
     await userEvent.click(batchButton);
 
     await expect.element(page.getByRole("button", { name: "Submitting..." })).toBeVisible();
@@ -827,7 +804,19 @@ describe("PlanTab pending and resolved decisions", () => {
         ],
       },
     });
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBefore);
+    await stub.publishPlanChanged();
+    await expect
+      .poll(() =>
+        document.querySelector(
+          '[data-umcode-plan-decision="D1"][data-umcode-decision-status="resolved"]',
+        ),
+      )
+      .not.toBeNull();
+    expect(
+      document.querySelector(
+        '[data-umcode-plan-decision="D2"][data-umcode-decision-status="resolved"]',
+      ),
+    ).not.toBeNull();
     expect(document.querySelector("[data-umcode-plan-decisions-submit-batch]")).toBeNull();
   });
 
@@ -894,8 +883,7 @@ describe("PlanTab pending and resolved decisions", () => {
     await typeInto(d1Input, "Answer D1");
     await typeInto(d2Input, "Answer D2");
 
-    // 409 Stale shows feedback and triggers reload.
-    const fetchesBeforeStale = stub.planFetches;
+    // 409 Stale shows feedback; the newer plan arrives by push.
     stub.mutationResponse = {
       status: 409,
       body: { error: "stale", message: "Stale revision.", currentRevision: 2 },
@@ -903,10 +891,22 @@ describe("PlanTab pending and resolved decisions", () => {
     const submitBatchButton = page.getByRole("button", { name: "Submit 2 answers", exact: true });
     await userEvent.click(submitBatchButton);
     await expect.element(page.getByText("Decisions changed elsewhere; reloaded.")).toBeVisible();
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeStale);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: activePlan({
+          decisions: [
+            decision("D1", { question: "Batch err 1? (edited)", options: [] }),
+            decision("D2", { question: "Batch err 2?", options: [] }),
+          ],
+        }),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.element(page.getByText("Batch err 1? (edited)")).toBeVisible();
 
-    // 409 Conflict shows conflict message with affected nodes and triggers reload.
-    const fetchesBeforeConflict = stub.planFetches;
+    // 409 Conflict shows conflict message with affected nodes; the newer plan arrives by push.
     stub.mutationResponse = {
       status: 409,
       body: {
@@ -921,7 +921,20 @@ describe("PlanTab pending and resolved decisions", () => {
     expect(
       document.querySelector("[data-umcode-plan-decisions-batch-error]")?.textContent,
     ).toContain("lane-x");
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeConflict);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: activePlan({
+          decisions: [
+            decision("D1", { question: "Batch err 1? (edited)", options: [] }),
+            decision("D2", { question: "Batch err 2? (edited)", options: [] }),
+          ],
+        }),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.element(page.getByText("Batch err 2? (edited)")).toBeVisible();
 
     // 422 Invalid shows validation message and preserves drafts.
     stub.mutationResponse = {
@@ -1186,14 +1199,13 @@ describe("PlanTab pending and resolved decisions", () => {
     await expect.poll(() => singleReplies).toHaveLength(2);
     expect(resolveButtonFor("D1").disabled).toBe(true);
 
-    const fetchesBeforeStale = stub.planFetches;
     await act(async () => {
       singleReplies[0]!({
         status: 409,
         body: { error: "stale", message: "Stale rev 1.", currentRevision: 2 },
       });
     });
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeStale);
+    await stub.publishPlanChanged();
     expect(resolveButtonFor("D1").disabled).toBe(true);
     expect(
       (
@@ -1233,6 +1245,7 @@ describe("PlanTab pending and resolved decisions", () => {
         },
       });
     });
+    await stub.publishPlanChanged();
     await expect
       .poll(() =>
         document.querySelector(
@@ -2287,7 +2300,17 @@ describe("PlanTab review bar", () => {
     expect(confirms).toEqual([
       "Launch work nodes without a spec-reviewer approval? This covers structural revision 3 only.",
     ]);
-    await expect.poll(() => stub.planFetches).toBe(2);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: reviewedPlan(
+          reviewOf({ state: "owner_approved", reviewRevision: 3, reviewGeneration: 3 }),
+        ),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.element(page.getByText("Approved by owner", { exact: true })).toBeVisible();
   });
 
   it("does not post when the confirmation is declined", async () => {
@@ -2330,7 +2353,16 @@ describe("PlanTab review bar", () => {
         },
       ]);
     expect(asked).toBe(false);
-    await expect.poll(() => stub.planFetches).toBe(2);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: reviewedPlan(reviewOf({ reason: "revoked", reviewGeneration: 5 })),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.element(page.getByText("Approval revoked.", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Unreviewed", { exact: true })).toBeVisible();
   });
 
   it("shows the stale message and refreshes", async () => {
@@ -2344,7 +2376,17 @@ describe("PlanTab review bar", () => {
     await expect
       .element(page.getByText("Plan changed; showing the latest review state."))
       .toBeVisible();
-    await expect.poll(() => stub.planFetches).toBe(2);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: reviewedPlan(reviewOf({ state: "approved", reviewRevision: 3, reviewGeneration: 4 })),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect
+      .element(page.getByText("Approved by spec-reviewer", { exact: true }))
+      .toBeVisible();
   });
 
   it("hides the controls without operate access and the whole bar on older servers", async () => {

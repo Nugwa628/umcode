@@ -5,11 +5,11 @@ import * as Option from "effect/Option";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
-import { reconcile } from "./bubbleUp.ts";
+import { requestBubble } from "./bubbleQueue.ts";
 import { installStatusHook, linkOf, type ContextNote } from "./context.ts";
-import { computeHolds } from "./holds.ts";
 import { STATUS_NOTE_KEY, statusNote } from "./instructions.ts";
 import { membershipOf, rootModeOf } from "./membershipCache.ts";
+import { ForkOrchHub } from "./opsHub.ts";
 import { renderPlanStatusLine } from "./planBrief.ts";
 import { OrchStore } from "./store.ts";
 import { isOpenTodo, type FlagRow, type TodoRow } from "./todoStore.ts";
@@ -43,7 +43,7 @@ export const statusNoteFor = Effect.fn("OrchStatus.note")(function* (threadId: s
   const store = yield* OrchStore;
   const children = (yield* store.membersByParent(threadId)).filter((row) => row.deletedAt === null);
   if (membership.kind !== "root" && children.length === 0) return null;
-  yield* reconcile(threadId).pipe(Effect.ignore);
+  requestBubble(threadId);
   const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
   const rows = (yield* store.todos.list(threadId)).filter(isOpenTodo);
   const childIds = children.map((row) => row.threadId);
@@ -114,7 +114,11 @@ export const statusNoteFor = Effect.fn("OrchStatus.note")(function* (threadId: s
     lines.push(renderPlanStatusLine(planView.plan.title, planView.counts));
     times.push(planView.plan.updatedAt);
   }
-  const holds = yield* computeHolds(membership.rootThreadId).pipe(Effect.orElseSucceed(() => null));
+  const hub = yield* ForkOrchHub;
+  const holds = yield* hub.snapshot(threadId, ["holds"]).pipe(
+    Effect.map((snapshot) => snapshot.sections.holds ?? null),
+    Effect.orElseSucceed(() => null),
+  );
   const counts = openCountOf(rows, { runningDelegates: 0, watchedPullRequests: 0 });
   const held = holds === null ? 0 : holds.running.length + holds.waiting.length;
   if (lines.length === 0 && counts.total === 0 && held === 0) return null;
@@ -136,7 +140,7 @@ export const statusNoteFor = Effect.fn("OrchStatus.note")(function* (threadId: s
 export const statusLayer = Layer.effectDiscard(
   Effect.gen(function* () {
     const context = yield* Effect.context<
-      OrchStore | ThreadManagementService.ThreadManagementService
+      ForkOrchHub | OrchStore | ThreadManagementService.ThreadManagementService
     >();
     yield* Effect.acquireRelease(
       Effect.sync(() =>

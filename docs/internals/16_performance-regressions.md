@@ -26,7 +26,11 @@ Payload budgets are enforced in
 (whose opt-in objects are typed `Required` against contracts so new client opt-ins must be tested)
 and reported on PRs by `TransferBudgetReport.integration.ts`. Run it, and the tests beside the code
 you touch, whenever changing projection schemas, history paging, shell synchronization, or thread
-state.
+state. The fork ops push stream has its own budget in
+[`forkOrchestrationTransferBudget.integration.test.ts`](../../apps/server/integration/forkOrchestrationTransferBudget.integration.test.ts):
+bytes per changed node, one section build per dirty ping, and no frame when nothing changed. State
+pushed on that stream must not carry clock-relative values (an age instead of a timestamp), since
+they change on every rebuild and turn every flagged node into a frame.
 
 Core wire invariants:
 

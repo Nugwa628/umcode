@@ -83,6 +83,7 @@ const role = (slug: string, label: string, over: Partial<RoleConfigView> = {}): 
     poolName: null,
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: null,
     sortKey: 0,
     revision: 7,
     guidelines: { bytes: 0, sources: [], revision: 0 },
@@ -129,7 +130,7 @@ const open = async (
   ];
   const ref = scopeThreadRef(ENVIRONMENT, `root-group-${sequence++}` as ThreadId);
   const screen = await render(
-    <RolesView environmentId={ENVIRONMENT} root={ref} data={data(roles)} onChanged={() => {}} />,
+    <RolesView environmentId={ENVIRONMENT} root={ref} data={data(roles)} />,
   );
   await userEvent.click(page.getByRole("button", { name: /^Specialized & custom roles/ }));
   await expect.element(page.getByRole("article", { name: ready, exact: true })).toBeVisible();

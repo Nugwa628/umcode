@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
@@ -8,8 +8,6 @@ import {
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
-import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
 import {
   AlertTriangleIcon,
   Columns2Icon,
@@ -52,7 +50,20 @@ import { BindingDialog } from "../achat/BindingDialog";
 import { useFrontsBadgeCount } from "../fronts/FrontsDrawer";
 import { frontsLiveAtomFamily } from "../fronts/liveAtom";
 import { useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
-import { opsAtomFamily, rootEntryAtomFamily, saveModeOnceAtom, stopAllNow } from "./clientAtoms";
+import {
+  opsAchatAtom,
+  opsFlagsAtom,
+  opsHoldsAtom,
+  opsModeAtom,
+  opsPromotionAtom,
+  opsRolesAtom,
+  opsSummaryAtom,
+  opsTodosAtom,
+  opsTreeAtom,
+  rootEntryAtomFamily,
+  saveModeOnceAtom,
+  stopAllNow,
+} from "./clientAtoms";
 import {
   chatPanesOf,
   clampSplitterRatio,
@@ -78,14 +89,14 @@ import { OpsStage } from "./OpsStage";
 import { OrchestrationAccent } from "./OrchestrationAccent";
 import { needsOwnerInput } from "./questionsLogic";
 import { formatTokens } from "./tree";
-import type { Mode, OpsResponse } from "./wire";
+import type { FlagView, Mode, TreeNode } from "./wire";
 import { WorkspaceDiffDrawer, WorkspaceTerminalDrawer } from "./WorkspaceDrawers";
 
 const SPLITTER_STEP = 0.05;
 
 // Module-level fallbacks keep `tree` and `openFlags` identity-stable, so the compiler can cache what derives from them.
-const NO_TREE: OpsResponse["tree"] = [];
-const NO_FLAGS: NonNullable<OpsResponse["flags"]> = [];
+const NO_TREE: ReadonlyArray<TreeNode> = [];
+const NO_FLAGS: ReadonlyArray<FlagView> = [];
 
 const NEXT_ORIENTATION: Record<DeckOrientationMode, DeckOrientationMode> = {
   auto: "horizontal",
@@ -110,7 +121,7 @@ const minutesOf = (mode: Mode) => Math.round(mode.quietAfterMs / 60_000);
 
 /** The sort runs once per tree, prefs or focus change; the workspace body re-runs on every resize and tick. */
 function useDeckSelection(
-  tree: OpsResponse["tree"],
+  tree: ReadonlyArray<TreeNode>,
   root: ScopedThreadRef,
   prefs: DeckPrefs,
   focusedPaneId: string | null,
@@ -261,47 +272,12 @@ export function OrchestratorWorkspace({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [background, selectOpsTab]);
 
-  const opsAtom = opsAtomFamily(threadKey(root));
-  const opsResult = Option.getOrUndefined(AsyncResult.value(useAtomValue(opsAtom)));
-  const refreshOps = useAtomRefresh(opsAtom);
-  const ops = opsResult?._tag === "Ok" ? opsResult.data : undefined;
-
-  const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
-  const [stoppingAll, setStoppingAll] = useState(false);
-  const stopAllVisible =
-    ops !== undefined &&
-    (ops.tree.some(isActiveTreeNode) || ops.summary.activeScripts > 0 || ops.summary.active > 0);
-  const stopAll = async () => {
-    setStoppingAll(true);
-    const result = await stopAllNow({
-      rootThreadId: root.threadId,
-      clientRequestId: randomUUID(),
-    });
-    setStoppingAll(false);
-    refreshOps();
-    if (result._tag !== "Done") {
-      toastManager.add({
-        type: "error",
-        title: "Could not stop everything",
-        description: result._tag === "Failed" ? result.message : "Try again.",
-      });
-      return;
-    }
-    const { scriptsLeft, linkedStopping, overflow } = result.value;
-    const notes = [
-      ...(overflow
-        ? ["The tree was too large to check fully, so some work may keep running."]
-        : []),
-      ...(scriptsLeft !== null && scriptsLeft > 0
-        ? [`${scriptsLeft} script(s) could not be stopped.`]
-        : []),
-      ...(linkedStopping > 0
-        ? [`${linkedStopping} linked agent(s) stop when their machine is reachable.`]
-        : []),
-    ];
-    if (notes.length > 0)
-      toastManager.add({ type: "warning", title: "Stopped.", description: notes.join(" ") });
-  };
+  const viewerKey = threadKey(root);
+  const treeList = useAtomValue(opsTreeAtom(viewerKey));
+  const holds = useAtomValue(opsHoldsAtom(viewerKey));
+  const flags = useAtomValue(opsFlagsAtom(viewerKey));
+  const todos = useAtomValue(opsTodosAtom(viewerKey));
+  const roles = useAtomValue(opsRolesAtom(viewerKey));
 
   const entry = useAtomValue(rootEntryAtomFamily(root.threadId));
   const rootShell = useQuietThreadShell(root);
@@ -309,29 +285,22 @@ export function OrchestratorWorkspace({
   const todoFallback = useFrontsBadgeCount(root, live);
   const scripts = useScriptRunsSummary(root);
 
-  const tree = ops?.tree ?? NO_TREE;
+  const tree = treeList ?? NO_TREE;
   const selection = useDeckSelection(tree, root, prefs, focusedPaneId);
   const pinnedSet = new Set(prefs.pinnedIds);
   const chatPanes = chatPanesOf(selection);
 
   const rootNode = tree.find((node) => node.threadId === root.threadId);
-  const decisionCount = planBadgeCount(ops?.holds);
-  const openFlags = ops?.flags ?? NO_FLAGS;
+  const decisionCount = planBadgeCount(holds);
+  const openFlags = flags ?? NO_FLAGS;
   const waitingInput = tree.filter(needsOwnerInput);
   const attentionCount = decisionCount + waitingInput.length + openFlags.length;
-  const cooldownCount = ops?.roles?.cooldowns.length ?? 0;
-
-  const plan = ops?.plan?.plan ?? null;
-  const planNodes = ops?.plan?.nodes ?? [];
-  const planDone = planNodes.filter((node) => node.status === "done").length;
+  const cooldownCount = roles?.cooldowns.length ?? 0;
 
   const tabCounts: Record<OpsPaneTab, number> = {
     tree: selection.activeCount,
     plan: decisionCount,
-    todos:
-      ops?.todos === undefined
-        ? todoFallback
-        : todosBadgeCount(ops.todos, openFlags, root.threadId),
+    todos: todos === undefined ? todoFallback : todosBadgeCount(todos, openFlags, root.threadId),
     scripts: scripts.running,
     usage: cooldownCount,
   };
@@ -479,7 +448,7 @@ export function OrchestratorWorkspace({
 
   const onSplitterUp = () => setDragging(false);
 
-  const openDecisions = (ops?.holds?.waiting ?? []).filter((item) => item.kind === "plan_decision");
+  const openDecisions = (holds?.waiting ?? []).filter((item) => item.kind === "plan_decision");
   const firstDecision = openDecisions[0];
   const firstInput = waitingInput[0];
   const firstFlag = openFlags[0];
@@ -566,7 +535,7 @@ export function OrchestratorWorkspace({
               onClick={() => selectOpsTab("plan")}
               className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
             >
-              <span>{plan === null ? "Plan" : `${planDone}/${planNodes.length} plan`}</span>
+              <span>Plan</span>
               {decisionCount > 0 ? (
                 <span className="text-warning">· {decisionCount} hold</span>
               ) : null}
@@ -607,34 +576,9 @@ export function OrchestratorWorkspace({
               </span>
             )}
 
-            {ops?.promotion?.state === "stopping" ? (
-              <span
-                role="status"
-                data-umcode-orch-promotion="stopping"
-                className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-secondary/25 px-2 py-0.5 text-2xs text-muted-foreground"
-              >
-                <span aria-hidden className="size-1.5 rounded-full bg-warning" />
-                Stopping agents…
-              </span>
-            ) : null}
+            <PromotionStopping viewerKey={viewerKey} />
 
-            {stopAllVisible ? (
-              <SharedTooltipTrigger
-                render={
-                  <Button
-                    size="xs"
-                    variant="destructive-outline"
-                    disabled={!canOperate || stoppingAll}
-                    onClick={() => void stopAll()}
-                  />
-                }
-                side="bottom"
-                label="Stop the coordinator, every agent and every script"
-              >
-                <SquareIcon className="size-3.5" />
-                <span>Stop all</span>
-              </SharedTooltipTrigger>
-            ) : null}
+            <StopAllButton root={root} viewerKey={viewerKey} />
 
             {attentionCount > 0 ? (
               <Button
@@ -900,7 +844,7 @@ export function OrchestratorWorkspace({
                 <OpsStage
                   shown={shown}
                   root={root}
-                  ops={ops}
+                  tree={tree}
                   selection={selection}
                   activeTab={prefs.opsTab}
                   tabCounts={tabCounts}
@@ -927,7 +871,6 @@ export function OrchestratorWorkspace({
                   onAddSplit={addSplitAgent}
                   onBackToTree={backToTree}
                   onOpenPanes={openPanes}
-                  onRefreshOps={refreshOps}
                   onOpenToolDiff={openToolDiff}
                   onRunShellCommand={runShellCommand}
                   onOpenUtilityDrawer={openUtilityDrawer}
@@ -983,7 +926,7 @@ export function OrchestratorWorkspace({
           </SheetHeader>
           {activeDrawer?.kind === "settings" ? (
             <div className="min-h-0 flex-1 overflow-y-auto p-4">
-              <WorkspaceSettingsBody root={root} mode={ops?.mode} onChanged={refreshOps} />
+              <WorkspaceSettingsBody root={root} viewerKey={viewerKey} />
             </div>
           ) : activeDrawer?.kind === "shell" ? (
             <WorkspaceTerminalDrawer
@@ -1000,21 +943,101 @@ export function OrchestratorWorkspace({
   );
 }
 
-function WorkspaceSettingsBody({
+function PromotionStopping({ viewerKey }: { readonly viewerKey: string }) {
+  const promotion = useAtomValue(opsPromotionAtom(viewerKey));
+  if (promotion?.state !== "stopping") return null;
+  return (
+    <span
+      role="status"
+      data-umcode-orch-promotion="stopping"
+      className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-secondary/25 px-2 py-0.5 text-2xs text-muted-foreground"
+    >
+      <span aria-hidden className="size-1.5 rounded-full bg-warning" />
+      Stopping agents…
+    </span>
+  );
+}
+
+function StopAllButton({
   root,
-  mode,
-  onChanged,
+  viewerKey,
 }: {
   readonly root: ScopedThreadRef;
-  readonly mode: Mode | undefined;
-  readonly onChanged: () => void;
+  readonly viewerKey: string;
+}) {
+  const tree = useAtomValue(opsTreeAtom(viewerKey));
+  const summary = useAtomValue(opsSummaryAtom(viewerKey));
+  const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
+  const [stoppingAll, setStoppingAll] = useState(false);
+  const visible =
+    tree !== undefined &&
+    summary !== undefined &&
+    (tree.some(isActiveTreeNode) || summary.activeScripts > 0 || summary.active > 0);
+  if (!visible) return null;
+
+  const stopAll = async () => {
+    setStoppingAll(true);
+    const result = await stopAllNow({
+      rootThreadId: root.threadId,
+      clientRequestId: randomUUID(),
+    });
+    setStoppingAll(false);
+    if (result._tag !== "Done") {
+      toastManager.add({
+        type: "error",
+        title: "Could not stop everything",
+        description: result._tag === "Failed" ? result.message : "Try again.",
+      });
+      return;
+    }
+    const { scriptsLeft, linkedStopping, overflow } = result.value;
+    const notes = [
+      ...(overflow
+        ? ["The tree was too large to check fully, so some work may keep running."]
+        : []),
+      ...(scriptsLeft !== null && scriptsLeft > 0
+        ? [`${scriptsLeft} script(s) could not be stopped.`]
+        : []),
+      ...(linkedStopping > 0
+        ? [`${linkedStopping} linked agent(s) stop when their machine is reachable.`]
+        : []),
+    ];
+    if (notes.length > 0)
+      toastManager.add({ type: "warning", title: "Stopped.", description: notes.join(" ") });
+  };
+
+  return (
+    <SharedTooltipTrigger
+      render={
+        <Button
+          size="xs"
+          variant="destructive-outline"
+          disabled={!canOperate || stoppingAll}
+          onClick={() => void stopAll()}
+        />
+      }
+      side="bottom"
+      label="Stop the coordinator, every agent and every script"
+    >
+      <SquareIcon className="size-3.5" />
+      <span>Stop all</span>
+    </SharedTooltipTrigger>
+  );
+}
+
+const noop = () => undefined;
+
+function WorkspaceSettingsBody({
+  root,
+  viewerKey,
+}: {
+  readonly root: ScopedThreadRef;
+  readonly viewerKey: string;
 }) {
   const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
   const canConfigureChat = useEnvironmentScope(root.environmentId, AuthRelayConfigureScope);
-  const opsResult = Option.getOrUndefined(
-    AsyncResult.value(useAtomValue(opsAtomFamily(threadKey(root)))),
-  );
-  const binding = opsResult?._tag === "Ok" ? (opsResult.data.achat ?? null) : null;
+  const mode = useAtomValue(opsModeAtom(viewerKey));
+  const binding = useAtomValue(opsAchatAtom(viewerKey)) ?? null;
   const [chatOpen, setChatOpen] = useState(false);
 
   return (
@@ -1032,12 +1055,7 @@ function WorkspaceSettingsBody({
           Loading settings…
         </p>
       ) : (
-        <RuntimeLimitsForm
-          root={root}
-          loaded={mode}
-          canOperate={canOperate}
-          onChanged={onChanged}
-        />
+        <RuntimeLimitsForm root={root} loaded={mode} canOperate={canOperate} />
       )}
 
       <div className="border-t pt-4">
@@ -1046,8 +1064,7 @@ function WorkspaceSettingsBody({
             threadId={root.threadId}
             binding={binding}
             canConfigure={canConfigureChat && canOperate}
-            onBindingChanged={onChanged}
-            onBindingRevoked={onChanged}
+            onBindingRevoked={noop}
           />
         ) : (
           <div className="flex flex-col gap-2">
@@ -1075,7 +1092,7 @@ function WorkspaceSettingsBody({
         environmentId={root.environmentId}
         threadId={root.threadId}
         binding={binding}
-        onSaved={onChanged}
+        onSaved={noop}
       />
     </div>
   );
@@ -1085,12 +1102,10 @@ function RuntimeLimitsForm({
   root,
   loaded,
   canOperate,
-  onChanged,
 }: {
   readonly root: ScopedThreadRef;
   readonly loaded: Mode;
   readonly canOperate: boolean;
-  readonly onChanged: () => void;
 }) {
   const save = useAtomSet(saveModeOnceAtom, { mode: "promiseExit" });
   const [baseline, setBaseline] = useState(loaded);
@@ -1158,7 +1173,6 @@ function RuntimeLimitsForm({
     if (exit.value._tag === "Done") {
       setBaseline(exit.value.mode);
       setMessage("Settings saved.");
-      onChanged();
       return;
     }
     setMessage(

@@ -18,9 +18,12 @@ import * as OrchestrationCommandReceipts from "../../persistence/OrchestrationCo
 import * as ServerSettings from "../../serverSettings.ts";
 import { applyMode } from "../orchestration/membership.ts";
 import { resetForTests } from "../orchestration/membershipCache.ts";
+import { layer as forkOrchHubLayer } from "../orchestration/opsHub.ts";
 import { OrchStore, storeLayer as orchStoreLayer } from "../orchestration/store.ts";
 import { routeLayer } from "../http.ts";
 import { handlerServices, scopeFor, threads } from "./testkit.ts";
+
+const hubLayer = forkOrchHubLayer.pipe(Layer.provide(orchStoreLayer));
 
 const auth = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
   authenticateHttpRequest: () =>
@@ -67,6 +70,7 @@ it.live(
           disableListenLog: true,
           disableLogger: true,
         }).pipe(
+          Layer.provide(hubLayer),
           Layer.provide(
             Layer.mergeAll(
               handlerServices,

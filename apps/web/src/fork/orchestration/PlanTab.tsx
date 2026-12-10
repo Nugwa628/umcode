@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
@@ -10,9 +10,7 @@ import {
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Exit from "effect/Exit";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { AsyncResult } from "effect/reactivity";
 import {
   AlertTriangleIcon,
   ArchiveIcon,
@@ -49,7 +47,7 @@ import { buildThreadRouteParams } from "~/threadRoutes";
 import type { PlanMutation } from "./client";
 import {
   archivePlanAtom,
-  planOpsAtomFamily,
+  planAtom,
   reopenPlanDecisionAtom,
   resolvePlanDecisionNow,
   resolvePlanDecisionsBatchNow,
@@ -371,7 +369,6 @@ function PendingDecisionCard({
   onDraftChange,
   onClearDraft,
   onBusyChange,
-  onMutated,
 }: {
   readonly planId: PlanHeader["planId"];
   readonly rootThreadId: string;
@@ -384,7 +381,6 @@ function PendingDecisionCard({
   readonly onDraftChange: (updater: (current: DecisionDraft) => DecisionDraft) => void;
   readonly onClearDraft: () => void;
   readonly onBusyChange: (token: string, busy: boolean) => void;
-  readonly onMutated: () => void;
 }) {
   const [error, setError] = useState<string | null>(null);
   const [affectedNodes, setAffectedNodes] = useState<ReadonlyArray<string>>([]);
@@ -421,15 +417,12 @@ function PendingDecisionCard({
     switch (result._tag) {
       case "Done":
         onClearDraft();
-        onMutated();
         return;
       case "Stale":
         setError("Changed elsewhere; reloaded.");
-        onMutated();
         return;
       case "NotFound":
         setError("This decision no longer exists.");
-        onMutated();
         return;
       case "Conflict":
         setAffectedNodes(result.affected ?? []);
@@ -669,13 +662,11 @@ function ResolvedDecisionCard({
   rootThreadId,
   decision,
   canOperate,
-  onMutated,
 }: {
   readonly planId: PlanHeader["planId"];
   readonly rootThreadId: string;
   readonly decision: DecisionView;
   readonly canOperate: boolean;
-  readonly onMutated: () => void;
 }) {
   const reopenDecision = useAtomSet(reopenPlanDecisionAtom, { mode: "promiseExit" });
   const [busy, setBusy] = useState(false);
@@ -703,15 +694,12 @@ function ResolvedDecisionCard({
     const result = exit.value;
     switch (result._tag) {
       case "Done":
-        onMutated();
         return;
       case "Stale":
         setError("Changed elsewhere; reloaded.");
-        onMutated();
         return;
       case "NotFound":
         setError("This decision no longer exists.");
-        onMutated();
         return;
       case "Conflict":
         setAffectedNodes(result.affected ?? []);
@@ -1558,14 +1546,12 @@ function PlanReviewBar({
   review,
   canOperate,
   openThread,
-  onMutated,
 }: {
   readonly rootThreadId: string;
   readonly planId: string;
   readonly review: PlanReviewView;
   readonly canOperate: boolean;
   readonly openThread: OpenPlanThread;
-  readonly onMutated: () => void;
 }) {
   const setPlanReview = useAtomSet(setPlanReviewAtom, { mode: "promiseExit" });
   const [reviewBusy, setReviewBusy] = useState(false);
@@ -1610,15 +1596,12 @@ function PlanReviewBar({
     const result = exit.value;
     switch (result._tag) {
       case "Done":
-        onMutated();
         return;
       case "Stale":
         setReviewError("Plan changed; showing the latest review state.");
-        onMutated();
         return;
       case "NotFound":
         setReviewError("This plan no longer exists.");
-        onMutated();
         return;
       case "Conflict":
         setReviewError(formatConflictMessage(result));
@@ -1715,19 +1698,15 @@ export function PlanTab({
   shown,
   panelRef,
   root,
-  onOpsChanged,
   onOpenThread,
 }: {
   readonly shown: ScopedThreadRef;
   readonly panelRef: ScopedThreadRef;
   readonly root: ScopedThreadRef;
-  readonly onOpsChanged?: () => void;
   readonly onOpenThread?: (threadId: string) => void;
 }) {
-  const key = threadKey(shown);
-  const planAtom = planOpsAtomFamily(key);
-  const planState = Option.getOrUndefined(AsyncResult.value(useAtomValue(planAtom)));
-  const refreshPlan = useAtomRefresh(planAtom);
+  const key = threadKey(root);
+  const planState = useAtomValue(planAtom(key));
   const archivePlan = useAtomSet(archivePlanAtom, { mode: "promiseExit" });
   const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
   const openThread = useOpenPlanThread(shown, panelRef, onOpenThread);
@@ -1822,12 +1801,7 @@ export function PlanTab({
     setBatchFeedbackByPlan((current) => ({ ...current, [feedback.planId]: feedback }));
   };
 
-  const onMutated = () => {
-    refreshPlan();
-    onOpsChanged?.();
-  };
-
-  if (planState === undefined) {
+  if (planState === null) {
     return <p className="text-sm text-muted-foreground">Loading…</p>;
   }
   if (planState._tag === "Unsupported") {
@@ -1935,7 +1909,6 @@ export function PlanTab({
       case "Done":
         clearDecisionDrafts(submittedDrafts);
         clearBatchFeedback(targetPlanId);
-        onMutated();
         return;
       case "Stale":
         setPlanBatchFeedback({
@@ -1943,7 +1916,6 @@ export function PlanTab({
           message: "Decisions changed elsewhere; reloaded.",
           affectedNodes: [],
         });
-        onMutated();
         return;
       case "NotFound":
         setPlanBatchFeedback({
@@ -1951,7 +1923,6 @@ export function PlanTab({
           message: "One or more decisions no longer exist; reloaded.",
           affectedNodes: [],
         });
-        onMutated();
         return;
       case "Conflict":
         setPlanBatchFeedback({
@@ -1959,7 +1930,6 @@ export function PlanTab({
           message: formatConflictMessage(result),
           affectedNodes: result.affected ?? [],
         });
-        onMutated();
         return;
       case "Invalid":
       case "Forbidden":
@@ -1990,15 +1960,12 @@ export function PlanTab({
     const result = exit.value;
     switch (result._tag) {
       case "Done":
-        onMutated();
         return;
       case "Stale":
         setArchiveError("Changed elsewhere; reloaded.");
-        onMutated();
         return;
       case "NotFound":
         setArchiveError("This plan no longer exists.");
-        onMutated();
         return;
       case "Conflict":
         setArchiveError(formatConflictMessage(result));
@@ -2107,7 +2074,6 @@ export function PlanTab({
                     clearDecisionDrafts([{ key: draftKey, revision: decision.revision }])
                   }
                   onBusyChange={setSingleDecisionBusy}
-                  onMutated={onMutated}
                 />
               );
             })}
@@ -2124,7 +2090,6 @@ export function PlanTab({
           review={plan.review}
           canOperate={canOperate}
           openThread={openThread}
-          onMutated={onMutated}
         />
       )}
 
@@ -2238,7 +2203,6 @@ export function PlanTab({
                 rootThreadId={root.threadId}
                 decision={decision}
                 canOperate={canOperate}
-                onMutated={onMutated}
               />
             ))}
           </ul>

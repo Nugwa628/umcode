@@ -6,6 +6,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 
 import { act, render } from "../../../test/render";
+import { serveFakeOps } from "./opsFakeStream";
 import { UsageTab } from "./UsageTab";
 
 const ENVIRONMENT = "environment-usage" as EnvironmentId;
@@ -131,6 +132,7 @@ const role = (slug: string, label: string, over: Record<string, unknown> = {}) =
     poolName: null,
     canDelegate: false,
     batchCompletions: false,
+    ownedBy: null,
     sortKey: 0,
     revision: 7,
     guidelines: { bytes: 0, sources: [], revision: 0 },
@@ -232,45 +234,13 @@ interface Stub {
   reads: Array<string>;
   calls: Array<Call>;
   responses: Array<{ status: number; body: unknown; gate?: Promise<void> }>;
-  eventStreams: Array<ReadableStreamDefaultController<Uint8Array>>;
-  legacy?: boolean;
+  stream?: ReturnType<typeof serveFakeOps>;
 }
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-const sse = () =>
-  new Response(
-    new ReadableStream<Uint8Array>({
-      start(started) {
-        started.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
-      },
-    }),
-    { headers: { "content-type": "text/event-stream" } },
-  );
 
-const opsEvents = (stub: Stub) =>
-  new Response(
-    new ReadableStream<Uint8Array>({
-      start(started) {
-        stub.eventStreams.push(started);
-        started.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
-      },
-    }),
-    { headers: { "content-type": "text/event-stream" } },
-  );
-
-const emitRolesChanged = (stub: Stub) => {
-  const frame = new TextEncoder().encode(
-    `data: ${JSON.stringify({ type: "changed", sections: ["roles"] })}\n\n`,
-  );
-  for (const stream of stub.eventStreams) {
-    try {
-      stream.enqueue(frame);
-    } catch {
-      // A stream closed by an unmounted view has nothing to read.
-    }
-  }
-};
+const emitRolesChanged = (stub: Stub) => stub.stream?.refresh();
 
 let current: Stub | undefined;
 let installed = false;
@@ -287,6 +257,21 @@ const mode = (id: string) => ({
   quietAfterMs: 540_000,
   scriptsForLeads: true,
   unassignedCanDelegate: false,
+  requireReviewedPlan: false,
+});
+
+const opsBody = (stub: Stub, root: string) => ({
+  version: 1,
+  mode: mode(root),
+  summary: { active: 0, activeScripts: 0 },
+  tree: [],
+  roles: {
+    roles: stub.roles,
+    routes: stub.routes,
+    cooldowns: stub.cooldowns,
+    shared: stub.shared,
+  },
+  ...(stub.burn === undefined ? {} : { burn: stub.burn }),
 });
 
 function install(over: Partial<Stub> = {}): Stub & Disposable {
@@ -300,9 +285,13 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
     reads: [],
     calls: [],
     responses: [],
-    eventStreams: [],
     ...over,
   };
+  const served = serveFakeOps({
+    sections: (root) => opsBody(stub, root),
+    modes: () => ({ version: 1, roots: [], members: [], roles: [], truncated: false }),
+  });
+  stub.stream = served;
   localStorage.clear();
   state.scopes = new Set(["settings:write", "orchestration:operate"]);
   state.providers = PROVIDERS;
@@ -314,35 +303,12 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
       if (active === undefined) return originalFetch(input, init);
       const request = new Request(input, init);
       const url = new URL(request.url);
-      if (url.pathname === "/api/fork/fronts/events") return sse();
       if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
       const path = url.pathname.slice(API.length);
-      if (/\/ops\/events$/.test(path)) return opsEvents(active);
-      if (path === "/modes/events") return sse();
-      if (path === "/modes") {
-        return json(200, { version: 1, roots: [], members: [], roles: [], truncated: false });
-      }
+      // A stale save still re-reads the roles over one HTTP GET before it rebases.
       const ops = /^\/threads\/([^/]+)\/ops$/.exec(path);
       if (ops !== null && request.method === "GET") {
-        return json(200, {
-          version: 1,
-          mode: mode(decodeURIComponent(ops[1]!)),
-          summary: { active: 0, activeScripts: 0 },
-          tree: [],
-          roles: active.legacy
-            ? {
-                roles: active.roles.map(({ guidelines: _guidelines, ...rest }: any) => rest),
-                routes: active.routes,
-                cooldowns: active.cooldowns,
-              }
-            : {
-                roles: active.roles,
-                routes: active.routes,
-                cooldowns: active.cooldowns,
-                shared: active.shared,
-              },
-          ...(active.burn === undefined ? {} : { burn: active.burn }),
-        });
+        return json(200, opsBody(active, decodeURIComponent(ops[1]!)));
       }
       const guideline = /^\/(?:threads\/[^/]+\/)?roles\/([^/]+)\/guidelines$/.exec(path);
       if (guideline !== null && request.method === "GET") {
@@ -379,6 +345,7 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
         });
         const removed = active.cooldowns.length - kept.length;
         active.cooldowns = kept;
+        active.stream?.refresh();
         return json(200, { version: 1, deleted: removed > 0 });
       }
       if (path.startsWith("/roles/order")) return json(200, { version: 1, ok: true });
@@ -399,6 +366,7 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
                 rootRevision: 4,
               },
         );
+        active.stream?.refresh();
         return json(200, { version: 1, overridden: chain !== null, revision: 4 });
       }
       if (path.includes("/roles/")) return json(200, { version: 1, role: IMPLEMENTER });
@@ -407,6 +375,7 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
   }
   return Object.assign(stub, {
     [Symbol.dispose]: () => {
+      served[Symbol.dispose]();
       current = undefined;
     },
   });
@@ -1250,28 +1219,6 @@ describe("roles view", () => {
     });
   });
 
-  it("disables the new-role delegation switch and omits it when the server lacks the setting", async () => {
-    const withoutDelegate = ({ canDelegate: _canDelegate, ...rest }: any) => rest;
-    const { stub, screen } = await openRoles({
-      roles: [IMPLEMENTER, SPECCER, REVIEWER, SPEC_REVIEWER, TESTER].map(withoutDelegate),
-    });
-    using _s = stub;
-    await using _m = screen;
-    await clickButton(/^Specialized & custom roles/);
-    await clickButton("Add role");
-    const form = page.getByRole("form", { name: "Add role" });
-    const toggle = form.getByRole("switch", { name: "Can delegate" });
-    await expect.element(toggle).toBeDisabled();
-    await expect.element(form.getByText(/This server is too old to set this/)).toBeVisible();
-    await userEvent.fill(form.getByLabelText("Slug"), "docs-writer");
-    await userEvent.fill(form.getByLabelText("Label"), "Docs Writer");
-    await act(() =>
-      (page.getByRole("button", { name: "Create role" }).element() as HTMLElement).click(),
-    );
-    await expect.poll(() => lastCall(stub)?.path).toBe("/roles/docs-writer");
-    expect(lastCall(stub)?.body).not.toHaveProperty("canDelegate");
-  });
-
   it("saves the concurrency cap and pool name on blur", async () => {
     const { stub, screen } = await openRoles();
     using _s = stub;
@@ -1307,25 +1254,6 @@ describe("roles view", () => {
     expect(lastCall(stub)?.body).not.toHaveProperty("poolName");
   });
 
-  it("disables the delegation switch when the server omits canDelegate", async () => {
-    const withoutDelegate = ({ canDelegate: _canDelegate, ...rest }: any) => rest;
-    const { stub, screen } = await openRoles({
-      roles: [IMPLEMENTER, SPECCER, REVIEWER, SPEC_REVIEWER, TESTER].map(withoutDelegate),
-    });
-    using _s = stub;
-    await using _m = screen;
-    await clickButton("Limits for Reviewer");
-    const toggle = page.getByRole("switch", { name: "Can delegate, Reviewer" });
-    await expect.element(toggle).toBeDisabled();
-    await expect
-      .element(page.getByText(/This server is too old to set this/).first())
-      .toBeVisible();
-    const before = stub.calls.length;
-    await act(() => (toggle.element() as HTMLElement).click());
-    expect(stub.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
-    expect(stub.calls).toHaveLength(before);
-  });
-
   it("saves only batchCompletions when toggled on a delegating role", async () => {
     const delegatingReviewer = role("reviewer", "Reviewer", {
       glyph: "scan-eye",
@@ -1355,27 +1283,6 @@ describe("roles view", () => {
 
   it("disables batchCompletions when canDelegate is false", async () => {
     const { stub, screen } = await openRoles();
-    using _s = stub;
-    await using _m = screen;
-    await clickButton("Limits for Reviewer");
-    const toggle = page.getByRole("switch", { name: "Batch child completions, Reviewer" });
-    await expect.element(toggle).toBeDisabled();
-    const before = stub.calls.length;
-    await act(() => (toggle.element() as HTMLElement).click());
-    expect(stub.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
-    expect(stub.calls).toHaveLength(before);
-  });
-
-  it("disables batchCompletions when the server omits batchCompletions", async () => {
-    const { batchCompletions: _batch, ...legacyDelegatingReviewer } = role("reviewer", "Reviewer", {
-      glyph: "scan-eye",
-      tint: "amber",
-      chain: [entry("cursor")],
-      canDelegate: true,
-    });
-    const { stub, screen } = await openRoles({
-      roles: [IMPLEMENTER, SPECCER, legacyDelegatingReviewer, SPEC_REVIEWER, TESTER],
-    });
     using _s = stub;
     await using _m = screen;
     await clickButton("Limits for Reviewer");
@@ -1648,18 +1555,6 @@ describe("role guidelines", () => {
   const textOf = (slug: string) =>
     document.querySelector(`[data-umcode-role='${slug}']`)?.textContent ?? "";
   const puts = (stub: Stub) => stub.calls.filter((call) => call.method === "PUT");
-
-  it("renders a server without guidelines support cleanly, with no guidelines controls", async () => {
-    const stub = install({ legacy: true });
-    using _s = stub;
-    await using _m = await mount();
-    await clickButton("Roles");
-    await expect.element(page.getByRole("article", { name: "Reviewer" })).toBeVisible();
-    expect(document.querySelector("[data-umcode-role='all']")).toBeNull();
-    expect(page.getByRole("button", { name: /^Guidelines for/ }).elements()).toHaveLength(0);
-    expect(page.getByText("Roles are not available on this server.").elements()).toHaveLength(0);
-    expect(stub.reads).toEqual([]);
-  });
 
   it("puts the All roles row first and fetches nothing until it opens", async () => {
     const { stub, screen } = await openRoles();

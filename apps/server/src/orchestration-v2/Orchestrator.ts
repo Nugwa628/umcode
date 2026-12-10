@@ -593,6 +593,10 @@ export interface OrchestratorV2Shape {
   readonly getThreadShell: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, OrchestratorV2Error>;
+  /** Shells of the threads that exist and are not deleted. */
+  readonly getThreadShells: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>, OrchestratorV2Error>;
   readonly findGuestShareThreadId: (
     shareId: GuestShareId,
   ) => Effect.Effect<ThreadId | null, OrchestratorV2Error>;
@@ -18786,12 +18790,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.annotateCurrentSpan("recovery.subagentResultThreads", threadIds.length),
       ),
       Effect.flatMap((threadIds) =>
+        Effect.map(projectionStore.getThreadShells(threadIds), (shells) => ({ threadIds, shells })),
+      ),
+      Effect.flatMap(({ threadIds, shells }) =>
         Effect.forEach(
           threadIds,
           (threadId) =>
             Effect.gen(function* () {
-              const thread = yield* projectionStore.getThreadShell(threadId);
-              const parentThreadId = thread?.lineage.parentThreadId;
+              const parentThreadId = shells.get(threadId)?.lineage.parentThreadId;
               if (parentThreadId === undefined || parentThreadId === null) return;
               yield* threadDispatch.withLock(parentThreadId, finalizeAppOwnedSubagent(threadId));
             }).pipe(
@@ -19249,10 +19255,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           Effect.map(Effect.mapError(shellProjectionError)),
         );
     }),
-    getThreadShell: Effect.fn("OrchestratorV2.getThreadShell")(function (threadId) {
-      return projectionStore
+    // Mostly cache hits; the projection store traces each uncached read.
+    getThreadShell: Effect.fnUntraced(function* (threadId) {
+      return yield* projectionStore
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    }),
+    getThreadShells: Effect.fnUntraced(function* (threadIds) {
+      return yield* projectionStore
+        .getThreadShells(threadIds)
+        .pipe(Effect.mapError(shellProjectionError));
     }),
     findGuestShareThreadId: Effect.fn("OrchestratorV2.findGuestShareThreadId")(function (shareId) {
       return projectionStore

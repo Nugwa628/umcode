@@ -1,5 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import {
   ArrowLeftIcon,
@@ -26,6 +28,7 @@ import { cn } from "~/lib/utils";
 import { FrontsList } from "../fronts/FrontsDrawer";
 import { ScriptRunsList, type useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
 import { AgentTreeTab } from "./AgentTreeTab";
+import { opsFlagsAtom, opsHoldsAtom, opsTodosAtom, opsUndeliveredAtom } from "./clientAtoms";
 import {
   chatPanesOf,
   type DeckSelection,
@@ -42,7 +45,7 @@ import { SideChatFronts } from "./SideChatFronts";
 import { TodosHoldsTab } from "./TodosHoldsTab";
 import { formatTokens } from "./tree";
 import { UsageTab } from "./UsageTab";
-import type { OpsResponse, TodoItem, TreeNode } from "./wire";
+import type { FlagView, TreeNode, UndeliveredUnpark } from "./wire";
 
 const OPS_TABS: ReadonlyArray<{
   readonly id: OpsPaneTab;
@@ -57,7 +60,8 @@ const OPS_TABS: ReadonlyArray<{
 ];
 
 const NO_TREE: ReadonlyArray<TreeNode> = [];
-const NO_TODOS: ReadonlyArray<TodoItem> = [];
+const NO_FLAGS: ReadonlyArray<FlagView> = [];
+const NO_UNDELIVERED: ReadonlyArray<UndeliveredUnpark> = [];
 
 const STATUS_TEXT: Record<TreeNode["status"], string> = {
   starting: "Starting",
@@ -74,7 +78,7 @@ const STATUS_TEXT: Record<TreeNode["status"], string> = {
 export function OpsStage({
   shown,
   root,
-  ops,
+  tree,
   selection,
   activeTab,
   tabCounts,
@@ -98,14 +102,13 @@ export function OpsStage({
   onAddSplit,
   onBackToTree,
   onOpenPanes,
-  onRefreshOps,
   onOpenToolDiff,
   onRunShellCommand,
   onOpenUtilityDrawer,
 }: {
   readonly shown: ScopedThreadRef;
   readonly root: ScopedThreadRef;
-  readonly ops: OpsResponse | undefined;
+  readonly tree: ReadonlyArray<TreeNode>;
   readonly selection: DeckSelection;
   readonly activeTab: OpsPaneTab;
   readonly tabCounts: Record<OpsPaneTab, number>;
@@ -129,7 +132,6 @@ export function OpsStage({
   readonly onAddSplit: (threadId: string) => void;
   readonly onBackToTree: () => void;
   readonly onOpenPanes: () => void;
-  readonly onRefreshOps: () => void;
   readonly onOpenToolDiff: (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => void;
   readonly onRunShellCommand: (command: string, threadRef: ScopedThreadRef) => void;
   readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef, kind: "diff" | "shell") => void;
@@ -139,8 +141,6 @@ export function OpsStage({
     focusedPaneId !== null ? panes.filter((pane) => pane.threadId === focusedPaneId) : panes;
   const showChat = chatOpen && visiblePanes.length > 0;
   const openPaneCount = panes.filter((pane) => pinnedSet.has(pane.threadId)).length;
-  const openFlags = ops?.flags ?? [];
-  const tree = ops?.tree ?? NO_TREE;
 
   return (
     <section
@@ -279,6 +279,7 @@ export function OpsStage({
                     root={root}
                     pinned={pinnedSet.has(pane.threadId)}
                     focused={focusedPaneId === pane.threadId}
+                    sole={panes.length === 1}
                     onTogglePin={onTogglePin}
                     onFocusPane={onFocusPane}
                     onFocusAsker={onFocusAsker}
@@ -294,8 +295,6 @@ export function OpsStage({
         ) : (
           <AgentTreeTab
             root={root}
-            tree={tree}
-            todos={ops?.todos ?? NO_TODOS}
             openPaneCount={openPaneCount}
             onOpenAgent={onOpenThread}
             onOpenCoordinator={onOpenCoordinator}
@@ -304,39 +303,23 @@ export function OpsStage({
             onOpenScripts={() => onSelectTab("scripts")}
             onOpenTodosTab={() => onSelectTab("todos")}
             onFocusAsker={onFocusAsker}
-            onRefreshOps={onRefreshOps}
           />
         )
       ) : activeTab === "plan" ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
-          <PlanTab
-            shown={shown}
-            panelRef={root}
-            root={root}
-            onOpsChanged={onRefreshOps}
-            onOpenThread={onOpenThread}
-          />
+          <PlanTab shown={shown} panelRef={root} root={root} onOpenThread={onOpenThread} />
         </div>
       ) : activeTab === "todos" ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
           <div className="flex flex-col gap-5">
-            {ops?.todos === undefined ? (
-              <FrontsList threadRef={root} live={live} />
-            ) : (
-              <TodosHoldsTab
-                shown={root}
-                panelRef={root}
-                todos={ops.todos}
-                undelivered={ops.undelivered ?? []}
-                holds={ops.holds}
-                flags={openFlags}
-                threadTitles={new Map(tree.map((node) => [node.threadId, node.title]))}
-                onOpenScripts={() => onSelectTab("scripts")}
-                onOpenPlan={() => onSelectTab("plan")}
-                onChanged={onRefreshOps}
-                onOpenThread={onOpenThread}
-              />
-            )}
+            <TodosTabBody
+              root={root}
+              live={live}
+              tree={tree}
+              onOpenScripts={() => onSelectTab("scripts")}
+              onOpenPlan={() => onSelectTab("plan")}
+              onOpenThread={onOpenThread}
+            />
             <SideChatFronts root={root} />
           </div>
         </div>
@@ -353,6 +336,43 @@ export function OpsStage({
   );
 }
 
+function TodosTabBody({
+  root,
+  live,
+  tree,
+  onOpenScripts,
+  onOpenPlan,
+  onOpenThread,
+}: {
+  readonly root: ScopedThreadRef;
+  readonly live: Parameters<typeof FrontsList>[0]["live"];
+  readonly tree: ReadonlyArray<TreeNode>;
+  readonly onOpenScripts: () => void;
+  readonly onOpenPlan: () => void;
+  readonly onOpenThread: (threadId: string) => void;
+}) {
+  const viewerKey = threadKey(root);
+  const todos = useAtomValue(opsTodosAtom(viewerKey));
+  const undelivered = useAtomValue(opsUndeliveredAtom(viewerKey));
+  const holds = useAtomValue(opsHoldsAtom(viewerKey));
+  const flags = useAtomValue(opsFlagsAtom(viewerKey));
+  if (todos === undefined) return <FrontsList threadRef={root} live={live} />;
+  return (
+    <TodosHoldsTab
+      shown={root}
+      panelRef={root}
+      todos={todos}
+      undelivered={undelivered ?? NO_UNDELIVERED}
+      holds={holds}
+      flags={flags ?? NO_FLAGS}
+      threadTitles={new Map(tree.map((node) => [node.threadId, node.title]))}
+      onOpenScripts={onOpenScripts}
+      onOpenPlan={onOpenPlan}
+      onOpenThread={onOpenThread}
+    />
+  );
+}
+
 const AgentPaneCard = memo(function AgentPaneCard({
   pane,
   askedTitle,
@@ -360,6 +380,7 @@ const AgentPaneCard = memo(function AgentPaneCard({
   root,
   pinned,
   focused,
+  sole,
   onTogglePin,
   onFocusPane,
   onFocusAsker,
@@ -374,6 +395,8 @@ const AgentPaneCard = memo(function AgentPaneCard({
   readonly root: ScopedThreadRef;
   readonly pinned: boolean;
   readonly focused: boolean;
+  /** The only pane in the deck: it holds the attention already, so it gets the full chat and has no grid to restore. */
+  readonly sole: boolean;
   readonly onTogglePin: (threadId: string) => void;
   readonly onFocusPane: (threadId: string | null) => void;
   readonly onFocusAsker: (threadId: string) => void;
@@ -477,24 +500,26 @@ const AgentPaneCard = memo(function AgentPaneCard({
         >
           <PinIcon className="size-3.5" />
         </SharedTooltipTrigger>
-        <SharedTooltipTrigger
-          render={
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              aria-label={focused ? `Restore grid from ${pane.title}` : `Focus ${pane.title}`}
-              onClick={() => onFocusPane(focused ? null : pane.threadId)}
-            />
-          }
-          side="bottom"
-          label={focused ? "Restore grid" : "Focus pane"}
-        >
-          {focused ? (
-            <Minimize2Icon className="size-3.5" />
-          ) : (
-            <Maximize2Icon className="size-3.5" />
-          )}
-        </SharedTooltipTrigger>
+        {sole ? null : (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label={focused ? `Restore grid from ${pane.title}` : `Focus ${pane.title}`}
+                onClick={() => onFocusPane(focused ? null : pane.threadId)}
+              />
+            }
+            side="bottom"
+            label={focused ? "Restore grid" : "Focus pane"}
+          >
+            {focused ? (
+              <Minimize2Icon className="size-3.5" />
+            ) : (
+              <Maximize2Icon className="size-3.5" />
+            )}
+          </SharedTooltipTrigger>
+        )}
         <SharedTooltipTrigger
           render={
             <Button
@@ -513,7 +538,8 @@ const AgentPaneCard = memo(function AgentPaneCard({
       <EmbeddedPaneChat
         threadRef={paneRef}
         hostRef={root}
-        background={!focused}
+        background={false}
+        preview={!focused && !sole}
         onOpenToolDiff={onOpenToolDiff}
         onRunShellCommand={onRunShellCommand}
       />

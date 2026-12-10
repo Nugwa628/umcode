@@ -178,6 +178,146 @@ const STALE_TODO_BUDGET = {
   } satisfies StaleTodoRecordCounts,
 };
 
+/** The fork orchestration push protocol over one real WebSocket: a dock holding a root and the modes feed. */
+export interface ForkOrchTransferRun {
+  readonly initialSnapshotBytes: number;
+  readonly initialSyncWireBytes: number;
+  readonly initialSyncMessages: number;
+  readonly modesSnapshotBytes: number;
+  readonly minuteDecodedBytes: number;
+  readonly minuteWireBytes: number;
+  readonly minuteMessages: number;
+  readonly minuteRootDeltas: number;
+  readonly minuteModesDeltas: number;
+  readonly maxBytesPerChangedNode: number;
+  readonly maxTreeBytesPerChangedNode: number;
+  readonly maxModesDeltaBytes: number;
+  readonly maxRootDeltaBytes: number;
+  readonly buildsPerPing: {
+    readonly tree: number;
+    readonly holds: number;
+    readonly pings: number;
+    readonly subscribers: number;
+  };
+  readonly quietBuilds: number;
+  readonly quietNoopBuilds: number;
+  readonly quietRevMoved: number;
+}
+
+export const FORK_ORCH_TRANSFER_BUDGET = {
+  // Measured 210,617 B: the dock's 200-node root snapshot.
+  initialSnapshotBytes: 263_000,
+  // Measured 10,579 B after permessage-deflate.
+  initialSyncWireBytes: 13_300,
+  // Measured 1: bound, root snapshot and modes snapshot arrive in one chunk.
+  initialSyncMessages: 2,
+  // Measured 44,708 B: 400 members and the role catalog.
+  modesSnapshotBytes: 56_000,
+  // Measured 50,847 B over 60 messages.
+  minuteDecodedBytes: 63_600,
+  // Measured 3,801 B.
+  minuteWireBytes: 4_750,
+  // Measured 60: 31 root deltas and 29 modes deltas.
+  minuteMessages: 75,
+  // Measured 2,349 B: a member spawn or end with a 2-node tree patch and its holds patch.
+  maxRootDeltaBytes: 2_950,
+  // Measured 1,495 B, the ~1.5 KB blueprint target.
+  maxBytesPerChangedNode: 1_870,
+  // Measured 828 B.
+  maxTreeBytesPerChangedNode: 1_040,
+  // Measured 276 B.
+  maxModesDeltaBytes: 350,
+};
+
+export function forkOrchTransferViolations(run: ForkOrchTransferRun): string[] {
+  const budget = FORK_ORCH_TRANSFER_BUDGET;
+  const checks = [
+    ["initial snapshot bytes", run.initialSnapshotBytes, budget.initialSnapshotBytes],
+    ["initial sync wire bytes", run.initialSyncWireBytes, budget.initialSyncWireBytes],
+    ["initial sync messages", run.initialSyncMessages, budget.initialSyncMessages],
+    ["modes snapshot bytes", run.modesSnapshotBytes, budget.modesSnapshotBytes],
+    ["active minute decoded bytes", run.minuteDecodedBytes, budget.minuteDecodedBytes],
+    ["active minute wire bytes", run.minuteWireBytes, budget.minuteWireBytes],
+    ["active minute messages", run.minuteMessages, budget.minuteMessages],
+    ["bytes per changed node", run.maxBytesPerChangedNode, budget.maxBytesPerChangedNode],
+    [
+      "tree bytes per changed node",
+      run.maxTreeBytesPerChangedNode,
+      budget.maxTreeBytesPerChangedNode,
+    ],
+    ["root delta bytes", run.maxRootDeltaBytes, budget.maxRootDeltaBytes],
+    ["modes delta bytes", run.maxModesDeltaBytes, budget.maxModesDeltaBytes],
+    ["builds per ping", run.buildsPerPing.tree / run.buildsPerPing.pings, 1],
+    ["holds builds per ping", run.buildsPerPing.holds / run.buildsPerPing.pings, 1],
+    ["builds while nothing changed", run.quietBuilds, 0],
+    ["revisions moved by no-op pings", run.quietRevMoved, 0],
+  ] as const;
+  return checks.flatMap(([metric, observed, maximum]) =>
+    observed > maximum ? [`fork orchestration: ${metric} was ${observed}, maximum ${maximum}`] : [],
+  );
+}
+
+export function formatForkOrchTransferReport(run: ForkOrchTransferRun): string {
+  const budget = FORK_ORCH_TRANSFER_BUDGET;
+  const line = (
+    phase: string,
+    metric: string,
+    observed: number,
+    maximum: number | undefined,
+    format: (value: number) => string = formatBytes,
+  ) =>
+    `| ${phase} | ${metric} | ${format(observed)} | ${maximum === undefined ? "none" : format(maximum)} | ${
+      maximum === undefined ? "INFO" : observed <= maximum ? "PASS" : "FAIL"
+    } |`;
+  return [
+    "# T3 Code fork orchestration transfer budget",
+    "",
+    "One root with 400 members and 200 visible nodes, observed by a dock (tree, holds, summary, todos, flags, roles, mode, and the modes feed) and a second client, over real loopback WebSockets with permessage-deflate. The active minute replays 60 s of status changes, todo, flag and member changes, and a burn tick every 5 s through the real dirty feed.",
+    "",
+    "| Phase | Metric | Observed | Budget | Result |",
+    "| --- | --- | ---: | ---: | --- |",
+    line("initial sync", "root snapshot", run.initialSnapshotBytes, budget.initialSnapshotBytes),
+    line("initial sync", "WebSocket wire", run.initialSyncWireBytes, budget.initialSyncWireBytes),
+    line(
+      "initial sync",
+      "WebSocket messages",
+      run.initialSyncMessages,
+      budget.initialSyncMessages,
+      String,
+    ),
+    line("initial sync", "modes snapshot", run.modesSnapshotBytes, budget.modesSnapshotBytes),
+    line("active minute", "WebSocket decoded", run.minuteDecodedBytes, budget.minuteDecodedBytes),
+    line("active minute", "WebSocket wire", run.minuteWireBytes, budget.minuteWireBytes),
+    line("active minute", "WebSocket messages", run.minuteMessages, budget.minuteMessages, String),
+    line(
+      "active minute",
+      "bytes per changed node",
+      run.maxBytesPerChangedNode,
+      budget.maxBytesPerChangedNode,
+    ),
+    line(
+      "active minute",
+      "tree bytes per changed node",
+      run.maxTreeBytesPerChangedNode,
+      budget.maxTreeBytesPerChangedNode,
+    ),
+    line("active minute", "modes delta", run.maxModesDeltaBytes, budget.maxModesDeltaBytes),
+    line("active minute", "root deltas", run.minuteRootDeltas, undefined, String),
+    line("active minute", "modes deltas", run.minuteModesDeltas, undefined, String),
+    line("active minute", "largest root delta", run.maxRootDeltaBytes, budget.maxRootDeltaBytes),
+    line(
+      `${run.buildsPerPing.subscribers} subscribers`,
+      "tree builds per ping",
+      run.buildsPerPing.tree / run.buildsPerPing.pings,
+      1,
+      String,
+    ),
+    line("nothing changed", "builds", run.quietBuilds, 0, String),
+    line("no-op pings", "builds", run.quietNoopBuilds, undefined, String),
+    "",
+  ].join("\n");
+}
+
 function totalWireBytes(run: TransferBudgetRun): number {
   return run.threadSnapshot.wireBytes + run.measuredTurnWebSocket.wireBytes;
 }

@@ -312,7 +312,6 @@ const pickWithinLimit = Effect.fn("OrchTree.pick")(function* (input: {
 /** Each member's open assigned todo (in progress first) and its open flags. */
 const treeMarks = Effect.fn("OrchTree.marks")(function* (threadIds: ReadonlyArray<string>) {
   const store = yield* OrchStore;
-  const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
   const todos = new Map<string, NonNullable<TreeNode["todo"]>>();
   const owned = yield* store.todos.openOwnedBy(threadIds);
   for (const row of owned.toSorted(
@@ -324,19 +323,19 @@ const treeMarks = Effect.fn("OrchTree.marks")(function* (threadIds: ReadonlyArra
   const flags = new Map<string, Array<TreeFlag>>();
   for (const flag of yield* store.todos.openFlags(threadIds)) {
     const list = flags.get(flag.threadId) ?? [];
-    list.push(treeFlagOf(flag, nowMs));
+    list.push(treeFlagOf(flag));
     flags.set(flag.threadId, list);
   }
   return { todos, flags };
 });
 
-const treeFlagOf = (flag: FlagRow, nowMs: number): TreeFlag => {
+const treeFlagOf = (flag: FlagRow): TreeFlag => {
   const since = flag.kind === "quiet" ? Number(flag.episode) : Date.parse(flag.raisedAt);
   const tokens = num(flag.detail.tokens);
   const items = num(flag.detail.items);
   return {
     kind: flag.kind,
-    ...(Number.isFinite(since) ? { sinceMs: Math.max(0, nowMs - since) } : {}),
+    ...(Number.isFinite(since) ? { sinceAt: since } : {}),
     ...(flag.detail.bgUnknown === true ? { bgUnknown: true as const } : {}),
     ...(tokens === undefined ? {} : { tokens }),
     ...(items === undefined ? {} : { items }),

@@ -4,6 +4,7 @@ import {
   type TerminalEvent,
   WS_METHODS,
 } from "@t3tools/contracts";
+import { FORK_ORCH_WS_METHODS } from "@t3tools/contracts/fork/orchestrationStream";
 import type * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -31,6 +32,7 @@ const COUNT_WINDOWED_STREAMS: ReadonlySet<string> = new Set([
   WS_METHODS.subscribeServerConfig,
   ORCHESTRATION_V2_WS_METHODS.subscribeShell,
   ORCHESTRATION_V2_WS_METHODS.subscribeThread,
+  FORK_ORCH_WS_METHODS.subscribe,
 ]);
 
 const byteLengthOf = (value: unknown) => (typeof value === "string" ? Buffer.byteLength(value) : 0);

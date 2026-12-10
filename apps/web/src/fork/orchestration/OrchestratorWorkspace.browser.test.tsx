@@ -16,6 +16,7 @@ import { threadFamilies } from "~/state/threads";
 import { makeThreadFixture } from "~/test-fixtures";
 import type { ThreadRouteTarget } from "~/threadRoutes";
 import { requestDiffHandoff } from "./deckState";
+import { serveFakeOps } from "./opsFakeStream";
 import { OrchestratorWorkspace } from "./OrchestratorWorkspace";
 import { emptyPlanView, type PlanView } from "./planWire";
 import { ForkThreadChrome } from "./ThreadChrome";
@@ -108,6 +109,17 @@ vi.mock("~/state/environments", async (importOriginal) => ({
   usePrimaryEnvironmentId: () => state.primary,
 }));
 
+vi.mock("~/state/primaryEnvironment", async (importOriginal) => {
+  const [actual, { Atom }] = await Promise.all([
+    importOriginal<typeof import("~/state/primaryEnvironment")>(),
+    import("effect/reactivity"),
+  ]);
+  return {
+    ...actual,
+    primaryEnvironmentIdAtom: Atom.make(() => state.primary as EnvironmentId | null),
+  };
+});
+
 vi.mock("~/state/session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/session")>()),
   useEnvironmentScope: (_environmentId: string | null, scope: string) =>
@@ -159,6 +171,9 @@ const treeNode = (threadId: string, parent: string | null, depth: number, over: 
   flags: [],
   activeBackground: 0,
   pendingQuestion: false,
+  pendingRequestKind: null,
+  openQuestion: null,
+  questionsToAnswer: 0,
   startedAt: `2026-01-01T00:00:0${depth}.000Z`,
   endedAt: null,
   ...over,
@@ -176,16 +191,6 @@ const modeFor = (threadId: string) => ({
   unassignedCanDelegate: false,
   requireReviewedPlan: false,
 });
-
-const withoutReviewGate = ({
-  requireReviewedPlan: _requireReviewed,
-  ...rest
-}: ReturnType<typeof modeFor>) => rest;
-
-const withoutDelegation = ({
-  unassignedCanDelegate: _unassigned,
-  ...rest
-}: ReturnType<typeof modeFor>) => rest;
 
 interface Stub {
   modes: {
@@ -215,8 +220,6 @@ interface Stub {
   stopAllReply: { status: number; body: object };
   summary: { active: number; activeScripts: number };
   opsHold: Promise<void> | undefined;
-  legacyMode: boolean;
-  legacyReviewGate: boolean;
   promotion: { state: string; updatedAt: string } | undefined;
   plan: PlanView | undefined;
   pushModes: (event: object) => void;
@@ -232,23 +235,7 @@ let current: Stub | undefined;
 const originalFetch = globalThis.fetch;
 let installed = false;
 let wrapper: typeof fetch = originalFetch;
-const encoder = new TextEncoder();
-let modesController: ReadableStreamDefaultController<Uint8Array> | undefined;
-let opsControllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
 let sequence = 0;
-
-function pushChanged(section: "plan" | "tree") {
-  const frame = encoder.encode(
-    `data: ${JSON.stringify({ type: "changed", sections: [section] })}\n\n`,
-  );
-  for (const controller of opsControllers) {
-    try {
-      controller.enqueue(frame);
-    } catch {
-      // Closed controller from an unmounted subscription.
-    }
-  }
-}
 
 function installStub(rootId: string): Stub & Disposable {
   const stub: Stub = {
@@ -314,16 +301,35 @@ function installStub(rootId: string): Stub & Disposable {
     },
     summary: { active: 1, activeScripts: 0 },
     opsHold: undefined,
-    legacyMode: false,
-    legacyReviewGate: false,
     promotion: undefined,
     plan: undefined,
-    pushModes: (event) =>
-      modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
-    pushPlanChanged: () => pushChanged("plan"),
-    pushTreeChanged: () => pushChanged("tree"),
+    pushModes: () => served.refreshModes(),
+    pushPlanChanged: () => served.refresh(),
+    pushTreeChanged: () => served.refresh(),
   };
-  opsControllers = [];
+  const served = serveFakeOps({
+    sections: (root) => ({
+      mode: modeFor(root),
+      ...(stub.promotion === undefined ? {} : { promotion: stub.promotion }),
+      summary: stub.summary,
+      tree: stub.tree as never,
+      roles: {
+        roles: [],
+        routes: {},
+        cooldowns: [],
+        shared: { global: { bytes: 0, revision: 0 }, root: { bytes: 0, revision: 0 } },
+      } as never,
+      todos: stub.todos as never,
+      undelivered: [],
+      holds: { total: 0, running: [], waiting: [] },
+      flags: [],
+      achat: null,
+      questions: stub.questions as never,
+      ...(stub.plan === undefined ? {} : { plan: stub.plan }),
+    }),
+    modes: () => ({ version: 1, ...stub.modes }) as never,
+    gate: () => stub.opsHold,
+  });
   current = stub;
   state.primary = ENVIRONMENT;
   state.operate = true;
@@ -333,6 +339,7 @@ function installStub(rootId: string): Stub & Disposable {
   state.deletedIds = new Set();
   const disposable = Object.assign(stub, {
     [Symbol.dispose]: () => {
+      served[Symbol.dispose]();
       globalThis.fetch = originalFetch;
       current = undefined;
     },
@@ -347,47 +354,6 @@ function installStub(rootId: string): Stub & Disposable {
     if (active === undefined) return originalFetch(input, init);
     const request = new Request(input, init);
     const url = new URL(request.url);
-    if (url.pathname === `${API}/modes` && request.method === "GET") {
-      return json(200, { version: 1, ...active.modes });
-    }
-    if (url.pathname === `${API}/modes/events`) {
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          modesController = controller;
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
-        },
-      });
-      return new Response(body, { headers: { "content-type": "text/event-stream" } });
-    }
-    const opsMatch = new RegExp(`^${API}/threads/([^/]+)/ops$`).exec(url.pathname);
-    if (opsMatch !== null && request.method === "GET") {
-      await active.opsHold;
-      const threadId = decodeURIComponent(opsMatch[1]!);
-      return json(200, {
-        version: 1,
-        mode: active.legacyMode
-          ? withoutDelegation(modeFor(threadId))
-          : active.legacyReviewGate
-            ? withoutReviewGate(modeFor(threadId))
-            : modeFor(threadId),
-        ...(active.promotion === undefined ? {} : { promotion: active.promotion }),
-        summary: active.summary,
-        tree: active.tree,
-        roles: {
-          roles: [],
-          routes: {},
-          cooldowns: [],
-          shared: { global: { bytes: 0, revision: 0 }, root: { bytes: 0, revision: 0 } },
-        },
-        todos: active.todos,
-        undelivered: [],
-        holds: { total: 0, running: [], waiting: [] },
-        flags: [],
-        achat: null,
-        questions: active.questions,
-        ...(active.plan === undefined ? {} : { plan: active.plan }),
-      });
-    }
     const questionMatch = new RegExp(`^${API}/threads/([^/]+)/questions/([^/]+)$`).exec(
       url.pathname,
     );
@@ -432,15 +398,6 @@ function installStub(rootId: string): Stub & Disposable {
         version: 1,
         mode: { ...modeFor(decodeURIComponent(modeMatch[1]!)), ...body, revision: 4 },
       });
-    }
-    if (new RegExp(`^${API}/threads/[^/]+/ops/events$`).test(url.pathname)) {
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          opsControllers.push(controller);
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
-        },
-      });
-      return new Response(body, { headers: { "content-type": "text/event-stream" } });
     }
     return new Response("not found", { status: 404 });
   }) as typeof fetch;
@@ -1943,25 +1900,6 @@ describe("OrchestratorWorkspace", () => {
     ]);
   });
 
-  it("disables the delegation toggle and sends nothing for it when the server omits the setting", async () => {
-    const rootId = nextRootId();
-    using stub = installStub(rootId);
-    stub.legacyMode = true;
-    localStorage.clear();
-    await page.viewport(1440, 900);
-    await using _screen = await render(workspace(rootId));
-
-    await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
-    const toggle = page.getByRole("switch", { name: "Role-less children can delegate" });
-    await expect.element(toggle).toBeVisible();
-    await expect.element(toggle).toBeDisabled();
-    await expect.element(page.getByText(/This server is too old to set this/)).toBeVisible();
-    await userEvent.fill(page.getByLabelText(/^Max depth/), "2");
-    await userEvent.click(page.getByRole("button", { name: "Save settings" }));
-    await expect.element(page.getByText("Settings saved.")).toBeVisible();
-    expect(stub.puts).toEqual([{ enabled: true, expectedRevision: 3, maxDepth: 2 }]);
-  });
-
   it("sends requireReviewedPlan only when its toggle changes", async () => {
     const rootId = nextRootId();
     using stub = installStub(rootId);
@@ -1993,25 +1931,6 @@ describe("OrchestratorWorkspace", () => {
       expectedRevision: 4,
       requireReviewedPlan: true,
     });
-  });
-
-  it("disables the review toggle and sends nothing for it when the server omits the setting", async () => {
-    const rootId = nextRootId();
-    using stub = installStub(rootId);
-    stub.legacyReviewGate = true;
-    localStorage.clear();
-    await page.viewport(1440, 900);
-    await using _screen = await render(workspace(rootId));
-
-    await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
-    const toggle = page.getByRole("switch", { name: "Require reviewed plan for implementers" });
-    await expect.element(toggle).toBeVisible();
-    await expect.element(toggle).toBeDisabled();
-    await expect.element(page.getByText(/This server is too old to set this/)).toBeVisible();
-    await userEvent.fill(page.getByLabelText(/^Max depth/), "2");
-    await userEvent.click(page.getByRole("button", { name: "Save settings" }));
-    await expect.element(page.getByText("Settings saved.")).toBeVisible();
-    expect(stub.puts).toEqual([{ enabled: true, expectedRevision: 3, maxDepth: 2 }]);
   });
 
   it("opens a Todos owner in the Tree stage instead of the right panel", async () => {

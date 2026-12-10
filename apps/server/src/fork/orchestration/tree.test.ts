@@ -417,7 +417,7 @@ it.effect("a bloat flag carries its tokens and items and ignores malformed numbe
       expect.objectContaining({
         kind: "worker_bloat",
         tokens: 260_000,
-        sinceMs: expect.any(Number),
+        sinceAt: expect.any(Number),
       }),
     ]);
     expect(flags?.[0]).not.toHaveProperty("items");

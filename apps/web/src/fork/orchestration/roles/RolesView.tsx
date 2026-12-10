@@ -48,12 +48,10 @@ export function RolesView({
   environmentId,
   root,
   data,
-  onChanged,
 }: {
   readonly environmentId: EnvironmentId;
   readonly root: ScopedThreadRef;
   readonly data: RootRoles;
-  readonly onChanged: () => void;
 }) {
   const [scope, setScope] = useState<ChainScope>("global");
   const [otherOpen, setOtherOpen] = useState(false);
@@ -79,7 +77,6 @@ export function RolesView({
   const { core, other, partsOf } = splitRoles(data.roles);
 
   const settleResult = (result: Mutated<unknown>): boolean => {
-    if (result._tag !== "Failed") onChanged();
     if (result._tag === "Done") {
       setMessage(result.retried === true ? CHANGED_ELSEWHERE : null);
       return true;

@@ -42,6 +42,9 @@ const node = (id: string, over: Partial<TreeNode> = {}): TreeNode => ({
   flags: [],
   activeBackground: 0,
   pendingQuestion: false,
+  pendingRequestKind: null,
+  openQuestion: null,
+  questionsToAnswer: 0,
   startedAt: "2026-01-01T00:00:00.000Z",
   endedAt: null,
   ...over,
@@ -222,6 +225,7 @@ describe("selectDeckPanes", () => {
     });
     const needsInput = node("attn", {
       status: "input",
+      pendingRequestKind: "user_input",
       startedAt: "2026-01-01T00:02:00.000Z",
     });
     const pinnedActive = node("pinned", {

@@ -1,35 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import {
-  applyModesEvent,
   archivePlanAt,
-  BURN_SECTIONS,
-  coalesceDirtyOps,
   deleteCooldownAt,
-  DOCK_SECTIONS,
   fetchMemberAt,
   fetchQuestionDetailAt,
-  fetchModesAt,
-  fetchPlanAt,
-  fetchQuestionsAt,
   fetchRoleGuidelinesPreviewAt,
-  mergeOps,
-  modesStreamAt,
-  type ModesState,
-  opsStreamAt,
-  type OpsState,
-  type PlanState,
-  planStreamAt,
-  type QuestionsState,
-  questionsStreamAt,
   putModeAt,
   postAgentCancelAt,
   postFlagDismissAt,
@@ -45,7 +24,6 @@ import {
   resolvePlanDecisionAt,
   resolvePlanDecisionsBatchAt,
   saveRebased,
-  SNAPSHOT_SECTIONS,
 } from "./client";
 import { emptyPlanView, type PlanView } from "./planWire";
 import {
@@ -60,8 +38,6 @@ import {
   CooldownView,
   FlagView,
   HoldsView,
-  ModeResponse,
-  type OpsEvent,
   OpsPartialResponse,
   OpsResponse,
   RoleConfigView,
@@ -125,6 +101,7 @@ const MODE = {
   quietAfterMs: 540_000,
   scriptsForLeads: true,
   unassignedCanDelegate: false,
+  requireReviewedPlan: false,
 };
 
 const NODE = {
@@ -146,83 +123,14 @@ const NODE = {
   flags: [],
   activeBackground: 0,
   pendingQuestion: false,
+  pendingRequestKind: null,
+  openQuestion: null,
+  questionsToAnswer: 0,
   startedAt: null,
   endedAt: null,
 };
 
-const opsBody = (active: number) =>
-  JSON.stringify({
-    version: 1,
-    mode: MODE,
-    summary: { active, activeScripts: 0 },
-    tree: [NODE],
-  });
-
 const UNSUPPORTED = { _tag: "Unsupported" };
-
-describe("fetchModesAt", () => {
-  const fetchWith = (client: HttpClient.HttpClient) =>
-    fetchModesAt("http://x/api/fork/orchestration/modes").pipe(
-      Effect.provideService(HttpClient.HttpClient, client),
-    );
-
-  it.effect("accepts a v1 snapshot with roots, members and roles", () =>
-    Effect.gen(function* () {
-      const result = yield* fetchWith(respond(200, modesBody()));
-      expect(result).toMatchObject({ _tag: "Ok" });
-      if (result._tag !== "Ok") return;
-      expect(result.data.roots[0]?.summary).toEqual({ active: 2, activeScripts: 1 });
-      expect(result.data.roles[0]?.glyph).toBe("scan-eye");
-    }),
-  );
-
-  it.effect("reads a stock server as Unsupported, never as an error", () =>
-    Effect.gen(function* () {
-      expect(yield* fetchWith(respond(200, "<html></html>", "text/html"))).toEqual(UNSUPPORTED);
-      expect(yield* fetchWith(respond(404, "not found", "text/plain"))).toEqual(UNSUPPORTED);
-      expect(yield* fetchWith(respond(404, "{}"))).toEqual(UNSUPPORTED);
-      expect(yield* fetchWith(respond(200, '{"version":2}'))).toEqual(UNSUPPORTED);
-      expect(
-        yield* fetchWith(respond(200, modesBody({ roles: [{ ...ROLE, glyph: "rocket-x" }] }))),
-      ).toEqual(UNSUPPORTED);
-    }),
-  );
-
-  it.effect("drops a cooldown row with an unknown reason instead of the whole snapshot", () =>
-    Effect.gen(function* () {
-      const row = {
-        providerInstanceId: "antigravity",
-        model: "*",
-        reason: "usage_limit",
-        sourceThreadId: null,
-        detail: null,
-        startedAt: "2026-12-04T12:00:00.000Z",
-        until: "2026-12-04T13:00:00.000Z",
-      };
-      const result = yield* fetchWith(
-        respond(200, modesBody({ cooldowns: [{ ...row, reason: "brownout" }, row] })),
-      );
-      expect(result).toMatchObject({ _tag: "Ok" });
-      if (result._tag !== "Ok") return;
-      expect(readyModes(result.data, null).cooldowns).toEqual([row]);
-    }),
-  );
-
-  it.effect("marks a 5xx retryable and relays the fork's own error message", () =>
-    Effect.gen(function* () {
-      expect(yield* fetchWith(respond(503, "down", "text/plain"))).toEqual({
-        _tag: "Failed",
-        message: "The server answered 503.",
-        retryable: true,
-      });
-      const body = JSON.stringify({ error: "forbidden", message: "No access." });
-      expect(yield* fetchWith(respond(403, body))).toEqual({
-        _tag: "Failed",
-        message: "No access.",
-      });
-    }),
-  );
-});
 
 describe("fetchMemberAt", () => {
   const fetchWith = (client: HttpClient.HttpClient) =>
@@ -305,72 +213,6 @@ describe("fetchQuestionDetailAt", () => {
 const readyOf = (response: string): ReadyModes =>
   readyModes(JSON.parse(response) as ModesResponse, null);
 
-describe("applyModesEvent", () => {
-  const ready = readyOf(modesBody());
-
-  it("applies a summary to the root in place, without a refetch", () => {
-    const step = applyModesEvent(ready, {
-      type: "summary",
-      threadId: THREAD as never,
-      summary: { active: 5, activeScripts: 2 },
-    });
-    expect(step.refetch).toBe(false);
-    const next = step.state as ReadyModes;
-    expect(next.roots.get(THREAD)?.summary).toEqual({ active: 5, activeScripts: 2 });
-    expect(next.members).toBe(ready.members);
-  });
-
-  it("ignores a summary that changes nothing or names no root", () => {
-    const same = applyModesEvent(ready, {
-      type: "summary",
-      threadId: THREAD as never,
-      summary: { active: 2, activeScripts: 1 },
-    });
-    expect(same).toEqual({ state: null, refetch: false });
-    const other = applyModesEvent(ready, {
-      type: "summary",
-      threadId: "elsewhere" as never,
-      summary: { active: 1, activeScripts: 1 },
-    });
-    expect(other).toEqual({ state: null, refetch: false });
-  });
-
-  it("bumps the epoch, which ends every cached miss, only when a root is switched on", () => {
-    const on = applyModesEvent(ready, {
-      type: "changed",
-      threadId: THREAD as never,
-      enabled: true,
-    });
-    expect(on.refetch).toBe(true);
-    expect((on.state as ReadyModes).epoch).toBe(ready.epoch + 1);
-    const off = applyModesEvent(ready, {
-      type: "changed",
-      threadId: THREAD as never,
-      enabled: false,
-    });
-    expect(off.refetch).toBe(true);
-    expect((off.state as ReadyModes).epoch).toBe(ready.epoch);
-  });
-
-  it("bumps the epoch of each thread a members event names", () => {
-    const step = applyModesEvent(ready, {
-      type: "members",
-      rootThreadId: THREAD as never,
-      threadIds: ["child-1" as never, "child-2" as never],
-    });
-    const next = step.state as ReadyModes;
-    expect(step.refetch).toBe(true);
-    expect(next.memberEpochs.get("child-1")).toBe(1);
-    expect(next.memberEpochs.get("child-2")).toBe(1);
-    expect(next.memberEpochs.get("child-3")).toBeUndefined();
-  });
-
-  it("reads again on ready and on roles", () => {
-    expect(applyModesEvent(ready, { type: "ready" }).refetch).toBe(true);
-    expect(applyModesEvent(ready, { type: "roles" }).refetch).toBe(true);
-  });
-});
-
 describe("readyModes", () => {
   it("keeps the identity of an entry a refetch did not change", () => {
     const first = readyOf(modesBody());
@@ -386,6 +228,18 @@ describe("readyModes", () => {
     expect(second.roots.has("thread-2")).toBe(true);
   });
 
+  it("keeps a root's identity across a snapshot that only repeats holds", () => {
+    const body = (holds: number) =>
+      JSON.parse(
+        modesBody({
+          roots: [{ ...root(THREAD, 2, 1), summary: { active: 2, activeScripts: 1, holds } }],
+        }),
+      ) as ModesResponse;
+    const first = readyModes(body(2), null);
+    expect(readyModes(body(2), first).roots.get(THREAD)).toBe(first.roots.get(THREAD));
+    expect(readyModes(body(5), first).roots.get(THREAD)).not.toBe(first.roots.get(THREAD));
+  });
+
   it("carries the epochs over", () => {
     const first = {
       ...readyOf(modesBody()),
@@ -396,487 +250,6 @@ describe("readyModes", () => {
     expect(second.epoch).toBe(3);
     expect(second.memberEpochs.get("child-1")).toBe(2);
   });
-});
-
-const sse = (...events: ReadonlyArray<object>) =>
-  events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
-
-const NO_RETRY = { read: Schedule.recurs(0), reconnect: Schedule.recurs(1) };
-
-interface Served {
-  readonly snapshots: { count: number };
-  readonly snapshotUrls: Array<string>;
-  readonly connections: { count: number };
-  readonly client: HttpClient.HttpClient;
-}
-
-// Each events connection plays its body and closes; later ones are absent routes, so the stream ends.
-const serve = (options: {
-  readonly snapshot?: (
-    call: number,
-    url: string,
-  ) => { readonly status: number; readonly body: string; readonly type?: string };
-  readonly snapshotEffect?: (
-    call: number,
-    url: string,
-  ) => Effect.Effect<{ readonly status: number; readonly body: string; readonly type?: string }>;
-  readonly streams: ReadonlyArray<string | ReadableStream<Uint8Array>>;
-}): Served => {
-  const snapshots = { count: 0 };
-  const snapshotUrls: Array<string> = [];
-  const connections = { count: 0 };
-  const client = HttpClient.make((request) => {
-    const path = new URL(request.url).pathname;
-    if (path.endsWith("/events")) {
-      const body = options.streams[connections.count++];
-      return Effect.succeed(
-        HttpClientResponse.fromWeb(
-          request,
-          body === undefined
-            ? new Response("nope", { status: 404, headers: { "content-type": "text/plain" } })
-            : new Response(body, { headers: { "content-type": "text/event-stream" } }),
-        ),
-      );
-    }
-    const call = snapshots.count++;
-    snapshotUrls.push(request.url);
-    const replyEffect = options.snapshotEffect
-      ? options.snapshotEffect(call, request.url)
-      : Effect.succeed(options.snapshot!(call, request.url));
-    return replyEffect.pipe(
-      Effect.map((reply) =>
-        HttpClientResponse.fromWeb(
-          request,
-          new Response(reply.body, {
-            status: reply.status,
-            headers: { "content-type": reply.type ?? "application/json" },
-          }),
-        ),
-      ),
-    );
-  });
-  return { snapshots, snapshotUrls, connections, client };
-};
-
-const collect = <A>(
-  stream: Stream.Stream<A, never, HttpClient.HttpClient>,
-  client: HttpClient.HttpClient,
-) => {
-  const seen: Array<A> = [];
-  return stream.pipe(
-    Stream.runForEach((value) => Effect.sync(() => seen.push(value))),
-    Effect.provideService(HttpClient.HttpClient, client),
-    Effect.as(seen),
-  );
-};
-
-const URLS = { snapshot: "http://x/modes", events: "http://x/modes/events" };
-
-describe("modesStreamAt", () => {
-  it.effect("ends after one Unsupported on a stock server and never opens the stream", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: () => ({ status: 200, body: "<html></html>", type: "text/html" }),
-        streams: [sse({ type: "ready" })],
-      });
-      const seen = yield* collect(modesStreamAt(URLS, NO_RETRY), served.client);
-      expect(seen).toEqual([UNSUPPORTED]);
-      expect(served.connections.count).toBe(0);
-    }),
-  );
-
-  it.effect("applies a summary in place and reads the snapshot again for a mode change", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call) => ({
-          status: 200,
-          body: modesBody({ roots: [root(THREAD, 2 + call, 0, 1 + call)] }),
-        }),
-        streams: [
-          sse(
-            { type: "summary", threadId: THREAD, summary: { active: 9, activeScripts: 3 } },
-            { type: "changed", threadId: THREAD, enabled: true },
-          ),
-        ],
-      });
-      const seen: Array<ModesState> = yield* collect(modesStreamAt(URLS, NO_RETRY), served.client);
-      const actives = seen.flatMap((state) =>
-        state._tag === "Ready" ? [state.roots.get(THREAD)?.summary.active] : [],
-      );
-      // snapshot 2, the pushed 9, the changed event's snapshot 3, then the reconnect's snapshot 4
-      expect(actives.slice(0, 3)).toEqual([2, 9, 3]);
-      expect(served.snapshots.count).toBeGreaterThanOrEqual(2);
-      const ready = seen.at(-1) as ReadyModes;
-      expect(ready.epoch).toBe(1);
-    }),
-  );
-
-  it.effect("does not read the snapshot again for a summary", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: () => ({ status: 200, body: modesBody() }),
-        streams: [
-          sse({ type: "summary", threadId: THREAD, summary: { active: 7, activeScripts: 0 } }),
-        ],
-      });
-      yield* collect(modesStreamAt(URLS, NO_RETRY), served.client);
-      // The first read and the reconnect's; the summary read nothing.
-      expect(served.snapshots.count).toBe(2);
-    }),
-  );
-
-  it.effect("keeps the last snapshot when a read fails after the first", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call) =>
-          call === 0
-            ? { status: 200, body: modesBody() }
-            : { status: 400, body: JSON.stringify({ error: "bad_request", message: "no" }) },
-        streams: [sse({ type: "roles" })],
-      });
-      const seen = yield* collect(modesStreamAt(URLS, NO_RETRY), served.client);
-      expect(seen.every((state) => state._tag === "Ready")).toBe(true);
-      expect(seen.length).toBeGreaterThanOrEqual(2);
-    }),
-  );
-});
-
-describe("coalesceDirtyOps", () => {
-  const wanted = ["mode", "summary", "tree"] as const;
-  const run = (events: ReadonlyArray<OpsEvent>) =>
-    Stream.runCollect(coalesceDirtyOps(Stream.fromIterable(events), wanted));
-
-  it.effect("treats ready as a full reload even alongside changed events", () =>
-    Effect.gen(function* () {
-      expect(yield* run([{ type: "changed", sections: ["summary"] }, { type: "ready" }])).toEqual([
-        { reload: true, sections: [] },
-      ]);
-      expect(yield* run([{ type: "ready" }, { type: "changed", sections: ["tree"] }])).toEqual([
-        { reload: true, sections: [] },
-      ]);
-    }),
-  );
-
-  it.effect(
-    "unions changed sections in wanted order, deduplicates, and ignores unwanted sections",
-    () =>
-      Effect.gen(function* () {
-        expect(
-          yield* run([
-            { type: "changed", sections: ["tree", "burn"] },
-            { type: "changed", sections: ["summary", "todos", "tree"] },
-          ]),
-        ).toEqual([{ reload: false, sections: ["summary", "tree"] }]);
-        expect(yield* run([{ type: "changed", sections: ["burn", "todos"] }])).toEqual([]);
-      }),
-  );
-
-  it.effect("emits nothing for an empty event stream", () =>
-    Effect.gen(function* () {
-      expect(yield* run([])).toEqual([]);
-    }),
-  );
-});
-
-describe("opsStreamAt", () => {
-  const OPS_URLS = { snapshot: "http://x/ops", events: "http://x/events" };
-
-  it.effect("reads once per burst of announced changes", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call) => ({ status: 200, body: opsBody(call) }),
-        streams: [sse({ type: "ready" }, { type: "changed", sections: ["summary", "tree"] })],
-      });
-      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
-      const actives = seen.flatMap((state) =>
-        state._tag === "Ok" ? [state.data.summary.active] : [],
-      );
-      // The first read, the coalesced batch, then the reconnect's.
-      expect(actives).toEqual([0, 1, 2]);
-    }),
-  );
-
-  const partialBody = (url: string, active: number) => {
-    const sections = new URL(url).searchParams.get("sections")?.split(",") ?? [];
-    return JSON.stringify({
-      version: 1,
-      ...(sections.includes("mode") ? { mode: { ...MODE, revision: 9 } } : {}),
-      ...(sections.includes("summary") ? { summary: { active, activeScripts: 0 } } : {}),
-      ...(sections.includes("tree") ? { tree: [{ ...NODE, title: "Renamed" }] } : {}),
-    });
-  };
-
-  it.effect("reads only the announced sections and lays them over the snapshot it holds", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call, url) => ({
-          status: 200,
-          body: url.includes("sections=") ? partialBody(url, 7) : opsBody(call),
-        }),
-        streams: [sse({ type: "changed", sections: ["summary"] })],
-      });
-      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
-      expect(served.snapshotUrls.slice(0, 2)).toEqual([
-        "http://x/ops",
-        "http://x/ops?sections=summary",
-      ]);
-      const partial = seen[1];
-      if (partial?._tag !== "Ok") throw new Error("expected an Ok state");
-      expect(partial.data.summary.active).toBe(7);
-      expect(partial.data.mode).toEqual(MODE);
-      expect(partial.data.tree[0]?.title).toBe("Coordinator");
-    }),
-  );
-
-  it.effect("coalesces a burst of changed events into one partial read in wanted order", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call, url) => ({
-          status: 200,
-          body: url.includes("sections=") ? partialBody(url, 8) : opsBody(call),
-        }),
-        streams: [
-          sse(
-            { type: "changed", sections: ["tree"] },
-            { type: "changed", sections: ["summary"] },
-            { type: "changed", sections: ["tree"] },
-          ),
-        ],
-      });
-      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
-      expect(served.snapshotUrls).toEqual([
-        "http://x/ops",
-        "http://x/ops?sections=summary,tree",
-        "http://x/ops",
-      ]);
-      const partial = seen[1];
-      if (partial?._tag !== "Ok") throw new Error("expected an Ok state");
-      expect(partial.data.summary.active).toBe(8);
-      expect(partial.data.tree[0]?.title).toBe("Renamed");
-    }),
-  );
-
-  it.effect(
-    "coalesces duplicate and distinct events arriving while a partial read is blocked",
-    () =>
-      Effect.gen(function* () {
-        const encoder = new TextEncoder();
-        const firstStarted = yield* Deferred.make<void>();
-        const pushBurst = Promise.withResolvers<void>();
-        const burstConsumed = Promise.withResolvers<void>();
-        const gate = yield* Deferred.make<void>();
-        let step = 0;
-        const liveStream = new ReadableStream<Uint8Array>({
-          async pull(ctrl) {
-            if (step === 0) {
-              step = 1;
-              ctrl.enqueue(encoder.encode(sse({ type: "changed", sections: ["mode"] })));
-              return;
-            }
-            if (step === 1) {
-              step = 2;
-              await pushBurst.promise;
-              ctrl.enqueue(
-                encoder.encode(
-                  sse(
-                    { type: "changed", sections: ["tree"] },
-                    { type: "changed", sections: ["tree"] },
-                    { type: "changed", sections: ["summary"] },
-                    { type: "changed", sections: ["tree"] },
-                    { type: "changed", sections: ["summary"] },
-                  ),
-                ),
-              );
-              return;
-            }
-            if (step === 2) {
-              step = 3;
-              ctrl.close();
-              burstConsumed.resolve();
-            }
-          },
-        });
-        const served = serve({
-          snapshotEffect: (call, url) =>
-            url === "http://x/ops?sections=mode"
-              ? Effect.gen(function* () {
-                  yield* Deferred.succeed(firstStarted, undefined);
-                  yield* Deferred.await(gate);
-                  return { status: 200, body: partialBody(url, 4) };
-                })
-              : Effect.succeed({
-                  status: 200,
-                  body: url.includes("sections=") ? partialBody(url, 9) : opsBody(call),
-                }),
-          streams: [liveStream],
-        });
-        const fiber = yield* Effect.forkChild(
-          collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client),
-        );
-        yield* Deferred.await(firstStarted);
-        pushBurst.resolve();
-        yield* Effect.promise(() => burstConsumed.promise);
-        yield* Deferred.succeed(gate, undefined);
-        const seen = yield* Fiber.join(fiber);
-        expect(served.snapshotUrls).toEqual([
-          "http://x/ops",
-          "http://x/ops?sections=mode",
-          "http://x/ops?sections=summary,tree",
-          "http://x/ops",
-        ]);
-        const coalesced = seen[2];
-        if (coalesced?._tag !== "Ok") throw new Error("expected coalesced Ok state");
-        expect(coalesced.data.mode.revision).toBe(9);
-        expect(coalesced.data.summary.active).toBe(9);
-        expect(coalesced.data.tree[0]?.title).toBe("Renamed");
-      }),
-  );
-
-  it.effect("emits the partial state and reconnects once when the stream closes mid-fetch", () =>
-    Effect.gen(function* () {
-      const started = yield* Deferred.make<void>();
-      const gate = yield* Deferred.make<void>();
-      const served = serve({
-        snapshotEffect: (call, url) =>
-          url.includes("sections=")
-            ? Effect.gen(function* () {
-                yield* Deferred.succeed(started, undefined);
-                yield* Deferred.await(gate);
-                return { status: 200, body: partialBody(url, 7) };
-              })
-            : Effect.succeed({ status: 200, body: opsBody(call) }),
-        streams: [sse({ type: "changed", sections: ["summary"] })],
-      });
-      const fiber = yield* Effect.forkChild(
-        collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client),
-      );
-      yield* Deferred.await(started);
-      yield* Deferred.succeed(gate, undefined);
-      const seen = yield* Fiber.join(fiber);
-      const actives = seen.flatMap((state) =>
-        state._tag === "Ok" ? [state.data.summary.active] : [],
-      );
-      expect(actives).toEqual([0, 7, 2]);
-      expect(served.connections.count).toBe(2);
-      expect(served.snapshotUrls).toEqual([
-        "http://x/ops",
-        "http://x/ops?sections=summary",
-        "http://x/ops",
-      ]);
-    }),
-  );
-
-  it.effect("interrupts an in-flight fetch cleanly and never reconnects on consumer cancel", () =>
-    Effect.gen(function* () {
-      const started = yield* Deferred.make<void>();
-      const gate = yield* Deferred.make<void>();
-      let fetchInterrupted = false;
-      const served = serve({
-        snapshotEffect: (call, url) =>
-          url.includes("sections=")
-            ? Effect.gen(function* () {
-                yield* Deferred.succeed(started, undefined);
-                yield* Deferred.await(gate);
-                return { status: 200, body: partialBody(url, 7) };
-              }).pipe(
-                Effect.onInterrupt(() =>
-                  Effect.sync(() => {
-                    fetchInterrupted = true;
-                  }),
-                ),
-              )
-            : Effect.succeed({ status: 200, body: opsBody(call) }),
-        streams: [sse({ type: "changed", sections: ["summary"] })],
-      });
-      const fiber = yield* Effect.forkChild(
-        collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client),
-      );
-      yield* Deferred.await(started);
-      yield* Fiber.interrupt(fiber);
-      const exit = yield* Fiber.await(fiber);
-      expect(Exit.hasInterrupts(exit)).toBe(true);
-      expect(fetchInterrupted).toBe(true);
-      expect(served.connections.count).toBe(1);
-    }),
-  );
-
-  it.effect("merges several sections, and ignores sections the snapshot does not carry", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call, url) => ({
-          status: 200,
-          body: url.includes("sections=") ? partialBody(url, 5) : opsBody(call),
-        }),
-        streams: [
-          sse(
-            { type: "changed", sections: ["burn", "todos"] },
-            { type: "changed", sections: ["tree", "burn", "mode"] },
-          ),
-        ],
-      });
-      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
-      expect(served.snapshotUrls.slice(0, 2)).toEqual([
-        "http://x/ops",
-        "http://x/ops?sections=mode,tree",
-      ]);
-      const merged = seen[1];
-      if (merged?._tag !== "Ok") throw new Error("expected an Ok state");
-      expect(merged.data.mode.revision).toBe(9);
-      expect(merged.data.tree[0]?.title).toBe("Renamed");
-      expect(merged.data.summary.active).toBe(0);
-    }),
-  );
-
-  it.effect("reads the whole snapshot on ready, and again after a reconnect", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call) => ({ status: 200, body: opsBody(call) }),
-        streams: [sse({ type: "ready" }), sse({ type: "ready" })],
-      });
-      yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
-      expect(served.snapshotUrls.every((url) => !url.includes("sections="))).toBe(true);
-      expect(served.snapshotUrls.length).toBeGreaterThanOrEqual(3);
-    }),
-  );
-
-  it.effect("keeps the held snapshot when a partial read fails", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call, url) =>
-          url.includes("sections=")
-            ? { status: 400, body: JSON.stringify({ error: "bad_request", message: "no" }) }
-            : { status: 200, body: opsBody(call) },
-        streams: [sse({ type: "changed", sections: ["summary"] })],
-      });
-      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
-      const actives = seen.flatMap((state) =>
-        state._tag === "Ok" ? [state.data.summary.active] : [],
-      );
-      expect(actives[0]).toBe(0);
-      expect(actives[1]).toBe(0);
-    }),
-  );
-
-  it.effect("reports a thread that is not part of an orchestration, and a stock server", () =>
-    Effect.gen(function* () {
-      const notFound = serve({
-        snapshot: () => ({
-          status: 404,
-          body: JSON.stringify({ error: "thread_not_found", message: "Unknown thread." }),
-        }),
-        streams: [],
-      });
-      expect(yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), notFound.client)).toEqual([
-        { _tag: "NotFound" },
-      ]);
-      const stock = serve({
-        snapshot: () => ({ status: 404, body: "not found", type: "text/plain" }),
-        streams: [],
-      });
-      expect(yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), stock.client)).toEqual([UNSUPPORTED]);
-      expect(stock.connections.count).toBe(0);
-    }),
-  );
 });
 
 describe("putModeAt", () => {
@@ -1020,7 +393,6 @@ describe("putModeWithRetry", () => {
 const decodeOps = Schema.decodeUnknownSync(OpsResponse);
 const decodeOpsPartial = Schema.decodeUnknownSync(OpsPartialResponse);
 const decodeRole = Schema.decodeUnknownSync(RoleConfigView);
-const decodeRootRoles = Schema.decodeUnknownSync(RootRoles);
 const decodeCooldown = Schema.decodeUnknownSync(CooldownView);
 
 const ENTRY = { providerInstanceId: "codex", model: "gpt-6.2-sol" };
@@ -1045,6 +417,7 @@ const ROLE_CONFIG = {
   poolName: null,
   canDelegate: false,
   batchCompletions: false,
+  ownedBy: null,
   sortKey: 0,
   revision: 3,
   guidelines: { bytes: 0, sources: [], revision: 0 },
@@ -1095,20 +468,6 @@ const BURN = {
   scripts: { tokens: 0, unknown: false, threads: 0 },
 };
 
-const decodeOpsSync = Schema.decodeUnknownSync(OpsResponse as never) as (value: unknown) => {
-  readonly mode: { readonly unassignedCanDelegate?: boolean | undefined };
-};
-const decodeRoleSync = Schema.decodeUnknownSync(RoleConfigView as never) as (value: unknown) => {
-  readonly canDelegate?: boolean | undefined;
-  readonly batchCompletions?: boolean | undefined;
-};
-const decodeRootRolesSync = Schema.decodeUnknownSync(RootRoles as never) as (value: unknown) => {
-  readonly roles: ReadonlyArray<{
-    readonly canDelegate?: boolean | undefined;
-    readonly batchCompletions?: boolean | undefined;
-  }>;
-};
-
 describe("phase 2 wire schemas", () => {
   const decodes = <S extends Schema.Top>(schema: S, value: unknown) =>
     Schema.decodeUnknownOption(schema as never)(value)._tag === "Some";
@@ -1119,41 +478,6 @@ describe("phase 2 wire schemas", () => {
     expect(decodes(CooldownView, COOLDOWN)).toBe(true);
     expect(decodes(RootRoles, ROOT_ROLES)).toBe(true);
     expect(decodes(TreeBurn, BURN)).toBe(true);
-  });
-
-  it("still decodes a v1 roles snapshot from a server without guidelines", () => {
-    const { guidelines: _guidelines, ...legacyRole } = ROLE_CONFIG;
-    const { shared: _shared, ...legacyRoles } = ROOT_ROLES;
-    const decoded = decodeRootRoles({ ...legacyRoles, roles: [legacyRole] });
-    expect(decoded.shared).toBeUndefined();
-    expect(decoded.roles[0]?.guidelines).toBeUndefined();
-    const base = { version: 1, mode: MODE, summary: { active: 0, activeScripts: 0 }, tree: [NODE] };
-    expect(decodes(OpsResponse, { ...base, roles: { ...legacyRoles, roles: [legacyRole] } })).toBe(
-      true,
-    );
-    expect(decodes(RoleConfigView, { ...ROLE_CONFIG, guidelines: { bytes: 0, sources: [] } })).toBe(
-      false,
-    );
-  });
-
-  it("decodes a pre-delegation server's mode and roles, leaving the settings unset", () => {
-    const { unassignedCanDelegate: _unassigned, ...oldMode } = MODE;
-    const {
-      canDelegate: _canDelegate,
-      batchCompletions: _batchCompletions,
-      ...oldRole
-    } = ROLE_CONFIG;
-    const base = { version: 1, summary: { active: 0, activeScripts: 0 }, tree: [NODE] };
-    expect(decodeOpsSync({ ...base, mode: oldMode }).mode.unassignedCanDelegate).toBeUndefined();
-    expect(decodeRoleSync(oldRole).canDelegate).toBeUndefined();
-    expect(decodeRoleSync(oldRole).batchCompletions).toBeUndefined();
-    expect(decodeRoleSync({ ...oldRole, slug: "lead" }).canDelegate).toBeUndefined();
-    expect(decodeRoleSync({ ...oldRole, canDelegate: true }).canDelegate).toBe(true);
-    expect(decodeRoleSync({ ...oldRole, batchCompletions: true }).batchCompletions).toBe(true);
-    expect(decodeRoleSync(ROLE_CONFIG).batchCompletions).toBe(false);
-    const roots = decodeRootRolesSync({ ...ROOT_ROLES, roles: [oldRole, ROLE_CONFIG] });
-    expect(roots.roles.map((role) => role.canDelegate)).toEqual([undefined, false]);
-    expect(roots.roles.map((role) => role.batchCompletions)).toEqual([undefined, false]);
   });
 
   it("refuses values outside the closed sets", () => {
@@ -1179,126 +503,6 @@ describe("phase 2 wire schemas", () => {
     expect(decodes(TreeNode, { ...NODE, route: ROUTE })).toBe(true);
     expect(decodes(TreeNode, { ...NODE, route: null })).toBe(true);
     expect(decodes(TreeNode, { ...NODE, route: { ...ROUTE, entryIndex: 1.5 } })).toBe(false);
-  });
-});
-
-describe("mergeOps with roles and burn", () => {
-  const current = decodeOps({
-    version: 1,
-    mode: MODE,
-    summary: { active: 1, activeScripts: 0 },
-    tree: [NODE],
-    roles: ROOT_ROLES,
-  });
-
-  it("keeps held roles when a partial names only the tree, and adds burn when it arrives", () => {
-    const withTree = mergeOps(current, { version: 1, tree: [] });
-    expect(withTree.roles).toBe(current.roles);
-    expect(withTree.burn).toBeUndefined();
-    const withBurn = mergeOps(withTree, decodeOpsPartial({ version: 1, burn: BURN }));
-    expect(withBurn.burn?.total.tokens).toBe(100);
-    expect(withBurn.roles).toBe(current.roles);
-    expect(withBurn.tree).toEqual([]);
-  });
-
-  it("replaces roles from a roles-only partial and omits absent sections", () => {
-    const next = mergeOps(
-      current,
-      decodeOpsPartial({
-        version: 1,
-        roles: { ...ROOT_ROLES, cooldowns: [] },
-      }),
-    );
-    expect(next.roles?.cooldowns).toEqual([]);
-    expect("burn" in next).toBe(false);
-    const { roles: _roles, ...withoutRoles } = current;
-    const bare = mergeOps(withoutRoles, { version: 1 });
-    expect("roles" in bare).toBe(false);
-  });
-});
-
-describe("promotion in ops", () => {
-  const base = { version: 1, mode: MODE, summary: { active: 0, activeScripts: 0 }, tree: [NODE] };
-  const stopping = { state: "stopping", updatedAt: "2026-12-06T10:00:00.000Z" };
-
-  it("decodes a server that predates promotion and one that reports it", () => {
-    expect(decodeOps(base).promotion).toBeUndefined();
-    expect(decodeOps({ ...base, promotion: stopping }).promotion).toEqual(stopping);
-    expect(decodeOpsPartial({ version: 1, promotion: stopping }).promotion).toEqual(stopping);
-    expect(() => decodeOps({ ...base, promotion: { ...stopping, state: "nope" } })).toThrow();
-    const mode = Schema.decodeUnknownSync(ModeResponse);
-    expect(mode({ version: 1, mode: MODE }).promotion).toBeUndefined();
-    expect(mode({ version: 1, mode: MODE, promotion: stopping }).promotion).toEqual(stopping);
-  });
-
-  it("holds the promotion across partials that omit it and replaces it when named", () => {
-    const held = mergeOps(decodeOps(base), decodeOpsPartial({ version: 1, promotion: stopping }));
-    expect(held.promotion).toEqual(stopping);
-    expect(mergeOps(held, { version: 1, tree: [] }).promotion).toBe(held.promotion);
-    const notified = { ...stopping, state: "notified" };
-    expect(mergeOps(held, decodeOpsPartial({ version: 1, promotion: notified })).promotion).toEqual(
-      notified,
-    );
-    expect("promotion" in mergeOps(decodeOps(base), { version: 1 })).toBe(false);
-  });
-});
-
-describe("opsStreamAt with roles and burn", () => {
-  const OPS_URLS = { snapshot: "http://x/ops", events: "http://x/events" };
-  const sectionsOf = (url: string) => new URL(url).searchParams.get("sections")?.split(",") ?? null;
-  const body = (url: string) => {
-    const sections = sectionsOf(url);
-    const wants = (name: string) => sections === null || sections.includes(name);
-    return JSON.stringify({
-      version: 1,
-      ...(wants("mode") ? { mode: MODE } : {}),
-      ...(wants("summary") ? { summary: { active: 0, activeScripts: 0 } } : {}),
-      ...(wants("tree") ? { tree: [NODE] } : {}),
-      ...(wants("roles") ? { roles: ROOT_ROLES } : {}),
-      ...(wants("burn") ? { burn: BURN } : {}),
-    });
-  };
-
-  it("names every wanted section on the snapshot and refetches only wanted ones on an event", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (_call, url) => ({ status: 200, body: body(url) }),
-        streams: [sse({ type: "changed", sections: ["roles", "burn"] })],
-      });
-      const seen: Array<OpsState> = yield* collect(
-        opsStreamAt(OPS_URLS, NO_RETRY, DOCK_SECTIONS),
-        served.client,
-      );
-      expect(served.snapshotUrls[0]).toBe(
-        "http://x/ops?sections=mode,summary,tree,roles,todos,holds,flags,achat",
-      );
-      expect(served.snapshotUrls).toContain("http://x/ops?sections=roles");
-      expect(served.snapshotUrls.some((url) => sectionsOf(url)?.includes("burn") === true)).toBe(
-        false,
-      );
-      const first = seen[0];
-      expect(first?._tag === "Ok" && first.data.roles?.cooldowns).toHaveLength(1);
-    }).pipe(Effect.runPromise));
-
-  it("adds burn only when asked for it", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (_call, url) => ({ status: 200, body: body(url) }),
-        streams: [sse({ type: "changed", sections: ["burn", "roles"] })],
-      });
-      const seen: Array<OpsState> = yield* collect(
-        opsStreamAt(OPS_URLS, NO_RETRY, BURN_SECTIONS),
-        served.client,
-      );
-      expect(served.snapshotUrls[0]).toBe("http://x/ops?sections=mode,summary,tree,burn");
-      expect(served.snapshotUrls).toContain("http://x/ops?sections=burn");
-      const last = seen.at(-1);
-      expect(last?._tag === "Ok" && last.data.burn?.total.threads).toBe(3);
-      expect(last?._tag === "Ok" && last.data.roles).toBeUndefined();
-    }).pipe(Effect.runPromise));
-
-  it("lists every mergeable section", () => {
-    expect([...SNAPSHOT_SECTIONS]).toEqual(["mode", "summary", "tree", "roles", "burn"]);
   });
 });
 
@@ -1705,231 +909,6 @@ describe("phase 3 wire schemas", () => {
   });
 });
 
-describe("identity across ops reads", () => {
-  const OPS_URLS = { snapshot: "http://x/ops", events: "http://x/events" };
-  const tree = (count: number, over: Record<number, object> = {}) =>
-    Array.from({ length: count }, (_, index) => ({
-      ...NODE,
-      threadId: `thread-${index}`,
-      parentThreadId: index === 0 ? null : "thread-0",
-      depth: index === 0 ? 0 : 1,
-      title: `Node ${index}`,
-      todo: { id: `todo-${index}`, title: "Work", status: "open" },
-      flags: [{ kind: "needs_recheck" }],
-      ...over[index],
-    }));
-  const ops = (nodes: ReadonlyArray<object>) =>
-    decodeOps({
-      version: 1,
-      mode: MODE,
-      summary: { active: 1, activeScripts: 0 },
-      tree: nodes,
-      todos: [TODO],
-      holds: HOLDS,
-      flags: [FLAG],
-    });
-
-  it.effect("emits once for two identical reads", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: () => ({ status: 200, body: JSON.stringify(ops(tree(3))) }),
-        streams: [sse({ type: "changed", sections: ["tree"] }, { type: "ready" })],
-      });
-      const seen = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
-      // The first read, the announced tree read, then the reconnect's read.
-      expect(served.snapshots.count).toBe(3);
-      expect(seen).toHaveLength(1);
-    }),
-  );
-
-  it("keeps the other 199 node objects when one of 200 changes", () => {
-    const current = ops(tree(200));
-    const next = mergeOps(
-      current,
-      decodeOpsPartial({ version: 1, tree: tree(200, { 7: { title: "Renamed" } }) }),
-    );
-    expect(next).not.toBe(current);
-    expect(next.tree).not.toBe(current.tree);
-    expect(next.tree[7]?.title).toBe("Renamed");
-    expect(next.tree.filter((node, index) => node === current.tree[index])).toHaveLength(199);
-    expect(next.summary).toBe(current.summary);
-  });
-
-  it("returns the held snapshot when every section reads the same", () => {
-    const current = ops(tree(200));
-    const same = decodeOpsPartial({
-      version: 1,
-      mode: MODE,
-      summary: { active: 1, activeScripts: 0 },
-      tree: tree(200),
-      todos: [TODO],
-      holds: HOLDS,
-      flags: [FLAG],
-    });
-    expect(mergeOps(current, same)).toBe(current);
-  });
-
-  it("keeps the tree section when only holds change", () => {
-    const current = ops(tree(5));
-    const next = mergeOps(
-      current,
-      decodeOpsPartial({
-        version: 1,
-        tree: tree(5),
-        holds: { total: 0, running: [], waiting: [] },
-      }),
-    );
-    expect(next).not.toBe(current);
-    expect(next.tree).toBe(current.tree);
-    expect(next.holds?.total).toBe(0);
-    expect(next.todos).toBe(current.todos);
-  });
-
-  it("drops the node a read no longer names", () => {
-    const current = ops(tree(3));
-    const next = mergeOps(current, decodeOpsPartial({ version: 1, tree: tree(2) }));
-    expect(next.tree).toHaveLength(2);
-    expect(next.tree[0]).toBe(current.tree[0]);
-  });
-});
-
-describe("mergeOps with todos, holds and flags", () => {
-  const current = decodeOps({
-    version: 1,
-    mode: MODE,
-    summary: { active: 1, activeScripts: 0 },
-    tree: [NODE],
-    todos: [TODO],
-    holds: HOLDS,
-    flags: [FLAG],
-  });
-
-  it("keeps held sections a partial does not name and replaces the ones it does", () => {
-    const withTree = mergeOps(current, { version: 1, tree: [] });
-    expect(withTree.todos).toBe(current.todos);
-    expect(withTree.holds).toBe(current.holds);
-    expect(withTree.flags).toBe(current.flags);
-    const next = mergeOps(
-      current,
-      decodeOpsPartial({
-        version: 1,
-        todos: [],
-        holds: { total: 0, running: [], waiting: [] },
-        flags: [],
-      }),
-    );
-    expect(next.todos).toEqual([]);
-    expect(next.holds?.total).toBe(0);
-    expect(next.flags).toEqual([]);
-  });
-
-  it("keeps held undelivered notes a partial does not name and replaces them when it does", () => {
-    const note = {
-      threadId: THREAD,
-      todoId: "ship-it",
-      title: "Ship it",
-      fromRevision: 3,
-      attempts: 2,
-      error: "offline",
-    };
-    const held = mergeOps(current, decodeOpsPartial({ version: 1, undelivered: [note] }));
-    expect(held.undelivered).toEqual([note]);
-    expect(mergeOps(held, { version: 1, tree: [] }).undelivered).toBe(held.undelivered);
-    expect(mergeOps(held, decodeOpsPartial({ version: 1, todos: [] })).undelivered).toBe(
-      held.undelivered,
-    );
-    expect(mergeOps(held, decodeOpsPartial({ version: 1, undelivered: [] })).undelivered).toEqual(
-      [],
-    );
-  });
-
-  it("leaves the sections out until one arrives", () => {
-    const bare = mergeOps(decodeOps({ ...JSON.parse(opsBody(0)) }), { version: 1 });
-    expect("undelivered" in bare).toBe(false);
-    expect("todos" in bare).toBe(false);
-    expect("holds" in bare).toBe(false);
-    expect("flags" in bare).toBe(false);
-    expect("achat" in bare).toBe(false);
-  });
-
-  it("carries achat across unrelated partials and clears it when an explicit null arrives", () => {
-    const binding = {
-      identity: "@umceko/sunrise",
-      api: "https://chat.example.com",
-      listenerEnabled: true,
-      listenerState: "on" as const,
-      blockedDetail: null,
-      storageHosts: ["files.example.com"],
-      boundAt: "2026-12-04T12:00:00.000Z",
-      revision: 3,
-    };
-    const bound = mergeOps(current, decodeOpsPartial({ version: 1, achat: binding }));
-    expect(bound.achat).toEqual(binding);
-    expect(mergeOps(bound, { version: 1, tree: [] }).achat).toBe(bound.achat);
-    const unbound = mergeOps(bound, decodeOpsPartial({ version: 1, achat: null }));
-    expect(unbound.achat).toBeNull();
-  });
-
-  it("asks the dock for todos, holds, flags and achat, never questions", () => {
-    expect(DOCK_SECTIONS).toEqual([
-      "mode",
-      "summary",
-      "tree",
-      "roles",
-      "todos",
-      "holds",
-      "flags",
-      "achat",
-    ]);
-  });
-
-  it("decodes a tree node from an older server without the question fields", () => {
-    const decoded = decodeOps({
-      version: 1,
-      mode: MODE,
-      summary: { active: 1, activeScripts: 0 },
-      tree: [NODE],
-    });
-    expect(decoded.tree[0]?.pendingRequestKind).toBeUndefined();
-    expect(decoded.tree[0]?.openQuestion).toBeUndefined();
-    expect(decoded.tree[0]?.questionsToAnswer).toBeUndefined();
-  });
-});
-
-describe("summary holds", () => {
-  const ready = readyOf(modesBody());
-
-  it("applies a summary whose only change is holds or listener, and ignores a repeat", () => {
-    const step = applyModesEvent(ready, {
-      type: "summary",
-      threadId: THREAD as never,
-      summary: { active: 2, activeScripts: 1, holds: 3, listener: "on" },
-    });
-    expect(step.refetch).toBe(false);
-    const next = step.state as ReadyModes;
-    expect(next.roots.get(THREAD)?.summary.holds).toBe(3);
-    expect(next.roots.get(THREAD)?.summary.listener).toBe("on");
-    const again = applyModesEvent(next, {
-      type: "summary",
-      threadId: THREAD as never,
-      summary: { active: 2, activeScripts: 1, holds: 3, listener: "on" },
-    });
-    expect(again).toEqual({ state: null, refetch: false });
-  });
-
-  it("keeps a root's identity across a snapshot that only repeats holds", () => {
-    const body = (holds: number) =>
-      JSON.parse(
-        modesBody({
-          roots: [{ ...root(THREAD, 2, 1), summary: { active: 2, activeScripts: 1, holds } }],
-        }),
-      ) as ModesResponse;
-    const first = readyModes(body(2), null);
-    expect(readyModes(body(2), first).roots.get(THREAD)).toBe(first.roots.get(THREAD));
-    expect(readyModes(body(5), first).roots.get(THREAD)).not.toBe(first.roots.get(THREAD));
-  });
-});
-
 describe("todo and flag mutations", () => {
   const request = (status: number, body: unknown) => {
     const seen: Array<{ method: string; url: string; body: string }> = [];
@@ -2071,221 +1050,6 @@ const RESOLVED_DECISION = {
   createdAt: "2026-12-04T10:00:00.000Z",
   updatedAt: "2026-12-04T10:10:00.000Z",
 };
-
-describe("plan opt-in client and mergeOps", () => {
-  it("keeps plan out of DOCK_SECTIONS and merges empty PlanView over stale state", () => {
-    expect(DOCK_SECTIONS).not.toContain("plan");
-    const base = decodeOps({
-      version: 1,
-      mode: MODE,
-      summary: { active: 0, activeScripts: 0 },
-      tree: [NODE],
-    });
-    const withPlan = mergeOps(base, decodeOpsPartial({ version: 1, plan: ACTIVE_PLAN }));
-    expect(withPlan.plan?.plan?.planId).toBe("plan_alpha");
-    expect(mergeOps(withPlan, { version: 1, tree: [] }).plan).toBe(withPlan.plan);
-    const cleared = mergeOps(withPlan, decodeOpsPartial({ version: 1, plan: emptyPlanView() }));
-    expect(cleared.plan?.plan).toBeNull();
-    expect(cleared.plan?.nodes).toEqual([]);
-  });
-
-  it.effect("fetchPlanAt maps 400 from an older server directly to Unsupported", () =>
-    Effect.gen(function* () {
-      const older = respond(
-        400,
-        JSON.stringify({ error: "bad_request", message: "Unknown section: plan" }),
-      );
-      expect(
-        yield* fetchPlanAt("http://x/ops?sections=plan").pipe(
-          Effect.provideService(HttpClient.HttpClient, older),
-        ),
-      ).toEqual(UNSUPPORTED);
-      const missingSection = respond(200, JSON.stringify({ version: 1 }));
-      expect(
-        yield* fetchPlanAt("http://x/ops?sections=plan").pipe(
-          Effect.provideService(HttpClient.HttpClient, missingSection),
-        ),
-      ).toEqual(UNSUPPORTED);
-      const notFound = respond(
-        404,
-        JSON.stringify({ error: "member_not_found", message: "Not a member." }),
-      );
-      expect(
-        yield* fetchPlanAt("http://x/ops?sections=plan").pipe(
-          Effect.provideService(HttpClient.HttpClient, notFound),
-        ),
-      ).toEqual({ _tag: "NotFound" });
-    }),
-  );
-
-  it.effect("planStreamAt terminates on 400 Unsupported in a single request without retrying", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: () => ({
-          status: 400,
-          body: JSON.stringify({ error: "bad_request", message: "Unknown section: plan" }),
-        }),
-        streams: [sse({ type: "ready" })],
-      });
-      const seen: Array<PlanState> = yield* collect(
-        planStreamAt({ snapshot: "http://x/ops", events: "http://x/ops/events" }, NO_RETRY),
-        served.client,
-      );
-      expect(seen).toEqual([UNSUPPORTED]);
-      expect(served.snapshots.count).toBe(1);
-      expect(served.snapshotUrls).toEqual(["http://x/ops?sections=plan"]);
-      expect(served.connections.count).toBe(0);
-    }),
-  );
-
-  it.effect(
-    "planStreamAt refreshes only on plan events and wipes stale state on empty PlanView",
-    () =>
-      Effect.gen(function* () {
-        const served = serve({
-          snapshot: (call) => ({
-            status: 200,
-            body: JSON.stringify({
-              version: 1,
-              plan: call === 0 ? ACTIVE_PLAN : emptyPlanView(),
-            }),
-          }),
-          streams: [
-            sse(
-              { type: "changed", sections: ["holds", "summary"] },
-              { type: "changed", sections: ["plan"] },
-            ),
-          ],
-        });
-        const seen: Array<PlanState> = yield* collect(
-          planStreamAt({ snapshot: "http://x/ops", events: "http://x/ops/events" }, NO_RETRY),
-          served.client,
-        );
-        expect(served.snapshotUrls.every((url) => url === "http://x/ops?sections=plan")).toBe(true);
-        const plans = seen.flatMap((entry) =>
-          entry._tag === "Ok" ? [entry.data.plan?.planId ?? null] : [],
-        );
-        expect(plans.slice(0, 2)).toEqual(["plan_alpha", null]);
-        expect(served.snapshots.count).toBe(3);
-      }),
-  );
-
-  it.effect("planStreamAt coalesces a burst of plan events into one follow-up read", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call) => ({
-          status: 200,
-          body: JSON.stringify({
-            version: 1,
-            plan: call === 0 ? ACTIVE_PLAN : emptyPlanView(),
-          }),
-        }),
-        streams: [
-          sse(
-            { type: "changed", sections: ["plan"] },
-            { type: "changed", sections: ["plan"] },
-            { type: "changed", sections: ["plan"] },
-          ),
-        ],
-      });
-      const seen: Array<PlanState> = yield* collect(
-        planStreamAt({ snapshot: "http://x/ops", events: "http://x/ops/events" }, NO_RETRY),
-        served.client,
-      );
-      const plans = seen.flatMap((entry) =>
-        entry._tag === "Ok" ? [entry.data.plan?.planId ?? null] : [],
-      );
-      // Initial load, one coalesced follow-up read, then the reconnect load.
-      expect(plans).toEqual(["plan_alpha", null, null]);
-      expect(served.snapshots.count).toBe(3);
-    }),
-  );
-});
-
-describe("questions section", () => {
-  const URLS = { snapshot: "http://x/ops", events: "http://x/ops/events" };
-  const QUESTION = {
-    questionId: "q1",
-    askerThreadId: THREAD,
-    targetThreadId: THREAD,
-    depth: 2,
-    blocking: true,
-    escalatedAs: null,
-    createdAt: "2026-12-05T10:00:00.000Z",
-    preview: "Which db?",
-  };
-  const sectionsOf = (url: string) => new URL(url).searchParams.get("sections")?.split(",") ?? [];
-
-  it.effect("fetchQuestionsAt maps 400 from an older server to Unsupported", () =>
-    Effect.gen(function* () {
-      const older = respond(400, JSON.stringify({ error: "bad_request", message: "bad sections" }));
-      expect(
-        yield* fetchQuestionsAt("http://x/ops?sections=questions").pipe(
-          Effect.provideService(HttpClient.HttpClient, older),
-        ),
-      ).toEqual(UNSUPPORTED);
-    }),
-  );
-
-  it.effect("loads the dock cleanly when the server rejects the questions section", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (_call, url) =>
-          sectionsOf(url).includes("questions")
-            ? { status: 400, body: JSON.stringify({ error: "bad_request", message: "bad" }) }
-            : {
-                status: 200,
-                body: JSON.stringify({
-                  version: 1,
-                  mode: MODE,
-                  summary: { active: 0, activeScripts: 0 },
-                  tree: [NODE],
-                }),
-              },
-        streams: [sse({ type: "ready" })],
-      });
-      const dock: Array<OpsState> = yield* collect(
-        opsStreamAt(URLS, NO_RETRY, DOCK_SECTIONS),
-        served.client,
-      );
-      expect(dock[0]?._tag).toBe("Ok");
-      const questions: Array<QuestionsState> = yield* collect(
-        questionsStreamAt(URLS, NO_RETRY),
-        served.client,
-      );
-      expect(questions).toEqual([UNSUPPORTED]);
-      expect(served.snapshotUrls.at(-1)).toBe("http://x/ops?sections=questions");
-    }),
-  );
-
-  it.effect("questionsStreamAt refreshes only on questions events", () =>
-    Effect.gen(function* () {
-      const served = serve({
-        snapshot: (call) => ({
-          status: 200,
-          body: JSON.stringify({ version: 1, questions: call === 0 ? [QUESTION] : [] }),
-        }),
-        streams: [
-          sse(
-            { type: "changed", sections: ["tree", "summary"] },
-            { type: "changed", sections: ["questions"] },
-          ),
-        ],
-      });
-      const seen: Array<QuestionsState> = yield* collect(
-        questionsStreamAt(URLS, NO_RETRY),
-        served.client,
-      );
-      expect(served.snapshotUrls.every((url) => url === "http://x/ops?sections=questions")).toBe(
-        true,
-      );
-      expect(
-        seen.slice(0, 2).map((entry) => (entry._tag === "Ok" ? entry.data.length : -1)),
-      ).toEqual([1, 0]);
-      expect(served.snapshots.count).toBe(3);
-    }),
-  );
-});
 
 describe("plan owner mutations", () => {
   const request = (status: number, body: unknown) => {
@@ -2436,7 +1200,7 @@ describe("plan owner mutations", () => {
   );
 
   it.effect(
-    "decodes ~705-char Unicode delegated threadId verbatim through fetchPlanAt and resolvePlanDecisionAt",
+    "decodes ~705-char Unicode delegated threadId verbatim through the ops plan section and resolvePlanDecisionAt",
     () =>
       Effect.gen(function* () {
         const planId = `plan_${"a".repeat(35)}`;
@@ -2483,17 +1247,10 @@ describe("plan owner mutations", () => {
           ],
         };
 
-        const fetched = yield* fetchPlanAt("http://x/ops?sections=plan").pipe(
-          Effect.provideService(
-            HttpClient.HttpClient,
-            respond(200, JSON.stringify({ version: 1, plan: planWithLongIds })),
-          ),
-        );
-        expect(fetched._tag).toBe("Ok");
-        if (fetched._tag !== "Ok") return;
-        expect(fetched.data.plan?.rootThreadId).toBe(longThreadId);
-        expect(fetched.data.nodes[0]?.threadId).toBe(longThreadId);
-        expect(fetched.data.nodes[0]?.taskId).toBe(compactTaskId);
+        const decoded = decodeOpsPartial({ version: 1, plan: planWithLongIds }).plan;
+        expect(decoded?.plan?.rootThreadId).toBe(longThreadId);
+        expect(decoded?.nodes[0]?.threadId).toBe(longThreadId);
+        expect(decoded?.nodes[0]?.taskId).toBe(compactTaskId);
 
         const resolvedClient = request(200, {
           version: 1,

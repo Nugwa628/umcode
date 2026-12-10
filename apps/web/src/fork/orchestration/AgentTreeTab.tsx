@@ -1,6 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomValue } from "@effect/atom-react";
 import { toServerClock } from "@t3tools/client-runtime/clock";
-import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -21,6 +27,7 @@ import { Input } from "~/components/ui/input";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { toastManager } from "~/components/ui/toast";
 import { useDeadlinePassed } from "~/hooks/useDeadline";
+import { useNowMinute } from "~/hooks/useNowMinute";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { threadEnvironment } from "~/state/threads";
 import { cn, randomUUID } from "~/lib/utils";
@@ -32,7 +39,7 @@ import {
   summarizeTodosByThread,
   type ThreadTodoSummary,
 } from "./AgentTreeTodosPanel";
-import { cancelAgentNow, resumeMemberNow } from "./clientAtoms";
+import { cancelAgentNow, opsTodosAtom, opsTreeAtom, resumeMemberNow } from "./clientAtoms";
 import {
   formatRelativeTime,
   isActiveTreeNode,
@@ -40,7 +47,7 @@ import {
   isWorkingTreeNode,
   needsAttentionTreeNode,
 } from "./deckState";
-import { flagLabel } from "./holds";
+import { flagLabelAt } from "./holds";
 import { NodeGraphCanvas } from "./NodeGraphCanvas";
 import { NodeProgress } from "./NodeProgress";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
@@ -146,8 +153,6 @@ function useStableTitles(tree: ReadonlyArray<TreeNode>): ReadonlyMap<string, str
 
 export function AgentTreeTab({
   root,
-  tree,
-  todos,
   openPaneCount,
   onOpenAgent,
   onOpenCoordinator,
@@ -156,11 +161,8 @@ export function AgentTreeTab({
   onOpenScripts,
   onOpenTodosTab,
   onFocusAsker,
-  onRefreshOps,
 }: {
   readonly root: ScopedThreadRef;
-  readonly tree: ReadonlyArray<TreeNode>;
-  readonly todos: ReadonlyArray<TodoItem>;
   readonly openPaneCount: number;
   readonly onOpenAgent: (threadId: string) => void;
   readonly onOpenCoordinator: () => void;
@@ -169,8 +171,10 @@ export function AgentTreeTab({
   readonly onOpenScripts: () => void;
   readonly onOpenTodosTab?: () => void;
   readonly onFocusAsker: (threadId: string) => void;
-  readonly onRefreshOps: () => void;
 }) {
+  const viewerKey = threadKey(root);
+  const tree = useAtomValue(opsTreeAtom(viewerKey)) ?? NO_TREE;
+  const todos = useAtomValue(opsTodosAtom(viewerKey)) ?? NO_TODOS;
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
   const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
   const [filter, setFilter] = useState<AgentTreeFilter>("active");
@@ -267,7 +271,6 @@ export function AgentTreeTab({
           environmentId: root.environmentId,
           input: { threadId: root.threadId, keepDelegatedTasks: true },
         });
-        onRefreshOps();
         if (result._tag === "Failure") {
           toastManager.add({ type: "error", title: `Could not stop ${node.title}` });
         }
@@ -276,11 +279,7 @@ export function AgentTreeTab({
       const taskId = node.taskId;
       if (taskId === null) return;
       const result = await cancelAgentNow({ threadId: root.threadId, taskId });
-      if (result._tag === "Done") {
-        onRefreshOps();
-        return;
-      }
-      onRefreshOps();
+      if (result._tag === "Done") return;
       toastManager.add({
         type: "error",
         title: `Could not stop ${node.title}`,
@@ -295,7 +294,6 @@ export function AgentTreeTab({
         threadId: node.threadId,
         clientRequestId: randomUUID(),
       });
-      onRefreshOps();
       if (result._tag === "Done") return;
       toastManager.add({
         type: "error",
@@ -495,6 +493,7 @@ export function AgentTreeTab({
                 <AgentNodeCard
                   key={placed.key}
                   node={node}
+                  environmentId={root.environmentId}
                   x={placed.x}
                   y={placed.y}
                   height={placed.height}
@@ -769,8 +768,39 @@ const ScriptNodeCard = memo(function ScriptNodeCard({
   );
 });
 
+// Only this leaf ticks: a flag's quiet age is relative to the clock, while the node itself stays identity-stable.
+function NodeFlags({
+  flags,
+  environmentId,
+}: {
+  readonly flags: TreeNode["flags"];
+  readonly environmentId: EnvironmentId;
+}) {
+  const nowMinute = useNowMinute();
+  const nowMs = toServerClock(environmentId, Date.parse(`${nowMinute}:00Z`));
+  const summary = flags.map((flag) => flagLabelAt(flag, nowMs)).join(" · ");
+  return (
+    <SharedTooltipTrigger
+      render={
+        <span
+          tabIndex={0}
+          aria-label={summary}
+          className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        />
+      }
+      side="bottom"
+      label={summary}
+    >
+      <Badge size="sm" variant="warning" data-umcode-tree-flags>
+        {flags.length} {flags.length === 1 ? "flag" : "flags"}
+      </Badge>
+    </SharedTooltipTrigger>
+  );
+}
+
 const AgentNodeCard = memo(function AgentNodeCard({
   node,
+  environmentId,
   x,
   y,
   height,
@@ -798,6 +828,7 @@ const AgentNodeCard = memo(function AgentNodeCard({
   onFocusAsker,
 }: {
   readonly node: TreeNode;
+  readonly environmentId: EnvironmentId;
   readonly x: number;
   readonly y: number;
   readonly height: number;
@@ -841,8 +872,6 @@ const AgentNodeCard = memo(function AgentNodeCard({
     node.kind !== "script_worker" && (isRoot ? active : working && node.taskId !== null);
   const backgroundLabel = `${node.activeBackground} background ${node.activeBackground === 1 ? "task" : "tasks"} still running`;
   const resumable = node.kind !== "script_worker" && !stoppable && isStoppedTreeNode(node);
-  const flagCount = node.flags.length;
-  const flagSummary = node.flags.map(flagLabel).join(" · ");
   // The chip only reads the nodes that ask this one, so it takes the asker rather than the whole tree.
   const askers = asker === undefined ? NO_TREE : [asker];
 
@@ -932,22 +961,8 @@ const AgentNodeCard = memo(function AgentNodeCard({
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
             <WaitingOnParentMark node={node} titleOf={titleOf} />
             <QuestionsFromChildrenChip node={node} tree={askers} onFocusAsker={onFocusAsker} />
-            {flagCount > 0 ? (
-              <SharedTooltipTrigger
-                render={
-                  <span
-                    tabIndex={0}
-                    aria-label={flagSummary}
-                    className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  />
-                }
-                side="bottom"
-                label={flagSummary}
-              >
-                <Badge size="sm" variant="warning" data-umcode-tree-flags>
-                  {flagCount} {flagCount === 1 ? "flag" : "flags"}
-                </Badge>
-              </SharedTooltipTrigger>
+            {node.flags.length > 0 ? (
+              <NodeFlags flags={node.flags} environmentId={environmentId} />
             ) : null}
             {node.activeBackground > 0 ? (
               <SharedTooltipTrigger

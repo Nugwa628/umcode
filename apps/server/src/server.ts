@@ -263,7 +263,9 @@ import {
 } from "@t3tools/tailscale";
 import * as ServerActivation from "./serverActivation.ts";
 import * as ForkHttp from "./fork/http.ts";
+import * as ForkFrontsStore from "./fork/fronts/store.ts";
 import * as ForkAgentPolicy from "./fork/orchestration/agentPolicy.ts";
+import * as ForkOrchHub from "./fork/orchestration/opsHub.ts";
 
 // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
 const HTTP_ROUTER_CONFIG = {
@@ -1000,6 +1002,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
   ),
   Layer.provide(CloudSpeech.layer.pipe(Layer.provide(SecretResolver.layer))),
+  Layer.provide(Layer.merge(ForkOrchHub.serverLayer, ForkFrontsStore.storeLayer)),
   Layer.provide(layerServerSettings),
   Layer.provide(PreviewAutomationBroker.layer),
   Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),

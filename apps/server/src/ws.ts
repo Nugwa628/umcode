@@ -312,6 +312,10 @@ import * as AgentSessionScanner from "./project/AgentSessionScanner.ts";
 import * as AgentSessionImporter from "./project/AgentSessionImporter.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import { requestUrl } from "./requestUrl.ts";
+import { FORK_ORCH_WS_METHODS } from "@t3tools/contracts/fork/orchestrationStream";
+import * as FrontsStore from "./fork/fronts/store.ts";
+import * as ForkOrchHub from "./fork/orchestration/opsHub.ts";
+import { subscribeForkOrchestration } from "./fork/orchestration/rpc.ts";
 
 const CONFIG_DISCOVERY_TIMEOUT = Duration.seconds(5);
 const isProviderUploadFeedbackError = Schema.is(ProviderUploadFeedbackError);
@@ -1281,20 +1285,12 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         "aggregateKind" in stored ? [] : [stored.event.threadId],
       );
       // A failed batch can't name its thread, so the scalar reads below report which one is bad.
-      const batch =
+      const batchedShells =
         threadIds.length > 1
           ? yield* threadManagement
-              .getShellSnapshot({ threadIds })
+              .getThreadShells(threadIds)
               .pipe(Effect.orElseSucceed(() => null))
           : null;
-      const batchedShells =
-        batch === null
-          ? null
-          : new Map(
-              [...batch.threads, ...batch.archivedThreads].map(
-                (shell) => [shell.id, shell] as const,
-              ),
-            );
       return yield* Effect.forEach(
         coalesced,
         (stored) =>
@@ -1669,6 +1665,8 @@ export const layerWsRpc = (
       const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
       const resourceTelemetry = yield* ResourceTelemetry.ResourceTelemetry;
       const relayClient = yield* RelayClient.RelayClient;
+      const forkOrchHub = yield* ForkOrchHub.ForkOrchHub;
+      const frontsStore = yield* FrontsStore.FrontsStore;
       // Webhook URLs start agents; expose them only to operate-scoped sessions while keeping tasks readable.
       const withVisibleWebhookUrls = (result: ScheduledTaskListResult): ScheduledTaskListResult =>
         currentSession.scopes.includes(AuthOrchestrationOperateScope)
@@ -3974,6 +3972,12 @@ export const layerWsRpc = (
               Stream.concat(Stream.make(latest), changes),
             ),
           ),
+        [FORK_ORCH_WS_METHODS.subscribe]: (input) =>
+          subscribeForkOrchestration(input, {
+            hub: forkOrchHub,
+            fronts: frontsStore,
+            threads: threadManagement,
+          }),
       });
       const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
       const otherHandlers: Pick<typeof handlers, Exclude<ServerWsRpc, SplitWsRpc>["_tag"]> =
@@ -4007,6 +4011,8 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+    const forkOrchHub = yield* ForkOrchHub.ForkOrchHub;
+    const frontsStore = yield* FrontsStore.FrontsStore;
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",
@@ -4115,7 +4121,13 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
-              Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff),
+                  Layer.succeed(ForkOrchHub.ForkOrchHub, forkOrchHub),
+                  Layer.succeed(FrontsStore.FrontsStore, frontsStore),
+                ),
+              ),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

@@ -1,4 +1,5 @@
 import { OrchestratorMcpFailure, ThreadId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -21,6 +22,7 @@ import { outboxLayer } from "./outbox.ts";
 import { PlanToolkit, planHandlersLayer } from "./planTool.ts";
 import { promotionLayer } from "./promotion.ts";
 import { QuestionToolkit, questionHandlersLayer } from "./questionTool.ts";
+import { withRelativeSinceMs } from "./opsSections.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { sendGuardLayer } from "./sendGuard.ts";
 import { SendToolkit, sendHandlersLayer } from "./sendTool.ts";
@@ -74,12 +76,13 @@ const handle = Effect.fn("orchestration.tree")(
       scopeThreadId,
       focus: input.focus ?? "all",
     });
+    const nowMs = yield* Clock.currentTimeMillis;
     return {
       rootThreadId: ThreadId.make(caller.membership.rootThreadId),
       maxDepth: mode?.maxDepth ?? 3,
       maxActive: mode?.maxActive ?? 24,
       active: tree.active,
-      nodes: tree.nodes,
+      nodes: tree.nodes.map((node) => withRelativeSinceMs(node, nowMs)),
       truncated: tree.truncated,
     } satisfies OrchTreeResult;
   },

@@ -111,7 +111,6 @@ const tab = (props: Partial<Parameters<typeof TodosHoldsTab>[0]> = {}) => (
     flags={[]}
     threadTitles={new Map()}
     onOpenScripts={() => undefined}
-    onChanged={() => undefined}
     {...props}
   />
 );
@@ -462,13 +461,11 @@ describe("plain todos", () => {
     expect(page.getByRole("button", { name: "Unpark" }).elements()).toHaveLength(0);
   });
 
-  it("reloads once and explains a stale action instead of overwriting", async () => {
-    const onChanged = vi.fn();
-    await using _screen = await mount({ todos: [todo("a")], onChanged });
+  it("explains a stale action instead of overwriting", async () => {
+    await using _screen = await mount({ todos: [todo("a")] });
     reply = { status: 409, body: { error: "stale", message: "Stale.", currentRevision: 9 } };
     await press("Done");
     await expect.element(page.getByText("Changed elsewhere; reloaded.")).toBeVisible();
-    expect(onChanged).toHaveBeenCalledTimes(1);
     expect(posts).toHaveLength(1);
   });
 
@@ -531,13 +528,12 @@ describe("undelivered unpark notes", () => {
   });
 
   it("lists the shown thread's notes and retries with the original revision", async () => {
-    const onChanged = vi.fn();
     const other = note({
       threadId: "other-thread" as ThreadId,
       todoId: "elsewhere" as UndeliveredUnpark["todoId"],
       title: "Elsewhere",
     });
-    await using _screen = await mount({ undelivered: [note(), other], onChanged });
+    await using _screen = await mount({ undelivered: [note(), other] });
     await expect.element(page.getByText("Not yet told the agent")).toBeVisible();
     await expect.element(page.getByText("Parked work")).toBeVisible();
     await expect.element(page.getByText("The thread is offline.")).toBeVisible();
@@ -551,7 +547,6 @@ describe("undelivered unpark notes", () => {
         path: `/threads/${ROOT}/todos/park/actions`,
         body: { action: "unpark", expectedRevision: 5, notify: true },
       });
-    await expect.poll(() => onChanged.mock.calls.length).toBe(1);
   });
 
   it("says so when the retry still could not tell the agent", async () => {

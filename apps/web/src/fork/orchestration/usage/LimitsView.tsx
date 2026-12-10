@@ -122,11 +122,9 @@ function InstanceCard({
 export function LimitsView({
   environmentId,
   data,
-  onChanged,
 }: {
   readonly environmentId: EnvironmentId;
   readonly data: RootRoles;
-  readonly onChanged: () => void;
 }) {
   const providers = useEnvironmentProviders().get(environmentId) ?? NO_PROVIDERS;
   const sources = usePrimaryEnvironment()?.serverConfig?.usageLimitSources ?? NO_SOURCES;
@@ -164,7 +162,6 @@ export function LimitsView({
     });
     if (exit._tag !== "Success") return setMessage("Could not reach the server.");
     if (exit.value._tag === "Failed") return setMessage(exit.value.message);
-    onChanged();
   };
 
   if (entries.length === 0) {

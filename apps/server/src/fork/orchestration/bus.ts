@@ -24,11 +24,23 @@ export type BusEvent =
       readonly reason: string;
     };
 
+export type BusListener = (event: BusEvent) => void;
+
 // Process-wide, so the follower, the handlers and every route share one feed whichever layer built them.
 const subscribers = new Set<Queue.Queue<BusEvent>>();
 const summarySubscribers = new Set<Queue.Queue<void>>();
+const listeners = new Set<BusListener>();
+
+/** Synchronous lossless hook for process-local consumers that cannot tolerate sliding drops. */
+export const addListener = (listener: BusListener): (() => void) => {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+};
 
 export const publish = (event: BusEvent): void => {
+  for (const listener of listeners) listener(event);
   for (const queue of subscribers) Queue.offerUnsafe(queue, event);
   if (event.type === "summary")
     for (const queue of summarySubscribers) Queue.offerUnsafe(queue, undefined);

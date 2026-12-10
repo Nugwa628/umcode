@@ -10,8 +10,6 @@ import {
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Exit from "effect/Exit";
-import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
 import {
   ChevronRightIcon,
   CircleCheckIcon,
@@ -34,7 +32,7 @@ import { cn } from "~/lib/utils";
 import { useEnvironmentScope } from "~/state/session";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import type { Mutated } from "./client";
-import { flagDismissAtom, questionsOpsAtomFamily, todoActionAtom } from "./clientAtoms";
+import { flagDismissAtom, questionsAtom, todoActionAtom } from "./clientAtoms";
 import {
   checklistProgress,
   dismissibleFlag,
@@ -650,7 +648,6 @@ export function TodosHoldsTab({
   threadTitles,
   onOpenScripts,
   onOpenPlan,
-  onChanged,
   onOpenThread,
 }: {
   readonly shown: ScopedThreadRef;
@@ -662,16 +659,13 @@ export function TodosHoldsTab({
   readonly threadTitles: ReadonlyMap<string, string>;
   readonly onOpenScripts: () => void;
   readonly onOpenPlan?: () => void;
-  readonly onChanged: () => void;
   readonly onOpenThread?: (threadId: string) => void;
 }) {
   const canOperate = useEnvironmentScope(shown.environmentId, AuthOrchestrationOperateScope);
   const act = useAtomSet(todoActionAtom, { mode: "promiseExit" });
   const dismiss = useAtomSet(flagDismissAtom, { mode: "promiseExit" });
   const openThread = useOpenThread(shown, panelRef, onOpenThread);
-  const fetchedQuestions = Option.getOrUndefined(
-    AsyncResult.value(useAtomValue(questionsOpsAtomFamily(threadKey(shown)))),
-  );
+  const fetchedQuestions = useAtomValue(questionsAtom(threadKey(shown)));
   const questions = fetchedQuestions?._tag === "Ok" ? fetchedQuestions.data : NO_QUESTIONS;
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -686,10 +680,7 @@ export function TodosHoldsTab({
     setBusy(false);
     if (Exit.isFailure(exit)) return setMessage("Could not reach the server.");
     const result = exit.value;
-    if (result._tag === "Stale") {
-      setMessage(STALE_MESSAGE);
-      return onChanged();
-    }
+    if (result._tag === "Stale") return setMessage(STALE_MESSAGE);
     if (result._tag === "Failed") return setMessage(result.message);
     onDone?.(result.value);
   };
@@ -718,7 +709,6 @@ export function TodosHoldsTab({
           request: { action: "unpark", expectedRevision: note.fromRevision, notify: true },
         }),
         ({ notify }) => {
-          onChanged();
           if (notify?.state === "pending")
             setMessage(notify.error ?? "The agent was not told yet.");
         },

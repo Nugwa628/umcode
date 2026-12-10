@@ -124,18 +124,20 @@ export const liveRolesLayer = Layer.effectDiscard(
     const dirty = yield* Queue.sliding<true>(1);
     const pending = { all: false, roots: new Set<string>() };
     const expiries = new Map<string, number>();
-    const mark = (root?: string) =>
-      Effect.suspend(() => {
-        if (root === undefined) pending.all = true;
-        else pending.roots.add(root);
-        return Queue.offer(dirty, true);
-      }).pipe(Effect.asVoid);
-    const feed = yield* Bus.subscribe;
-    yield* Effect.forkScoped(
-      Stream.runForEach(
-        feed.pipe(Stream.filter((event) => event.type === "roles" || event.type === "mode")),
-        (event) => mark(event.type === "roles" ? event.rootThreadId : undefined),
+    const markSync = (root?: string) => {
+      if (root === undefined) pending.all = true;
+      else pending.roots.add(root);
+      Queue.offerUnsafe(dirty, true);
+    };
+    const mark = (root?: string) => Effect.sync(() => markSync(root));
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        Bus.addListener((event) => {
+          if (event.type === "roles") markSync(event.rootThreadId);
+          else if (event.type === "mode") markSync();
+        }),
       ),
+      (unsubscribe) => Effect.sync(unsubscribe),
     );
     yield* Effect.forkScoped(Stream.runForEach(registry.streamChanges, () => mark()));
     yield* Effect.forkScoped(Stream.runForEach(settings.streamChanges, () => mark()));
