@@ -32,6 +32,7 @@ import {
   bootScan,
   cascadeTuning,
   drainPendingCascades,
+  flushFallbackUpserts,
   flushTreePings,
   follow,
   grandfather,
@@ -863,6 +864,7 @@ it.effect("drops cached card facts and native progress on stored events", () => 
     model: "m1",
     status: "idle",
     activityRunStatus: null,
+    activityRunStartedAtMs: null,
     activeRunId: null,
     updatedAtMs: 0,
     blockedOnThreadWait: false,
@@ -2300,5 +2302,332 @@ it.effect("reads persisted roles when the cache loads, before any background ref
     yield* refreshCache();
     expect(agentPolicyOf("boss")?.kind).toBe("worker");
     expect(effectiveCanDelegate("boss")).toBe(false);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect(
+  "preserves a resumed child's newer task_id and ended_at across resolveMembership, fallback flushes, and replayed thread.created",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "c1", "task-1", { forkedFromNode: "task-1" });
+    return withProjection(
+      [
+        { id: "root", payload: { lineage: { parentThreadId: null, relationshipToParent: null } } },
+        { id: "c1", payload: sub("root", "task-1") },
+      ],
+      () =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* handleStoredEvent({
+            sequence: 1,
+            commandId: null,
+            event: {
+              type: "thread.created",
+              occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+              payload: { id: "c1", ...sub("root", "task-1") },
+            },
+          } as never);
+          expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-1", endedAt: null });
+
+          world.threads.get("root")!.tasks[0]!.status = "completed";
+          yield* handleStoredEvent(
+            stored(2, "subagent.updated", "root", {
+              id: "task-1",
+              threadId: "root",
+              childThreadId: "c1",
+              origin: "app_owned",
+              status: "completed",
+            }),
+          );
+          expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+
+          world.threads
+            .get("root")!
+            .tasks.push({ id: "task-2", childThreadId: "c1", status: "running" });
+          yield* handleStoredEvent(
+            stored(3, "subagent.updated", "root", {
+              id: "task-2",
+              threadId: "root",
+              childThreadId: "c1",
+              origin: "app_owned",
+              status: "running",
+            }),
+          );
+          expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-2", endedAt: null });
+
+          yield* resolveMembership("c1");
+          resetForTests();
+          putRoot("root", rootMode);
+          expect(membershipOf("c1")).toMatchObject({ rootThreadId: "root", depth: 1 });
+          yield* flushFallbackUpserts();
+          yield* handleStoredEvent({
+            sequence: 4,
+            commandId: null,
+            event: {
+              type: "thread.created",
+              occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+              payload: { id: "c1", ...sub("root", "task-1") },
+            },
+          } as never);
+          expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-2", endedAt: null });
+
+          world.threads.get("root")!.tasks[1]!.status = "completed";
+          yield* handleStoredEvent(
+            stored(5, "subagent.updated", "root", {
+              id: "task-2",
+              threadId: "root",
+              childThreadId: "c1",
+              origin: "app_owned",
+              status: "completed",
+            }),
+          );
+          const completedEndedAt = (yield* store.getMember("c1"))?.endedAt;
+          expect(completedEndedAt).not.toBeNull();
+
+          yield* resolveMembership("c1");
+          resetForTests();
+          putRoot("root", rootMode);
+          expect(membershipOf("c1")).toMatchObject({ rootThreadId: "root", depth: 1 });
+          yield* flushFallbackUpserts();
+          expect(yield* store.getMember("c1")).toMatchObject({
+            taskId: "task-2",
+            endedAt: completedEndedAt,
+          });
+        }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer))),
+    );
+  },
+);
+
+it.effect(
+  "bootScan self-heals clobbered task_ids from latest subagent and preserves newer task_id when subagent records are missing",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "c-run", "task-run-1", { forkedFromNode: "task-run-1" });
+    world.threads.get("root")!.tasks[0]!.status = "completed";
+    world.threads
+      .get("root")!
+      .tasks.push({ id: "task-run-2", childThreadId: "c-run", status: "running" });
+
+    world.child("root", "c-done", "task-done-1", { forkedFromNode: "task-done-1" });
+    world.threads.get("root")!.tasks.find((t) => t.id === "task-done-1")!.status = "completed";
+    world.threads
+      .get("root")!
+      .tasks.push({ id: "task-done-2", childThreadId: "c-done", status: "completed" });
+
+    world.add("c-missing", { parent: "root", forkedFromNode: "task-missing-1" });
+
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "c-run",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-run-1",
+        source: "delegate",
+      });
+      yield* store.upsertMember({
+        threadId: "c-done",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-done-1",
+        source: "delegate",
+      });
+      yield* store.upsertMember({
+        threadId: "c-missing",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-missing-2",
+        source: "follower",
+      });
+      yield* store.markEnded("c-missing", "2026-01-02T00:00:00.000Z");
+
+      yield* bootScan("boot");
+
+      expect(yield* store.getMember("c-run")).toMatchObject({
+        taskId: "task-run-2",
+        endedAt: null,
+      });
+      const doneMember = yield* store.getMember("c-done");
+      expect(doneMember?.taskId).toBe("task-done-2");
+      expect(doneMember?.endedAt).not.toBeNull();
+      expect(yield* store.getMember("c-missing")).toMatchObject({
+        taskId: "task-missing-2",
+        endedAt: "2026-01-02T00:00:00.000Z",
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);
+
+it.effect(
+  "scanRoot does not clobber a newer task recorded concurrently after subagent snapshot",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "c1", "task-1", { forkedFromNode: "task-1" });
+    world.threads.get("root")!.tasks[0]!.status = "completed";
+    world.threads.get("root")!.tasks[0]!.startedAt = "2026-01-01T00:00:00.000Z";
+    let interleaved = false;
+    const baseLayer = world.layer;
+    const racingLayer = Layer.effect(
+      ThreadManagementService.ThreadManagementService,
+      Effect.gen(function* () {
+        const base = yield* ThreadManagementService.ThreadManagementService;
+        const store = yield* OrchStore;
+        return {
+          ...base,
+          getThreadShell: (id) =>
+            Effect.gen(function* () {
+              if (id === "c1" && !interleaved) {
+                interleaved = true;
+                world.threads.get("root")!.tasks.push({
+                  id: "task-2",
+                  childThreadId: "c1",
+                  status: "running",
+                  startedAt: "2026-01-01T00:01:00.000Z",
+                });
+                yield* store
+                  .upsertMember({
+                    threadId: "c1",
+                    rootThreadId: "root",
+                    parentThreadId: "root",
+                    depth: 1,
+                    kind: "subagent",
+                    taskId: "task-2",
+                    source: "follower",
+                  })
+                  .pipe(Effect.orDie);
+              }
+              return yield* base.getThreadShell(id);
+            }),
+        };
+      }),
+    );
+    const fullLayer = racingLayer.pipe(
+      Layer.provideMerge(Layer.mergeAll(layerWithRoots(["root"]), baseLayer)),
+    );
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "c1",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-1",
+        source: "delegate",
+      });
+      yield* bootScan("boot");
+      expect(interleaved).toBe(true);
+      expect(yield* store.getMember("c1")).toMatchObject({
+        taskId: "task-2",
+        endedAt: null,
+      });
+    }).pipe(Effect.provide(fullLayer));
+  },
+);
+
+it.effect(
+  "scanRoot CAS upsert does not overwrite a newer task committed between getMember and upsertMember",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "c1", "task-1", { forkedFromNode: "task-1" });
+    world.threads.get("root")!.tasks[0]!.status = "completed";
+    world.threads.get("root")!.tasks[0]!.startedAt = "2026-01-01T00:00:00.000Z";
+    world.threads.get("root")!.tasks.push({
+      id: "task-2",
+      childThreadId: "c1",
+      status: "completed",
+      startedAt: "2026-01-01T00:01:00.000Z",
+    });
+    let raced = false;
+    const baseStoreLayer = layerWithRoots(["root"]);
+    const racingStoreLayer = Layer.effect(
+      OrchStore,
+      Effect.gen(function* () {
+        const base = yield* OrchStore;
+        return {
+          ...base,
+          upsertMember: (input) =>
+            Effect.gen(function* () {
+              if (
+                input.threadId === "c1" &&
+                input.source === "boot" &&
+                input.taskId === "task-2" &&
+                !raced
+              ) {
+                raced = true;
+                yield* base.upsertMember({
+                  threadId: "c1",
+                  rootThreadId: "root",
+                  parentThreadId: "root",
+                  depth: 1,
+                  kind: "subagent",
+                  taskId: "task-3",
+                  source: "follower",
+                });
+                yield* base.markEnded("c1", "2026-01-01T00:03:00.000Z", {
+                  expectedTaskId: "task-3",
+                });
+              }
+              return yield* base.upsertMember(input);
+            }),
+        };
+      }),
+    );
+    const fullLayer = Layer.mergeAll(
+      racingStoreLayer.pipe(Layer.provide(baseStoreLayer)),
+      world.layer,
+    );
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "c1",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-1",
+        source: "delegate",
+      });
+      yield* store.markEnded("c1", "2026-01-01T00:00:30.000Z");
+      yield* bootScan("boot");
+      expect(raced).toBe(true);
+      expect(yield* store.getMember("c1")).toMatchObject({
+        taskId: "task-3",
+        endedAt: "2026-01-01T00:03:00.000Z",
+      });
+    }).pipe(Effect.provide(fullLayer));
+  },
+);
+
+it.effect("resolveMembership fast-path keeps membershipCache depth in sync with store", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "c1", "task-1", { forkedFromNode: "task-1" });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "c1",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 2,
+      kind: "subagent",
+      taskId: "task-1",
+      source: "delegate",
+    });
+    resetForTests();
+    putRoot("root", rootMode);
+    const resolved = yield* resolveMembership("c1");
+    expect(resolved?.depth).toBe(2);
+    expect(membershipOf("c1")?.depth).toBe(2);
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });

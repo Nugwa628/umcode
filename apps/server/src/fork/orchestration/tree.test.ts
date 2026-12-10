@@ -15,6 +15,16 @@ import { TREE_NODE_LIMIT } from "./wire.ts";
 
 const env = (fake: FakeWorld) => Layer.mergeAll(layerWithRoots(["root"]), fake.layer);
 
+const idleRunWorld = () => {
+  const fake = new FakeWorld();
+  const origShellOf = fake.shellOf.bind(fake);
+  fake.shellOf = (id) => {
+    const shell = origShellOf(id) as Record<string, unknown> | null;
+    return (shell === null ? null : { ...shell, activeRunId: null }) as never;
+  };
+  return fake;
+};
+
 const todoRow = (over: Pick<TodoRow, "threadId" | "id" | "title"> & Partial<TodoRow>): TodoRow => ({
   status: "pending",
   frontState: null,
@@ -39,7 +49,7 @@ const todoRow = (over: Pick<TodoRow, "threadId" | "id" | "title"> & Partial<Todo
 });
 
 it.effect("returns the subtree with role identity, status and token objects only", () => {
-  const fake = new FakeWorld();
+  const fake = idleRunWorld();
   fake.add("root");
   fake.child("root", "lead", "task-lead");
   fake.child("lead", "leaf", "task-leaf");
@@ -290,7 +300,7 @@ it.effect("keeps a finished member in the tree from its stored row", () => {
 });
 
 it.effect("shows an open blocking question as waiting and counts what a parent must answer", () => {
-  const fake = new FakeWorld();
+  const fake = idleRunWorld();
   fake.add("root");
   fake.child("root", "lead", "task-lead");
   fake.child("lead", "leaf", "task-leaf");
@@ -617,7 +627,7 @@ it.effect("caches card facts until the thread's next event", () => {
 });
 
 it.effect("caches subagent statuses until the owner's subagent.updated", () => {
-  const fake = new FakeWorld();
+  const fake = idleRunWorld();
   fake.add("root");
   fake.child("root", "lead", "task-lead");
   return Effect.gen(function* () {
@@ -1704,6 +1714,392 @@ it.effect(
       const rootNode = afterExpiry.nodes.find((n) => n.threadId === "root")!;
       expect("progress" in rootNode).toBe(false);
       expect(fake.calls.some((call) => call.startsWith("getThreadRecords:root:plans"))).toBe(false);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "reports working or input for a child with an active run even when its recorded task is completed",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    fake.child("root", "kid", "task-kid");
+    fake.threads.get("root")!.tasks[0]!.status = "completed";
+    let kidActiveRunId: string | null = "run-2";
+    let kidStatus = "running";
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "kid"
+          ? { ...shell, activeRunId: kidActiveRunId, status: kidStatus }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "kid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-kid",
+        source: "delegate",
+      });
+      yield* store.markEnded("kid", "2026-01-01T00:00:00.000Z");
+
+      const running = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(running.nodes.find((n) => n.threadId === "kid")?.status).toBe("working");
+
+      fake.pendingRequests.set("kid", "approval");
+      noteTreeEvent({
+        threadId: ThreadId.make("kid"),
+        type: "run.updated",
+        payload: {},
+      } as never);
+      const needsInput = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(needsInput.nodes.find((n) => n.threadId === "kid")?.status).toBe("input");
+
+      fake.pendingRequests.delete("kid");
+      kidActiveRunId = null;
+      kidStatus = "idle";
+      noteTreeEvent({
+        threadId: ThreadId.make("kid"),
+        type: "run.updated",
+        payload: {},
+      } as never);
+      const settled = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(settled.nodes.find((n) => n.threadId === "kid")?.status).toBe("completed");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "keeps an older ended child with a live follow-up run across >1,000 SQL and 200-node truncation",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "old-working", "task-old-working");
+    fake.child("root", "old-waiting", "task-old-waiting");
+    for (const task of fake.threads.get("root")!.tasks) task.status = "completed";
+    const total = 1_050;
+    for (let index = 0; index < total; index++) {
+      fake.child("root", `m${index}`, `task-m${index}`);
+      fake.threads.get("root")!.tasks.at(-1)!.status = "completed";
+    }
+    fake.liveRunThreads.add("old-working");
+    fake.liveRunThreads.add("old-waiting");
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      if (shell === null) return null as never;
+      if (id === "old-working") {
+        return {
+          ...shell,
+          activeRunId: "run-2",
+          status: "running",
+          activityRunStatus: "running",
+        } as never;
+      }
+      if (id === "old-waiting") {
+        return {
+          ...shell,
+          activeRunId: null,
+          status: "idle",
+          activityRunStatus: "waiting",
+        } as never;
+      }
+      return shell as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const id of ["old-working", "old-waiting"]) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId: `task-${id}`,
+          source: "delegate",
+        });
+        yield* store.markEnded(id, "2026-01-01T00:00:00.000Z");
+      }
+      yield* TestClock.adjust("1 second");
+      for (let index = 0; index < total; index++) {
+        yield* store.upsertMember({
+          threadId: `m${index}`,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId: `task-m${index}`,
+          source: "delegate",
+        });
+        yield* store.markEnded(`m${index}`, "2026-01-01T00:01:00.000Z");
+      }
+      const tree = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+      expect(tree.truncated).toBe(true);
+      expect(tree.nodes).toHaveLength(TREE_NODE_LIMIT);
+      expect(tree.nodes.find((n) => n.threadId === "old-working")?.status).toBe("working");
+      expect(tree.nodes.find((n) => n.threadId === "old-waiting")?.status).toBe("waiting");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "reports waiting and input for an ended child with activityRunStatus waiting and activeRunId null",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "kid", "task-kid");
+    fake.threads.get("root")!.tasks[0]!.status = "completed";
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "kid"
+          ? { ...shell, activeRunId: null, status: "idle", activityRunStatus: "waiting" }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "kid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-kid",
+        source: "delegate",
+      });
+      yield* store.markEnded("kid", "2026-01-01T00:00:00.000Z");
+
+      const waiting = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(waiting.nodes.find((n) => n.threadId === "kid")?.status).toBe("waiting");
+
+      fake.pendingRequests.set("kid", "user_input");
+      noteTreeEvent({
+        threadId: ThreadId.make("kid"),
+        type: "runtime-request.updated",
+        payload: {},
+      } as never);
+      const needsInput = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(needsInput.nodes.find((n) => n.threadId === "kid")?.status).toBe("input");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "distinguishes a lingering cancelling run from a newer follow-up run on cancelled and interrupted tasks",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "c-cancel", "task-cancel");
+    fake.child("root", "c-int", "task-int");
+    fake.threads.get("root")!.tasks[0]!.status = "cancelled";
+    fake.threads.get("root")!.tasks[1]!.status = "interrupted";
+    let startedAt = DateTime.makeUnsafe("2026-01-01T00:04:00.000Z");
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && (id === "c-cancel" || id === "c-int")
+          ? {
+              ...shell,
+              activeRunId: "run-1",
+              status: "running",
+              activityRunStatus: "running",
+              activityRunStartedAt: startedAt,
+            }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const [id, taskId] of [
+        ["c-cancel", "task-cancel"],
+        ["c-int", "task-int"],
+      ] as const) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId,
+          source: "delegate",
+        });
+        yield* store.markEnded(id, "2026-01-01T00:05:00.000Z");
+      }
+      fake.pendingRequests.set("c-cancel", "approval");
+
+      const lingering = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(lingering.nodes.find((n) => n.threadId === "c-cancel")?.status).toBe("cancelled");
+      expect(lingering.nodes.find((n) => n.threadId === "c-int")?.status).toBe("interrupted");
+
+      startedAt = DateTime.makeUnsafe("2026-01-01T00:06:00.000Z");
+      for (const id of ["c-cancel", "c-int"]) {
+        noteTreeEvent({ threadId: ThreadId.make(id), type: "run.updated", payload: {} } as never);
+      }
+      const resumed = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(resumed.nodes.find((n) => n.threadId === "c-cancel")?.status).toBe("input");
+      expect(resumed.nodes.find((n) => n.threadId === "c-int")?.status).toBe("working");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "keeps cancelled and interrupted task status before follower writes endedAt even with lingering activeRunId or request",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "c-cancel", "task-cancel");
+    fake.child("root", "c-int", "task-int");
+    fake.threads.get("root")!.tasks[0]!.status = "cancelled";
+    fake.threads.get("root")!.tasks[1]!.status = "interrupted";
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && (id === "c-cancel" || id === "c-int")
+          ? {
+              ...shell,
+              activeRunId: "run-1",
+              status: "running",
+              activityRunStatus: "running",
+              activityRunStartedAt: DateTime.makeUnsafe("2026-01-01T00:04:00.000Z"),
+            }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const [id, taskId] of [
+        ["c-cancel", "task-cancel"],
+        ["c-int", "task-int"],
+      ] as const) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId,
+          source: "delegate",
+        });
+      }
+      fake.pendingRequests.set("c-cancel", "approval");
+
+      const tree = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(tree.nodes.find((n) => n.threadId === "c-cancel")?.status).toBe("cancelled");
+      expect(tree.nodes.find((n) => n.threadId === "c-int")?.status).toBe("interrupted");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "resolves working or input while keeping openQuestion when a blocking question coexists with a live follow-up",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "kid", "task-kid");
+    fake.threads.get("root")!.tasks[0]!.status = "completed";
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "kid"
+          ? { ...shell, activeRunId: "run-2", status: "running", activityRunStatus: "running" }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "kid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-kid",
+        source: "delegate",
+      });
+      yield* store.markEnded("kid", "2026-01-01T00:00:00.000Z");
+      yield* store.questions.ask({
+        questionId: "q-block",
+        rootThreadId: "root",
+        askerThreadId: "kid",
+        askerDepth: 1,
+        targetThreadId: "root",
+        question: "Need decision",
+        context: null,
+        options: [],
+        blocking: true,
+        requestNamespace: "provider:kid",
+        clientRequestId: undefined,
+        noteText: "note",
+      });
+
+      const working = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(working.nodes.find((n) => n.threadId === "kid")).toMatchObject({
+        status: "working",
+        openQuestion: { questionId: "q-block", toThreadId: "root", blocking: true },
+      });
+
+      fake.pendingRequests.set("kid", "approval");
+      noteTreeEvent({
+        threadId: ThreadId.make("kid"),
+        type: "runtime-request.updated",
+        payload: {},
+      } as never);
+      const needsInput = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(needsInput.nodes.find((n) => n.threadId === "kid")).toMatchObject({
+        status: "input",
+        openQuestion: { questionId: "q-block", toThreadId: "root", blocking: true },
+      });
     }).pipe(Effect.provide(env(fake)));
   },
 );

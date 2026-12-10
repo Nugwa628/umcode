@@ -65,6 +65,7 @@ export interface FakeTask {
   cancelledRunId?: string | null;
   readonly remote?: boolean;
   disposed?: boolean;
+  startedAt?: string | undefined;
 }
 
 export interface FakeThread {
@@ -99,6 +100,8 @@ export class FakeWorld {
   readonly lastErrors = new Map<string, string>();
   /** Pending runtime request kind by thread id, as the thread shell's `pendingRuntimeRequest`. */
   readonly pendingRequests = new Map<string, string>();
+  /** Thread ids reported by `listLiveRunThreadIds`. */
+  readonly liveRunThreads = new Set<string>();
   readonly dispatched: Array<{ readonly type: string; readonly threadId: string } & object> = [];
   readonly stoppedTasks: Array<string> = [];
   /** Extra projection records by thread id, merged over the empty ones `getThreadRecords` returns. */
@@ -189,6 +192,8 @@ export class FakeWorld {
             .filter((thread) => thread.parent === id && thread.relationship === "subagent")
             .map((thread) => ThreadId.make(thread.id)),
         ),
+      listLiveRunThreadIds: () =>
+        Effect.succeed([...world.liveRunThreads].map((id) => ThreadId.make(id))),
       getThreadRecords: (id, fields) => {
         world.calls.push(`getThreadRecords:${id}:${(fields ?? []).join(",")}`);
         const failed = fails("getThreadRecords", id);
@@ -198,11 +203,13 @@ export class FakeWorld {
           thread: {},
           subagents: (thread?.tasks ?? []).map((task) => ({
             id: task.id,
+            threadId: id,
             origin: "app_owned",
             status: task.status,
             cancelledRunId: task.cancelledRunId ?? null,
             title: task.id,
             childThreadId: task.childThreadId,
+            ...(task.startedAt === undefined ? {} : { startedAt: task.startedAt }),
             ...(task.remote === true
               ? {
                   remoteChild: {

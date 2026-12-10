@@ -3020,3 +3020,82 @@ it.effect("prunes only routes whose reservation row is gone", () =>
     }).pipe(Effect.provide(layerFile(filename)));
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+it.effect(
+  "preserves an existing task_id and ended_at on fallback or preserveExistingTask upserts",
+  () =>
+    inMemory(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const base = {
+          threadId: "c1",
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent" as const,
+        };
+        yield* store.upsertMember({ ...base, taskId: null, source: "delegate" });
+        yield* store.markEnded("c1", "2026-01-01T00:00:00.000Z");
+        const backfilled = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "fallback",
+        });
+        expect(backfilled.taskId).toBe("task-1");
+        expect(backfilled.endedAt).toBe("2026-01-01T00:00:00.000Z");
+
+        const advanced = yield* store.upsertMember({
+          ...base,
+          taskId: "task-2",
+          source: "follower",
+        });
+        expect(advanced.taskId).toBe("task-2");
+        expect(advanced.endedAt).toBeNull();
+
+        const afterFallbackRunning = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "fallback",
+        });
+        expect(afterFallbackRunning.taskId).toBe("task-2");
+        expect(afterFallbackRunning.endedAt).toBeNull();
+
+        const afterPreserveRunning = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "follower",
+          preserveExistingTask: true,
+        });
+        expect(afterPreserveRunning.taskId).toBe("task-2");
+        expect(afterPreserveRunning.endedAt).toBeNull();
+
+        yield* store.markEnded("c1", "2026-01-02T00:00:00.000Z");
+        const afterFallbackEnded = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "fallback",
+        });
+        expect(afterFallbackEnded.taskId).toBe("task-2");
+        expect(afterFallbackEnded.endedAt).toBe("2026-01-02T00:00:00.000Z");
+
+        const afterPreserveEnded = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "boot",
+          preserveExistingTask: true,
+        });
+        expect(afterPreserveEnded.taskId).toBe("task-2");
+        expect(afterPreserveEnded.endedAt).toBe("2026-01-02T00:00:00.000Z");
+
+        yield* store.upsertMember({ ...base, taskId: "task-3", source: "follower" });
+        expect(
+          yield* store.markEnded("c1", "2026-01-03T00:00:00.000Z", { expectedTaskId: "task-2" }),
+        ).toBe(false);
+        expect((yield* store.getMember("c1"))?.endedAt).toBeNull();
+        expect(
+          yield* store.markEnded("c1", "2026-01-03T00:00:00.000Z", { expectedTaskId: "task-3" }),
+        ).toBe(true);
+        expect((yield* store.getMember("c1"))?.endedAt).toBe("2026-01-03T00:00:00.000Z");
+      }),
+    ),
+);

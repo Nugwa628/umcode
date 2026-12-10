@@ -1610,3 +1610,37 @@ it.effect("does not apply the launch gate to a recorded replay of the same reque
     expect(again.result.taskId).toBe("task-1");
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect(
+  "does not regress a newer task_id or reopen ended_at when a delegate finalizer finishes late",
+  () => {
+    const fake = world();
+    return Effect.gen(function* () {
+      yield* allowRoleless;
+      const store = yield* OrchStore;
+      const childId = childOf("late-finalizer");
+      yield* forkDelegate(
+        scopeOf("root"),
+        input({ clientRequestId: "late-finalizer" as never }),
+        () =>
+          Effect.gen(function* () {
+            yield* store.upsertMember({
+              threadId: childId,
+              rootThreadId: "root",
+              parentThreadId: "root",
+              depth: 1,
+              kind: "subagent",
+              taskId: "task-2",
+              source: "follower",
+            });
+            yield* store.markEnded(childId, "2026-01-02T00:00:00.000Z");
+            return resultOf("task-1", childId);
+          }).pipe(Effect.orDie),
+      );
+      expect(yield* store.getMember(childId)).toMatchObject({
+        taskId: "task-2",
+        endedAt: "2026-01-02T00:00:00.000Z",
+      });
+    }).pipe(Effect.provide(env(fake)));
+  },
+);

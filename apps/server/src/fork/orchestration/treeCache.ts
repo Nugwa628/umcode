@@ -213,6 +213,7 @@ export interface NodeShellFacts {
   readonly model: string | null;
   readonly status: string;
   readonly activityRunStatus: string | null;
+  readonly activityRunStartedAtMs: number | null;
   readonly activeRunId: string | null;
   readonly updatedAtMs: number;
   readonly blockedOnThreadWait: boolean;
@@ -263,6 +264,10 @@ export const shellFactsOf = (shell: OrchestrationV2ThreadShell): NodeShellFacts 
     model: shell.modelSelection.model ?? null,
     status: shell.status,
     activityRunStatus: shell.activityRunStatus ?? null,
+    activityRunStartedAtMs:
+      shell.activityRunStartedAt != null
+        ? DateTime.toEpochMillis(shell.activityRunStartedAt)
+        : null,
     activeRunId: shell.activeRunId,
     updatedAtMs: DateTime.toEpochMillis(shell.updatedAt),
     blockedOnThreadWait: shell.blockedOnThreadWait === true,

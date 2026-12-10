@@ -1,4 +1,5 @@
 import { NodeId, ThreadId } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -61,6 +62,7 @@ const TERMINAL_STATUS: ReadonlySet<NodeStatus> = new Set([
   "cancelled",
   "interrupted",
 ]);
+const ACTIVE_RUN_STATUS: ReadonlySet<NodeStatus> = new Set(["starting", "working", "waiting"]);
 
 export type TreeFocus = "all" | "leads" | "subtree";
 
@@ -92,9 +94,21 @@ export const isDescendantOf = Effect.fn("OrchTree.isDescendantOf")(function* (
 export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeRequest) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
+  const liveRunThreads: ReadonlySet<string> =
+    typeof threads.listLiveRunThreadIds === "function"
+      ? new Set(
+          yield* Effect.suspend(() => threads.listLiveRunThreadIds()).pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              () => Effect.succeed([] as ReadonlyArray<ThreadId>),
+            ),
+          ),
+        )
+      : new Set();
   const members = yield* store.membersOfRoot(request.rootThreadId, {
     limit: MEMBER_READ_LIMIT,
     liveFirst: true,
+    ...(liveRunThreads.size > 0 ? { extraLiveThreadIds: [...liveRunThreads] } : {}),
   });
   const byThread = new Map(members.map((row) => [row.threadId, row] as const));
   const children = new Map<string, Array<string>>();
@@ -138,6 +152,7 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
         scopeThreadId: request.scopeThreadId,
         byThread,
         questioned: new Set([...asked.keys(), ...toAnswer.keys()]),
+        liveRunThreads,
       })
     : wanted;
   const owners = new Map<string, Set<string>>();
@@ -285,8 +300,9 @@ const pickWithinLimit = Effect.fn("OrchTree.pick")(function* (input: {
   readonly scopeThreadId: string;
   readonly byThread: ReadonlyMap<string, MemberRow>;
   readonly questioned: ReadonlySet<string>;
+  readonly liveRunThreads: ReadonlySet<string>;
 }) {
-  const { store, wanted, scopeThreadId, byThread, questioned } = input;
+  const { store, wanted, scopeThreadId, byThread, questioned, liveRunThreads } = input;
   const inScope = new Set(wanted);
   const flagged = new Set((yield* store.todos.openFlags(wanted)).map((flag) => flag.threadId));
   const chosen = new Set<string>();
@@ -303,7 +319,9 @@ const pickWithinLimit = Effect.fn("OrchTree.pick")(function* (input: {
     for (const link of chain) chosen.add(link);
   };
   take(scopeThreadId);
-  for (const id of wanted) if (byThread.get(id)?.endedAt === null) take(id);
+  for (const id of wanted) {
+    if (byThread.get(id)?.endedAt === null || liveRunThreads.has(id)) take(id);
+  }
   for (const id of wanted) if (questioned.has(id) || flagged.has(id)) take(id);
   for (const id of wanted) take(id);
   return wanted.filter((id) => chosen.has(id));
@@ -382,25 +400,49 @@ const readTaskStatuses = Effect.fn("OrchTree.taskStatuses")(function* (
   return statuses;
 });
 
+const parseIsoMs = (iso: string | null | undefined): number | null => {
+  if (iso == null) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+};
+
 const resolveNodeStatus = (input: {
   readonly taskStatus: string | undefined;
   readonly ended: boolean;
+  readonly endedAtMs: number | null;
   readonly facts: NodeShellFacts;
   readonly openQuestion: QuestionRow | null;
 }): NodeStatus => {
-  const { taskStatus, ended, facts, openQuestion } = input;
+  const { taskStatus, ended, endedAtMs, facts, openQuestion } = input;
+  const liveRun =
+    facts.activityRunStatus !== null
+      ? RUN_STATUS[facts.activityRunStatus]
+      : facts.activeRunId !== null
+        ? RUN_STATUS[facts.status]
+        : undefined;
+  const liveRunActive = liveRun !== undefined && ACTIVE_RUN_STATUS.has(liveRun);
   const settled: NodeStatus =
     taskStatus !== undefined
       ? (TASK_STATUS[taskStatus] ?? "idle")
       : ended
         ? (RUN_STATUS[facts.status] ?? "completed")
         : (RUN_STATUS[facts.activityRunStatus ?? facts.status] ?? "idle");
-  const waitingOnParent = openQuestion?.blocking === true && TERMINAL_STATUS.has(settled);
-  return facts.pendingRequestKind !== null && !ended
+  const newerRound =
+    ended &&
+    facts.activityRunStartedAtMs !== null &&
+    endedAtMs !== null &&
+    facts.activityRunStartedAtMs >= endedAtMs;
+  const liveRunOverrides =
+    liveRunActive &&
+    (settled === "completed" || settled === "idle" || (TERMINAL_STATUS.has(settled) && newerRound));
+  const effective: NodeStatus = liveRunOverrides ? liveRun : settled;
+  const waitingOnParent = openQuestion?.blocking === true && TERMINAL_STATUS.has(effective);
+  return facts.pendingRequestKind !== null &&
+    ((!ended && !TERMINAL_STATUS.has(settled)) || liveRunOverrides)
     ? "input"
     : waitingOnParent
       ? "waiting"
-      : settled;
+      : effective;
 };
 
 const nodeOf = (
@@ -417,6 +459,7 @@ const nodeOf = (
   const status = resolveNodeStatus({
     taskStatus: row?.taskId == null ? undefined : taskStatuses.get(row.taskId),
     ended: row?.endedAt != null,
+    endedAtMs: parseIsoMs(row?.endedAt),
     facts,
     openQuestion,
   });

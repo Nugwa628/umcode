@@ -146,6 +146,10 @@ const toMemberUpsert = (
     readonly origin: WorkerOrigin | null;
   },
   source: MemberSource,
+  options?: {
+    readonly preserveExistingTask?: boolean | undefined;
+    readonly expectedTaskId?: string | null | undefined;
+  },
 ): MemberUpsert => ({
   threadId: node.threadId,
   rootThreadId: node.rootThreadId,
@@ -155,6 +159,8 @@ const toMemberUpsert = (
   taskId: node.taskId,
   childRunId: node.childRunId,
   source,
+  ...(options?.preserveExistingTask === true ? { preserveExistingTask: true } : {}),
+  ...(options?.expectedTaskId !== undefined ? { expectedTaskId: options.expectedTaskId } : {}),
   ...(node.kind === "script_worker" && node.origin !== null
     ? {
         scriptRunId: node.origin.scriptRunId,
@@ -361,12 +367,30 @@ export const resolveMembership = Effect.fn("OrchMembership.resolve")(function* (
         roleSlug: null,
       });
       for (const upsert of upserts) {
-        yield* store.upsertMember(toMemberUpsert(upsert, "fallback"));
-        const stored = yield* store.getMember(upsert.threadId);
+        const existing = yield* store.getMember(upsert.threadId);
+        const stored =
+          existing !== null &&
+          existing.rootThreadId === upsert.rootThreadId &&
+          existing.parentThreadId === upsert.parentThreadId &&
+          existing.depth >= upsert.depth &&
+          (existing.taskId !== null || upsert.taskId === null) &&
+          (existing.childRunId !== null || upsert.childRunId === null)
+            ? existing
+            : yield* store.upsertMember(toMemberUpsert(upsert, "fallback"));
         const role =
-          stored?.roleSlug ??
+          stored.roleSlug ??
           (upsert.kind === "subagent" ? yield* adoptReservedRole(upsert.threadId) : null);
-        setMemberRole(upsert.threadId, role);
+        if (stored.depth !== upsert.depth) {
+          putMember(upsert.threadId, {
+            rootThreadId: stored.rootThreadId,
+            depth: stored.depth,
+            kind: stored.kind,
+            parentThreadId: stored.parentThreadId,
+            roleSlug: role,
+          });
+        } else {
+          setMemberRole(upsert.threadId, role);
+        }
       }
       const found = membershipOf(threadId);
       const row = yield* store.getMember(threadId);
@@ -414,6 +438,7 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
   readonly childRunId: string | null;
   readonly origin: WorkerOrigin | null;
   readonly source: MemberSource;
+  readonly preserveExistingTask?: boolean | undefined;
   readonly defer: (effect: Deferred) => void;
 }) {
   const store = yield* OrchStore;
@@ -432,6 +457,7 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
         origin: input.origin,
       },
       input.source,
+      input.preserveExistingTask === true ? { preserveExistingTask: true } : undefined,
     ),
   );
   const roleSlug =
@@ -1039,6 +1065,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         childRunId: null,
         origin: null,
         source: "follower",
+        preserveExistingTask: true,
         defer,
       });
       yield* bindReservationFor({
@@ -1341,6 +1368,14 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
       if (shell === null || shell.deletedAt !== null) continue;
       const facts = shellFacts(shell);
       if (facts.relationship !== "subagent") continue;
+      const latest = latestOf.get(child);
+      const existing = yield* store.getMember(child);
+      const canAdvance =
+        latest !== undefined &&
+        (existing === null ||
+          existing.taskId === null ||
+          existing.taskId === latest.id ||
+          (yield* isNewerTask(latest, existing.taskId)));
       yield* store.upsertMember(
         toMemberUpsert(
           {
@@ -1349,14 +1384,21 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
             parentThreadId: next.id,
             depth: next.depth + 1,
             kind: "subagent",
-            taskId: latestOf.get(child)?.id ?? facts.nodeId,
+            taskId: latest?.id ?? facts.nodeId,
             childRunId: null,
             origin: null,
           },
           source,
+          canAdvance
+            ? { expectedTaskId: existing?.taskId ?? null }
+            : { preserveExistingTask: true },
         ),
       );
-      if (TERMINAL.has(latestOf.get(child)?.status ?? "") && (yield* store.markEnded(child, at))) {
+      if (
+        latest !== undefined &&
+        TERMINAL.has(latest.status) &&
+        (yield* store.markEnded(child, at, { expectedTaskId: latest.id }))
+      ) {
         endedAny = true;
       }
       queue.push({ id: child, depth: next.depth + 1 });

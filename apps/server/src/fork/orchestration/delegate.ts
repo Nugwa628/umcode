@@ -169,6 +169,7 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
         kind: "subagent",
         taskId: result.taskId,
         source: "delegate",
+        preserveExistingTask: true,
         reservationId: row.id,
         roleSlug: input.roleSlug,
         roleSource: input.roleSource,

@@ -1870,6 +1870,46 @@ it.effect("SQL queue readiness skips held runs without bypassing active work", (
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect(
+  "listLiveRunThreadIds excludes held queued runs while keeping active and unheld runs",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const heldThread = yield* addRolledBackRecoveryCandidate("live-runs-held");
+      const unheldThread = yield* addRolledBackRecoveryCandidate("live-runs-unheld");
+      const waitingThread = yield* addRolledBackRecoveryCandidate("live-runs-waiting");
+      const now = yield* DateTime.now;
+      const heldRun = (yield* store.getThreadProjection(heldThread)).runs[0]!;
+      const unheldRun = (yield* store.getThreadProjection(unheldThread)).runs[0]!;
+      const waitingRun = (yield* store.getThreadProjection(waitingThread)).runs[0]!;
+      yield* store.apply({
+        id: EventId.make("live-runs:held"),
+        type: "run.updated",
+        threadId: heldThread,
+        occurredAt: now,
+        payload: { ...heldRun, status: "queued", queueHeld: true },
+      });
+      yield* store.apply({
+        id: EventId.make("live-runs:unheld"),
+        type: "run.updated",
+        threadId: unheldThread,
+        occurredAt: now,
+        payload: { ...unheldRun, status: "queued", queueHeld: false },
+      });
+      yield* store.apply({
+        id: EventId.make("live-runs:waiting"),
+        type: "run.updated",
+        threadId: waitingThread,
+        occurredAt: now,
+        payload: { ...waitingRun, status: "waiting" },
+      });
+      const liveIds = new Set(yield* store.listLiveRunThreadIds());
+      assert.isFalse(liveIds.has(heldThread));
+      assert.isTrue(liveIds.has(unheldThread));
+      assert.isTrue(liveIds.has(waitingThread));
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

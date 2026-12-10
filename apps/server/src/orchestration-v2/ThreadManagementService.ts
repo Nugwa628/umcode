@@ -490,6 +490,7 @@ export interface ThreadManagementServiceShape {
   readonly getThreadShell: Orchestrator.OrchestratorV2["Service"]["getThreadShell"];
   readonly getThreadShells: Orchestrator.OrchestratorV2["Service"]["getThreadShells"];
   readonly listAppOwnedChildThreadIds: Orchestrator.OrchestratorV2["Service"]["listAppOwnedChildThreadIds"];
+  readonly listLiveRunThreadIds: Orchestrator.OrchestratorV2["Service"]["listLiveRunThreadIds"];
   readonly getThreadLinkMetadata: Orchestrator.OrchestratorV2["Service"]["getThreadLinkMetadata"];
   readonly getThreadTitles: Orchestrator.OrchestratorV2["Service"]["getThreadTitles"];
   /** Omit `projectId` to list every project's threads. Side chats are never listed. */
@@ -2029,6 +2030,7 @@ const make = Effect.gen(function* () {
         );
       },
     ),
+    listLiveRunThreadIds: orchestrator.listLiveRunThreadIds,
     getThreadTitles: orchestrator.getThreadTitles,
     getThreadLinkMetadata: orchestrator.getThreadLinkMetadata,
     listProjectThreads,

@@ -172,6 +172,8 @@ export interface MemberUpsert {
   readonly routeJson?: string | null | undefined;
   readonly reviewSubject?: string | null | undefined;
   readonly source: MemberSource;
+  readonly preserveExistingTask?: boolean | undefined;
+  readonly expectedTaskId?: string | null | undefined;
 }
 
 export interface ReservationRow {
@@ -504,6 +506,7 @@ export class OrchStore extends Context.Service<
         readonly limit?: number;
         /** With a limit: live members and their ancestors are read before any history. */
         readonly liveFirst?: boolean;
+        readonly extraLiveThreadIds?: ReadonlyArray<string> | undefined;
       },
     ) => StoreResult<ReadonlyArray<MemberRow>>;
     /** Every undeleted member of an enabled root, ended ones included: the membership cache is built from it. */
@@ -514,7 +517,11 @@ export class OrchStore extends Context.Service<
     readonly membersByParent: (parentThreadId: string) => StoreResult<ReadonlyArray<MemberRow>>;
     readonly memberByTask: (taskId: string) => StoreResult<MemberRow | null>;
     readonly memberByChildRun: (childRunId: string) => StoreResult<MemberRow | null>;
-    readonly markEnded: (threadId: string, at: string) => StoreResult<boolean>;
+    readonly markEnded: (
+      threadId: string,
+      at: string,
+      options?: { readonly expectedTaskId?: string | null | undefined },
+    ) => StoreResult<boolean>;
     readonly softDeleteMember: (threadId: string, at: string) => StoreResult<MemberRow | null>;
     readonly setMemberIdentity: (
       threadId: string,
@@ -2000,6 +2007,10 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       "Could not write the member.",
       Effect.gen(function* () {
         const at = yield* now;
+        const preserveTask =
+          input.source === "fallback" || input.preserveExistingTask === true ? 1 : 0;
+        const checkExpectedTask = input.expectedTaskId !== undefined ? 1 : 0;
+        const expectedTask = input.expectedTaskId ?? null;
         yield* sql`INSERT INTO fork_orch_members (
             thread_id, root_thread_id, parent_thread_id, depth, kind, task_id, script_run_id, call_name,
             attempt, child_run_id, reservation_id, role_slug, role_source, route_json, review_subject, source, created_at
@@ -2013,9 +2024,14 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
             root_thread_id = excluded.root_thread_id,
             parent_thread_id = excluded.parent_thread_id,
             depth = MAX(fork_orch_members.depth, excluded.depth),
-            ended_at = CASE WHEN excluded.task_id IS NOT NULL AND excluded.task_id IS NOT fork_orch_members.task_id
+            ended_at = CASE WHEN ${preserveTask} = 0
+              AND (${checkExpectedTask} = 0 OR fork_orch_members.task_id IS ${expectedTask})
+              AND excluded.task_id IS NOT NULL AND excluded.task_id IS NOT fork_orch_members.task_id
               THEN NULL ELSE fork_orch_members.ended_at END,
-            task_id = COALESCE(excluded.task_id, fork_orch_members.task_id),
+            task_id = CASE WHEN ${preserveTask} = 0
+              AND (${checkExpectedTask} = 0 OR fork_orch_members.task_id IS ${expectedTask})
+              THEN COALESCE(excluded.task_id, fork_orch_members.task_id)
+              ELSE COALESCE(fork_orch_members.task_id, excluded.task_id) END,
             review_subject = COALESCE(fork_orch_members.review_subject, excluded.review_subject),
             role_source = CASE WHEN fork_orch_members.role_slug IS NULL
               THEN excluded.role_source ELSE fork_orch_members.role_source END,
@@ -2031,13 +2047,23 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   const getMember: OrchStore["Service"]["getMember"] = (threadId) =>
     query("Could not read the member.", readMember(threadId));
 
-  const membersOfRoot: OrchStore["Service"]["membersOfRoot"] = (rootThreadId, options) =>
-    query(
+  const membersOfRoot: OrchStore["Service"]["membersOfRoot"] = (rootThreadId, options) => {
+    const extraLiveJson = JSON.stringify(
+      options?.liveFirst === true && (options.extraLiveThreadIds?.length ?? 0) > 0
+        ? [...new Set(options.extraLiveThreadIds)]
+        : [],
+    );
+    return query(
       "Could not list members.",
       (options?.liveFirst === true
         ? sql<MemberDb>`WITH RECURSIVE keep(thread_id, parent_thread_id) AS (
             SELECT thread_id, parent_thread_id FROM fork_orch_members
-              WHERE root_thread_id = ${rootThreadId} AND ended_at IS NULL AND deleted_at IS NULL
+              WHERE root_thread_id = ${rootThreadId}
+                AND deleted_at IS NULL
+                AND (
+                  ended_at IS NULL
+                  OR thread_id IN (SELECT value FROM json_each(${extraLiveJson}))
+                )
             UNION
             SELECT p.thread_id, p.parent_thread_id FROM fork_orch_members p
               JOIN keep k ON p.thread_id = k.parent_thread_id
@@ -2055,6 +2081,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           LIMIT ${options?.limit ?? 10_000}`
       ).pipe(Effect.map((rows) => rows.map(toMember))),
     );
+  };
 
   const membersOfEnabledRoots: OrchStore["Service"]["membersOfEnabledRoots"] = () =>
     query(
@@ -2118,15 +2145,21 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       ),
     );
 
-  const markEnded: OrchStore["Service"]["markEnded"] = (threadId, at) =>
+  const markEnded: OrchStore["Service"]["markEnded"] = (threadId, at, options) =>
     query(
       "Could not mark the member ended.",
-      sql<{
-        readonly thread_id: string;
-      }>`UPDATE fork_orch_members SET ended_at = ${at}
-        WHERE thread_id = ${threadId} AND ended_at IS NULL RETURNING thread_id`.pipe(
-        Effect.map((rows) => rows.length > 0),
-      ),
+      (options?.expectedTaskId !== undefined
+        ? sql<{
+            readonly thread_id: string;
+          }>`UPDATE fork_orch_members SET ended_at = ${at}
+            WHERE thread_id = ${threadId} AND ended_at IS NULL
+              AND task_id IS ${options.expectedTaskId}
+            RETURNING thread_id`
+        : sql<{
+            readonly thread_id: string;
+          }>`UPDATE fork_orch_members SET ended_at = ${at}
+            WHERE thread_id = ${threadId} AND ended_at IS NULL RETURNING thread_id`
+      ).pipe(Effect.map((rows) => rows.length > 0)),
     );
 
   const softDeleteMember: OrchStore["Service"]["softDeleteMember"] = (threadId, at) =>
