@@ -4050,3 +4050,110 @@ it.effect(
       expect(afterAbortSnap).toEqual(beforeAbortSnap);
     }).pipe(Effect.provide(layerMemory)),
 );
+
+it.effect(
+  "shares one exclusive-resource namespace between ad-hoc reservations and plan nodes per tree",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const reserveInput = (key: string, rootThreadId: string, exclusiveResource: string) => ({
+        id: `res-${key}`,
+        rootThreadId,
+        parentThreadId: rootThreadId,
+        kind: "local_delegate" as const,
+        requestKey: key,
+        requestNamespace: "ns",
+        clientRequestId: key,
+        exclusiveResource,
+      });
+      yield* store.putMode("root-ns", { enabled: true, source: "owner" }, null);
+      yield* store.putMode("root-ns-other", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_ns",
+        rootThreadId: "root-ns",
+        title: "Shared namespace",
+        createdBy: "root-ns",
+        nodes: [
+          { nodeId: "cargo", title: "Cargo", kind: "build", exclusiveResource: "cargo-build" },
+          { nodeId: "gpu", title: "GPU", kind: "build", exclusiveResource: "gpu-0" },
+          { nodeId: "cargo-2", title: "Cargo 2", kind: "build", exclusiveResource: "cargo-build" },
+        ],
+      });
+
+      yield* store.reserve(reserveInput("adhoc", "root-ns", "cargo-build"), null);
+      yield* store.reserve(reserveInput("other-tree", "root-ns-other", "gpu-0"), null);
+      expect(yield* store.plans.claimNode("plan_ns", "cargo", claimInput("la_ns_1"))).toBeNull();
+      expect((yield* store.plans.getNode("plan_ns", "cargo"))?.status).toBe("pending");
+      expect(
+        (yield* store.plans.claimNode(
+          "plan_ns",
+          "gpu",
+          claimInput("la_ns_gpu", { threadId: "t-gpu" }),
+        ))?.status,
+      ).toBe("running");
+
+      yield* store.releaseReservation("res-adhoc", "terminal");
+      expect(
+        (yield* store.plans.claimNode(
+          "plan_ns",
+          "cargo",
+          claimInput("la_ns_2", { threadId: "t-cargo" }),
+        ))?.status,
+      ).toBe("running");
+
+      expect(yield* store.reserve(reserveInput("blocked", "root-ns", "cargo-build"), null)).toEqual(
+        {
+          resourceHeld: { kind: "node", nodeId: "cargo", threadId: "t-cargo" },
+        },
+      );
+      expect(
+        yield* store.reserve(
+          reserveInput("other-tree-cargo", "root-ns-other", "cargo-build"),
+          null,
+        ),
+      ).toMatchObject({ created: true });
+      expect(yield* store.reserve(reserveInput("db", "root-ns", "db.main"), null)).toMatchObject({
+        created: true,
+      });
+
+      yield* store.plans.transitionNodeStatus("plan_ns", "cargo", {
+        status: "done",
+        doneVia: "report",
+      });
+      expect(
+        yield* store.reserve(reserveInput("blocked", "root-ns", "cargo-build"), null),
+      ).toMatchObject({ created: true, row: { exclusiveResource: "cargo-build" } });
+      yield* store.releaseReservation("res-blocked", "terminal");
+
+      yield* store.plans.claimNode(
+        "plan_ns",
+        "cargo-2",
+        claimInput("la_ns_3", { threadId: "t-2" }),
+      );
+      expect(
+        yield* store.reserve(reserveInput("after-fail", "root-ns", "cargo-build"), null),
+      ).toEqual({
+        resourceHeld: { kind: "node", nodeId: "cargo-2", threadId: "t-2" },
+      });
+      yield* store.plans.transitionNodeStatus("plan_ns", "cargo-2", { status: "failed" });
+      expect(
+        yield* store.reserve(reserveInput("after-fail", "root-ns", "cargo-build"), null),
+      ).toMatchObject({ created: true });
+      yield* store.releaseReservation("res-after-fail", "terminal");
+
+      yield* store.plans.claimNode(
+        "plan_ns",
+        "cargo-2",
+        claimInput("la_ns_4", { threadId: "t-2", allowFromFailed: true }),
+      );
+      expect(
+        yield* store.reserve(reserveInput("after-reset", "root-ns", "cargo-build"), null),
+      ).toEqual({
+        resourceHeld: { kind: "node", nodeId: "cargo-2", threadId: "t-2" },
+      });
+      yield* store.plans.transitionNodeToPending("plan_ns", "cargo-2");
+      expect(
+        yield* store.reserve(reserveInput("after-reset", "root-ns", "cargo-build"), null),
+      ).toMatchObject({ created: true });
+    }).pipe(Effect.provide(layerMemory)),
+);

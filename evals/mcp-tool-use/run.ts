@@ -60,9 +60,11 @@ import {
   rolesNote,
 } from "../../apps/server/src/fork/orchestration/instructions.ts";
 import {
+  DEFAULT_ROLE_GUIDELINES,
   ROLE_CATALOG,
   ROLE_HINTS,
 } from "../../apps/server/src/fork/orchestration/roles/catalog.ts";
+import { renderRoleGuidelines } from "../../apps/server/src/fork/orchestration/roles/guidelines.ts";
 import { visibleTo } from "../../apps/server/src/fork/orchestration/roles/parts.ts";
 import { makeSideChatContext } from "../../apps/server/src/orchestration-v2/ContextHandoffService.ts";
 import { withInlineContext } from "../../apps/server/src/orchestration-v2/ContextHandoffDelivery.ts";
@@ -373,6 +375,8 @@ export const McpToolUseCase = Schema.Struct({
      * sends its roles note. `fanout` is a lead whose role owns the `mechanical-implementer` part.
      */
     tree: Schema.optional(Schema.Literals(TREE_MODES)),
+    /** Prepends the checked-out shipped role guidelines block for the tree caller role, as delegate.ts does. */
+    roleGuidelines: Schema.optional(Schema.Boolean),
     /** The Linked environments beta is on, so T3 lists its link tools. */
     linkedEnvironments: Schema.optional(Schema.Boolean),
     /** false: the project is on no forge T3 reads, so T3 hides its forge tools. */
@@ -566,6 +570,27 @@ const treeRolesNote = (tree: TreeMode) =>
       available: true,
     })),
   )}</external_${ROLES_NOTE_KEY}>`;
+/** The shipped global role guidelines block T3 prepends to a tree member's task from this checkout. */
+const treeRoleGuidelines = (tree: TreeMode): string | undefined => {
+  const slug = TREE_CALLER_ROLE[tree];
+  if (slug === null) return undefined;
+  const entry = ROLE_CATALOG.find((role) => role.slug === slug);
+  if (entry === undefined) return undefined;
+  const rows = Object.entries(DEFAULT_ROLE_GUIDELINES).map(([key, text]) => ({
+    layer: "global" as const,
+    rootThreadId: "",
+    slug: key,
+    text,
+    revision: 1,
+    updatedAt: "2026-12-01T00:00:00.000Z",
+  }));
+  const rendered = renderRoleGuidelines({
+    role: { slug: entry.slug, base: entry.base },
+    rows,
+    repo: [],
+  });
+  return rendered.text === "" ? undefined : rendered.text;
+};
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
 const t3InputDecoders = new Map(
   t3SourceTools.map((tool) => [
@@ -1335,10 +1360,13 @@ export const buildMessages = (sample: Sample) => {
     testCase.promptContext === undefined
       ? testCase.prompt
       : projectComposerContextForProvider({ text: testCase.prompt, ...testCase.promptContext });
-  const prompt =
+  const basePrompt =
     sideChatContext === undefined ? userText : withInlineContext(sideChatContext, userText);
+  const { tree, roleGuidelines } = testCase.setup;
+  const guidelines =
+    tree !== undefined && roleGuidelines === true ? treeRoleGuidelines(tree) : undefined;
+  const prompt = guidelines === undefined ? basePrompt : `${guidelines}\n\n${basePrompt}`;
   const childPrompt = () => taskPrompt({ task: prompt, role: delegateRole });
-  const { tree } = testCase.setup;
   if (tree !== undefined) push("user", text(treeRolesNote(tree)));
   if (testCase.prompt !== "")
     push("user", text(role === "delegated-child" ? childPrompt() : prompt));

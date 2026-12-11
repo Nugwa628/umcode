@@ -101,7 +101,6 @@ export const agentPolicyOf = (threadId: string): AgentPolicy | null => {
     maxDepth: mode.maxDepth,
     scriptsForLeads: mode.scriptsForLeads,
     nativeTodos: kind === "worker",
-    planReviewer: kind === "worker" && member.roleSlug === "spec-reviewer",
     workerPart,
   });
 };

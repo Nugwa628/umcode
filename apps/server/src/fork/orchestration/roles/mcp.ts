@@ -24,7 +24,7 @@ import { delegateRouted } from "../delegate.ts";
 import { requireMember } from "../gate.ts";
 import { MEMBER_TASK_LIMIT } from "../instructions.ts";
 import { launchPlanNode, type PlanError } from "../plan.ts";
-import { PlanId, PlanNodeId, PlanThreadId } from "../planWire.ts";
+import { PlanExclusiveResource, PlanId, PlanNodeId, PlanThreadId } from "../planWire.ts";
 import {
   normalizeReason,
   normalizeSubject,
@@ -155,6 +155,12 @@ const OrchDelegateInput = Schema.Struct({
   reason: Schema.optional(
     Schema.String.check(Schema.isMaxLength(REASON_MAX)).annotate({
       description: "Why a second reviewer is wanted; required with freshReview.",
+    }),
+  ),
+  exclusiveResource: Schema.optional(
+    PlanExclusiveResource.annotate({
+      description:
+        'Ad-hoc only (cannot combine with planNodeId): at most one live delegate or running plan node in this tree may hold this resource at a time (e.g. "cargo-build").',
     }),
   ),
   reviewerThreadId: Schema.optional(
@@ -301,7 +307,7 @@ const OrchRolesTool = Tool.make("t3_orch_roles", {
 
 const OrchDelegateTool = Tool.make("t3_orch_delegate", {
   description:
-    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`. Role guidelines are attached to the task for you; don't restate them. `planNodeId` launches a ready plan node in the plan's workspace (own worktree, or the shared checkout) with its brief. A node with exclusiveResource waits while another running node of the plan holds the same resource.",
+    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`. Role guidelines are attached to the task for you; don't restate them. `planNodeId` launches a ready plan node in the plan's workspace (own worktree, or the shared checkout) with its brief. A node with exclusiveResource waits while another running node of the plan holds the same resource. An ad-hoc delegate may pass exclusiveResource too, in the same resource namespace as plan nodes.",
   parameters: OrchDelegateInput,
   success: OrchDelegateResult,
   failure: OrchestratorMcpFailure,
@@ -524,8 +530,16 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
     freshReview,
     reason: rawReason,
     reviewerThreadId,
+    exclusiveResource,
     ...rest
   } = input;
+  if (exclusiveResource !== undefined && planNodeId !== undefined) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message:
+        "exclusiveResource cannot be combined with planNodeId; declare exclusiveResource on the plan node instead.",
+    });
+  }
   if (reviewerThreadId !== undefined) {
     if (planNodeId === undefined) {
       return yield* new OrchestratorMcpFailure({
@@ -639,7 +653,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
     scope,
     { ...rest, ...(upstreamRole === undefined ? {} : { role: upstreamRole }) },
     (next) => service.delegateTask(scope, next),
-    { roleSlug: role.slug, excludeModels, review: reviewOf(subject, false) },
+    { roleSlug: role.slug, excludeModels, review: reviewOf(subject, false), exclusiveResource },
   );
   return formatDelegated(delegated);
 }, Effect.mapError(asFailure));

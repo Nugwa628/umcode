@@ -44,6 +44,7 @@ import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskServ
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
+import { resourceHeldText } from "../admission.ts";
 import { delegateRouted, failoverClientRequestId } from "../delegate.ts";
 import { applyMode } from "../membership.ts";
 import { initPlan, resetPlanRuntimeForTests } from "../plan.ts";
@@ -750,6 +751,7 @@ const PART_ROOT = "thread:part-root";
 const PART_LEAD = "thread:part-lead";
 const PART_LEAD_DEEP = "thread:part-lead-deep";
 const PART_FANOUT = "thread:part-fanout";
+const PART_FANOUT_SHARD = "thread:part-fanout-shard";
 const WORKER_SLUG = "mechanical-implementer";
 
 const partSubagentOf = (parent: string) =>
@@ -773,7 +775,8 @@ const partThreadsLayer = Layer.effect(
       .working(PART_ROOT)
       .working(PART_LEAD, partSubagentOf(PART_ROOT))
       .working(PART_LEAD_DEEP, partSubagentOf(PART_LEAD))
-      .working(PART_FANOUT, partSubagentOf(PART_ROOT)).layer,
+      .working(PART_FANOUT, partSubagentOf(PART_ROOT))
+      .working(PART_FANOUT_SHARD, partSubagentOf(PART_FANOUT)).layer,
   ),
 );
 
@@ -830,6 +833,10 @@ const partSetup = Effect.gen(function* () {
     roleSource: "orch_delegate",
   });
   yield* member(PART_FANOUT, PART_ROOT, PART_ROOT, {
+    roleSlug: "fanout-orchestrator",
+    roleSource: "orch_delegate",
+  });
+  yield* member(PART_FANOUT_SHARD, PART_FANOUT, PART_ROOT, {
     roleSlug: "fanout-orchestrator",
     roleSource: "orch_delegate",
   });
@@ -918,10 +925,25 @@ describe("fan-out worker parts through the orchestration handlers", () => {
     }).pipe(Effect.provide(partLayer)),
   );
 
-  it.effect("refuses a fan-out launching another fan-out and names its worker part", () =>
+  it.effect("lets a depth-1 fan-out launch a depth-2 fan-out shard", () =>
     Effect.gen(function* () {
       yield* partSetup;
-      expect(yield* delegatePart(PART_FANOUT, "fanout-orchestrator")).toContain(
+      const last = yield* callPartTool("t3_orch_delegate", PART_FANOUT, {
+        role: "fanout-orchestrator",
+        task: "Shard the sweep.",
+      });
+      expect(last.isFailure, JSON.stringify(last.result)).toBe(false);
+      expect(last.result).toMatchObject({
+        taskId: "node:part-task",
+        route: { roleSlug: "fanout-orchestrator" },
+      });
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("refuses a depth-2 fan-out launching another fan-out and names its worker part", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      expect(yield* delegatePart(PART_FANOUT_SHARD, "fanout-orchestrator")).toContain(
         "You are a fan-out; launch lanes as `mechanical-implementer`, not another fan-out.",
       );
     }).pipe(Effect.provide(partLayer)),
@@ -1016,4 +1038,119 @@ describe("fan-out worker parts through the orchestration handlers", () => {
         ).toContain("at depth 2 of 2 and cannot delegate");
       }).pipe(Effect.provide(partLayer)),
   );
+});
+
+describe("ad-hoc exclusiveResource through t3_orch_delegate", () => {
+  const resourceSchema = () =>
+    Schema.decodeUnknownExit(OrchRolesToolkit.tools.t3_orch_delegate.parametersSchema as never);
+
+  const liveHolds = (resource: string) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      return (yield* store.liveReservations(PART_ROOT)).filter(
+        (row) => row.exclusiveResource === resource,
+      );
+    });
+
+  it.effect("admits one holder at a time, per resource, and again after the holder finishes", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      const store = yield* OrchStore;
+      const hold = { role: "implementer", task: "Build it.", exclusiveResource: "cargo-build" };
+      const first = yield* callPartTool("t3_orch_delegate", PART_LEAD, hold);
+      expect(first.isFailure, JSON.stringify(first.result)).toBe(false);
+      const refused = yield* callPartTool("t3_orch_delegate", PART_LEAD, hold);
+      expect(refused.isFailure).toBe(true);
+      expect((refused.result as OrchestratorMcpFailure).message).toBe(
+        resourceHeldText("cargo-build", { kind: "delegate", threadId: "thread:part-child" }),
+      );
+      expect((refused.result as OrchestratorMcpFailure).message).toContain('"cargo-build"');
+      expect(yield* liveHolds("cargo-build")).toHaveLength(1);
+      for (const extra of [{ exclusiveResource: "gpu" }, {}]) {
+        const other = yield* callPartTool("t3_orch_delegate", PART_LEAD, {
+          role: "implementer",
+          task: "Build something else.",
+          ...extra,
+        });
+        expect(other.isFailure, JSON.stringify(other.result)).toBe(false);
+      }
+      for (const row of yield* liveHolds("cargo-build")) {
+        yield* store.releaseReservation(row.id, "terminal");
+      }
+      const again = yield* callPartTool("t3_orch_delegate", PART_LEAD, hold);
+      expect(again.isFailure, JSON.stringify(again.result)).toBe(false);
+      expect(yield* liveHolds("cargo-build")).toHaveLength(1);
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("refuses exclusiveResource together with planNodeId before touching the plan", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      const message = yield* delegatePart(PART_ROOT, "implementer", {
+        planNodeId: "seam-a",
+        exclusiveResource: "cargo-build",
+      });
+      expect(message).toBe(
+        "exclusiveResource cannot be combined with planNodeId; declare exclusiveResource on the plan node instead.",
+      );
+      expect(yield* liveHolds("cargo-build")).toHaveLength(0);
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it("validates exclusiveResource like a plan node's", () => {
+    const decode = resourceSchema();
+    const base = { role: "implementer", task: "x" };
+    expect(decode({ ...base, exclusiveResource: "cargo-build" })._tag).toBe("Success");
+    expect(decode({ ...base, exclusiveResource: "a.b:c_d-1".replace("_", "-") })._tag).toBe(
+      "Success",
+    );
+    for (const bad of ["Cargo", "cargo build", "", "x".repeat(49), "cargo/build"]) {
+      expect(decode({ ...base, exclusiveResource: bad })._tag, bad).toBe("Failure");
+    }
+  });
+
+  it.effect("re-reserves the resource on the failover attempt without blocking itself", () => {
+    const h = replayHarness();
+    return Effect.gen(function* () {
+      resetRolesSnapshotForTests();
+      resetLiveRolesForTests();
+      yield* saveRole("reviewer", {
+        chain: [
+          { providerInstanceId: "claudeAgent", model: "claude-opus-4" },
+          { providerInstanceId: "antigravity", model: "gemini-3-pro" },
+        ] as never,
+        expectedRevision: 1,
+      });
+      const store = yield* OrchStore;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const heldDuringFirst: Array<unknown> = [];
+      const run = (next: OrchestratorMcpDelegateTaskInput) =>
+        next.target?.providerInstanceId === "claudeAgent"
+          ? store.resourceHolder(parentThreadId, "cargo-build").pipe(
+              Effect.tap((holder) => Effect.sync(() => heldDuringFirst.push(holder))),
+              Effect.orDie,
+              Effect.andThen(
+                Effect.fail(
+                  new OrchestratorMcpFailure({ code: "provider_unavailable", message: "busy" }),
+                ),
+              ),
+            )
+          : service.delegateTask(scope, next);
+      const role = { roleSlug: "reviewer", exclusiveResource: "cargo-build" };
+      const delegated = yield* delegateRouted(scope, request as never, run, role);
+      expect(delegated.result.providerInstanceId).toBe("antigravity");
+      expect(heldDuringFirst).toMatchObject([{ kind: "delegate" }]);
+      const holds = (yield* store.liveReservations(parentThreadId)).filter(
+        (row) => row.exclusiveResource === "cargo-build",
+      );
+      expect(holds).toHaveLength(1);
+      const second = yield* delegateRouted(
+        scope,
+        { task: "Another.", clientRequestId: "second" } as never,
+        run,
+        role,
+      ).pipe(Effect.flip);
+      expect(second.message).toContain('"cargo-build"');
+    }).pipe(Effect.provide(h.layer));
+  });
 });

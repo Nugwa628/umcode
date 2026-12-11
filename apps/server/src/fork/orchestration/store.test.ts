@@ -21,6 +21,7 @@ import {
   GUIDELINES_V18,
   GUIDELINES_V21,
   GUIDELINES_V22,
+  GUIDELINES_V23,
   V17_ROLES,
 } from "./roles/shippedDefaults.ts";
 import { buildPlanView, PLAN_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
@@ -100,7 +101,7 @@ it.effect("migrates a fresh file to version 22 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(22);
+    expect(KNOWN_VERSION).toBe(23);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -363,6 +364,154 @@ it.effect("reserves up to the limit, replays a key and revives a released one", 
         row: { id: "id-a", state: "reserved", releaseReason: null },
       });
     }),
+  ),
+);
+
+it.effect("holds an ad-hoc exclusive resource per tree until its reservation is released", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const gpu = { exclusiveResource: "gpu-0" };
+      const a = yield* store.reserve(reservation("a", gpu), 24);
+      expect(a).toMatchObject({ created: true, row: { exclusiveResource: "gpu-0" } });
+      expect(yield* store.reserve(reservation("a", gpu), 24)).toMatchObject({ created: false });
+      expect(yield* store.reserve(reservation("b", gpu), 24)).toEqual({
+        resourceHeld: { kind: "delegate", threadId: null },
+      });
+      expect(yield* store.getReservation("id-b")).toBeNull();
+      yield* store.bindReservation("id-a", { taskId: "t-a", childThreadId: "child-a" });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toEqual({
+        kind: "delegate",
+        threadId: "child-a",
+      });
+      expect(yield* store.resourceHolder("root", "gpu-0", "id-a")).toBeNull();
+      expect(
+        yield* store.reserve(reservation("c", { exclusiveResource: "db.main" }), 24),
+      ).toMatchObject({ created: true, row: { exclusiveResource: "db.main" } });
+      expect(
+        yield* store.reserve(reservation("d", { ...gpu, rootThreadId: "other-root" }), 24),
+      ).toMatchObject({ created: true });
+      expect(yield* store.reserve(reservation("e"), 24)).toMatchObject({
+        created: true,
+        row: { exclusiveResource: null },
+      });
+      yield* store.releaseByChild({ threadId: "child-a" }, "terminal");
+      expect(yield* store.resourceHolder("root", "gpu-0")).toBeNull();
+      expect(yield* store.reserve(reservation("b", gpu), 24)).toMatchObject({
+        created: true,
+        row: { id: "id-b", exclusiveResource: "gpu-0" },
+      });
+    }),
+  ),
+);
+
+it.effect("revives a released key under the exclusive resource it now asks for", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.reserve(reservation("a", { exclusiveResource: "gpu-0" }), 24);
+      yield* store.releaseReservation("id-a", "refused");
+      yield* store.reserve(reservation("b", { exclusiveResource: "gpu-1" }), 24);
+      expect(
+        yield* store.reserve(reservation("a", { exclusiveResource: "gpu-1" }), 24),
+      ).toMatchObject({ resourceHeld: { kind: "delegate" } });
+      expect(
+        yield* store.reserve(reservation("a", { exclusiveResource: "gpu-0" }), 24),
+      ).toMatchObject({ created: true, row: { id: "id-a", exclusiveResource: "gpu-0" } });
+      yield* store.releaseReservation("id-a", "refused");
+      expect(yield* store.reserve(reservation("a"), 24)).toMatchObject({
+        created: true,
+        row: { exclusiveResource: null },
+      });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toBeNull();
+    }),
+  ),
+);
+
+it.effect("rejects an exclusive resource outside the plan-node pattern", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const bad of ["GPU", "gpu 0", "", "x".repeat(49)]) {
+        const exit = yield* Effect.exit(
+          store.reserve(reservation(`bad-${bad.length}`, { exclusiveResource: bad }), 24),
+        );
+        expect(exit._tag).toBe("Failure");
+      }
+      expect(
+        yield* store.reserve(reservation("ok", { exclusiveResource: "a.b_c:d-9" }), 24),
+      ).toMatchObject({ created: true });
+    }),
+  ),
+);
+
+it.effect("treats a running node of the root's active plan as the resource holder", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_res",
+        rootThreadId: "root",
+        title: "Resource plan",
+        createdBy: "root",
+        nodes: [{ nodeId: "bench", title: "Bench", kind: "lane", exclusiveResource: "gpu-0" }],
+      });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toBeNull();
+      yield* store.plans.claimNode("plan_res", "bench", {
+        launchAttemptId: "la_bench",
+        dispatchCommandId: "cmd-bench",
+        clientRequestAlias: null,
+        claimRootHead: null,
+      });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toEqual({
+        kind: "node",
+        nodeId: "bench",
+        threadId: null,
+      });
+      yield* store.plans.bindNodeExecution("plan_res", "bench", {
+        launchAttemptId: "la_bench",
+        threadId: "bench-thread",
+        taskId: null,
+      });
+      expect(yield* store.reserve(reservation("a", { exclusiveResource: "gpu-0" }), 24)).toEqual({
+        resourceHeld: { kind: "node", nodeId: "bench", threadId: "bench-thread" },
+      });
+      expect(yield* store.resourceHolder("other-root", "gpu-0")).toBeNull();
+      expect(yield* store.resourceHolder("root", "gpu-1")).toBeNull();
+      yield* store.plans.transitionNodeStatus("plan_res", "bench", { status: "failed" });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toBeNull();
+      expect(
+        yield* store.reserve(reservation("a", { exclusiveResource: "gpu-0" }), 24),
+      ).toMatchObject({ created: true });
+    }),
+  ),
+);
+
+it.effect("lets the index admit one live holder per tree resource beneath the reserve check", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO fork_orch_reservations (
+          id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
+          client_request_id, state, exclusive_resource, child_thread_id, created_at, updated_at
+        ) VALUES ('racer', 'root', 'root', 'local_delegate', 'racer', 'ns', 'racer', 'reserved',
+          'gpu-0', 'racer-thread', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`;
+    const exit = yield* Effect.exit(
+      sql`INSERT INTO fork_orch_reservations (
+            id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
+            client_request_id, state, exclusive_resource, created_at, updated_at
+          ) VALUES ('dup', 'root', 'root', 'local_delegate', 'dup', 'ns', 'dup', 'bound',
+            'gpu-0', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    );
+    expect(exit._tag).toBe("Failure");
+    expect(yield* store.reserve(reservation("b", { exclusiveResource: "gpu-0" }), 24)).toEqual({
+      resourceHeld: { kind: "delegate", threadId: "racer-thread" },
+    });
+  }).pipe(
+    Effect.provide(
+      Layer.provideMerge(layerFromSql(), NodeSqliteClient.layer({ filename: ":memory:" })),
+    ),
   ),
 );
 
@@ -1822,7 +1971,7 @@ const SEEDED_REVISION: Readonly<Record<string, number>> = {
   lead: 4,
   speccer: 4,
   reviewer: 2,
-  "fanout-orchestrator": 2,
+  "fanout-orchestrator": 3,
 };
 
 it.effect(
@@ -2419,7 +2568,7 @@ it.effect(
         scope_kind: "global",
         slug: "fanout-orchestrator",
         text: DEFAULT_ROLE_GUIDELINES["fanout-orchestrator"],
-        revision: 2,
+        revision: 3,
       });
       expect(freshGuidelines.find((row) => row.slug === "mechanical-implementer")).toEqual({
         scope_kind: "global",
@@ -2632,6 +2781,64 @@ it.effect("upgrades untouched v21 lead guidelines and keeps owner edits and root
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
+it("keeps the v23 fanout guideline under the byte limit and replaces only the untouched v18 default", () => {
+  expect(Buffer.byteLength(GUIDELINES_V23["fanout-orchestrator"], "utf8")).toBeLessThan(4000);
+  expect(GUIDELINES_V23["fanout-orchestrator"]).not.toBe(GUIDELINES_V18["fanout-orchestrator"]);
+});
+
+it.effect(
+  "upgrades the untouched v18 fanout guideline at v23 and keeps owner edits and root rows",
+  () =>
+    Effect.gen(function* () {
+      const untouchedFile = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(untouchedFile)));
+      execRaw(
+        untouchedFile,
+        ...V22_TO_V21_STATEMENTS,
+        `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+          VALUES ('root', 'root-1', 'fanout-orchestrator', '${GUIDELINES_V18["fanout-orchestrator"].replaceAll("'", "''")}', 3, 'kept')`,
+      );
+      const before = allGuidelineRows(untouchedFile);
+      const globalBefore = before.find(
+        (row) => row.scope_kind === "global" && row.slug === "fanout-orchestrator",
+      );
+      expect(globalBefore).toMatchObject({
+        text: GUIDELINES_V18["fanout-orchestrator"],
+        revision: 2,
+      });
+
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(untouchedFile)));
+      const after = allGuidelineRows(untouchedFile);
+      expect(
+        after.find((row) => row.scope_kind === "global" && row.slug === "fanout-orchestrator"),
+      ).toMatchObject({
+        text: GUIDELINES_V23["fanout-orchestrator"],
+        revision: globalBefore!.revision + 1,
+      });
+      expect(after.filter((row) => row.scope_kind === "root")).toEqual(
+        before.filter((row) => row.scope_kind === "root"),
+      );
+      expect(
+        readRows<{ user_version: number }>(untouchedFile, "PRAGMA user_version")[0]?.user_version,
+      ).toBe(KNOWN_VERSION);
+
+      const editedFile = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(editedFile)));
+      execRaw(
+        editedFile,
+        ...V22_TO_V21_STATEMENTS,
+        `UPDATE fork_orch_role_guidelines SET text = 'my fanout rules', revision = 9
+          WHERE scope_kind = 'global' AND slug = 'fanout-orchestrator'`,
+      );
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(editedFile)));
+      expect(
+        allGuidelineRows(editedFile).find(
+          (row) => row.scope_kind === "global" && row.slug === "fanout-orchestrator",
+        ),
+      ).toMatchObject({ text: "my fanout rules", revision: 9 });
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it.effect("migrates a fresh file to v18 with the worker part, labels, flags and guidelines", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
@@ -2658,8 +2865,8 @@ it.effect("migrates a fresh file to v18 with the worker part, labels, flags and 
     ]);
     const guidelines = guidelineRows(filename);
     expect(guidelines.find((row) => row.slug === "fanout-orchestrator")).toMatchObject({
-      text: GUIDELINES_V18["fanout-orchestrator"],
-      revision: 2,
+      text: GUIDELINES_V23["fanout-orchestrator"],
+      revision: 3,
     });
     for (const slug of ["lead", "speccer"] as const) {
       expect(guidelines.find((row) => row.slug === slug)).toMatchObject({
@@ -2736,8 +2943,8 @@ it.effect(
         after.find((row) => row.scope_kind === "global" && row.slug === slug);
       expect(global("lead")).toMatchObject({ text: GUIDELINES_V22.lead, revision: 4 });
       expect(global("fanout-orchestrator")).toMatchObject({
-        text: GUIDELINES_V18["fanout-orchestrator"],
-        revision: 2,
+        text: GUIDELINES_V23["fanout-orchestrator"],
+        revision: 3,
       });
       expect(global("speccer")).toMatchObject({ text: "my speccer rules", revision: 5 });
       expect(after.filter((row) => row.scope_kind === "root")).toEqual(

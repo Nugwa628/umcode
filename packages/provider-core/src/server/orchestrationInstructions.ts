@@ -8,8 +8,12 @@ const DELEGATE_BY_ROLE =
 const PICK_ROLE =
   "- Pick by the kind of work, not its size. **Mechanical**: you can write one before→after recipe that every instance follows with no design choice (renames, import/API moves with a fixed mapping, the same field or option across files, call sites to a decided signature, copy or fixture updates). Delegate it to `fanout-orchestrator` with the recipe, the instances or a search that finds them, and the check, never to `implementer` or `high-reasoning-implementer`; if it is not in your roles note, hand the wave to your parent. **Judgment** (per-site decisions, new logic, a bug with an unknown cause): `implementer`. **Hard** (architecture, concurrency, data migrations, security, or work an implementer already failed): `high-reasoning-implementer`. **Mixed**: land one instance with `implementer`, then fan out the rest with its diff as the recipe.";
 
-const fanoutBullet = (workerPart: string): string =>
-  `- You are a fan-out: send each mechanical lane to your worker part \`${workerPart}\`, \`implementer\` only for a lane that needs a per-site decision, never another fan-out. Launch the whole wave in one turn and end it: results reach you together in one wake; a child's question still wakes you at once.`;
+const fanoutBullet = (workerPart: string, canShard: boolean): string =>
+  `- You are a fan-out: send each mechanical lane to your worker part \`${workerPart}\`, \`implementer\` only for a lane that needs a per-site decision${
+    canShard
+      ? "; for a very large wave, shard it into a few `fanout-orchestrator` children with disjoint file sets, each running its own workers"
+      : ", never another fan-out"
+  }. Launch the whole wave in one turn and end it: results reach you together in one wake; a child's question still wakes you at once.`;
 
 const REVIEW_ROUNDS =
   "- Review rounds: send a re-check of the same work to the reviewer that reviewed it (at most 3 reviews per reviewer: 1 + 2 related re-checks) with `t3_orch_send` `threadId` set to the delegate result's `childThreadId` (fixes, new head SHA, which finding each fix answers; ask it to verify each finding and review the new diff). Reuse a reviewer only for a review related to its previous one; start a new reviewer for an unrelated review or after its 3rd, or for a second opinion with `freshReview` with a `reason`. Fix small review findings yourself; start no delegate for them.";
@@ -36,7 +40,9 @@ const leadBullets = (policy: AgentPolicy): ReadonlyArray<string> => [
   "- You are a lead: you own one feature or task of the tree. Do only quick reads and triage yourself.",
   '- Slice before you delegate: never hand a mid-to-large task (about 5+ files or across layers) whole to one implementer; slice it into narrow disjoint lanes (1-4 files each) in `t3_orch_plan` (one owner per file; disjoint lanes may share one checkout with `plan_init` `workspace:{mode:"shared"}`), each delegated to a worker role. When depth allows, give a mid-to-large multi-part sub-track its own sub-`lead` instead of bloating your own context.',
   DELEGATE_BY_ROLE,
-  policy.workerPart ? fanoutBullet(policy.workerPart) : PICK_ROLE,
+  policy.workerPart
+    ? fanoutBullet(policy.workerPart, policy.depth === 1 && policy.maxDepth > 2)
+    : PICK_ROLE,
   "- Message your own agents only with `t3_orch_send`, preferably your direct children (`mode` auto, queue, steer or restart).",
   REVIEW_ROUNDS,
   RESULTS_ARRIVE,
@@ -66,12 +72,16 @@ const REQUEST_SECRET_BULLET =
 const PROCESS_LIFETIME_BULLET =
   "- A T3 Code server restart or update stops every process you started, background jobs, nohup and setsid included, then resumes your turn. Never escape that with systemd-run, tmux, screen or a user service: the process leaks and runs in the desktop session. Make long runs resumable (write progress and output to files) and restart them after a resume.";
 
+const RESTART_NOTICE_BULLET =
+  "- After a restart, a provider notice that your subagents or background tasks were stopped covers only your own shells and native subagents. Umcode delegates are tracked separately (`Tree holds` in the orchestration status note, `t3_orch_tree`) and may still be running or auto-resuming: check there before relaunching any.";
+
 const memberToolBullets = (policy: AgentPolicy): string =>
   [
     "- Given a thread id, `t3_thread_read` it before you answer about it.",
     "- In your reply, paste a thread's `link` verbatim as plain Markdown (never wrap it in backticks, and never write a plain title or bare id).",
     ...(policy.canAskUser ? [REQUEST_SECRET_BULLET] : []),
     PROCESS_LIFETIME_BULLET,
+    ...(policy.kind === "lead" ? [RESTART_NOTICE_BULLET] : []),
     "- T3 tools may load late. Try the name once before you call it absent.",
   ].join("\n");
 
@@ -80,18 +90,24 @@ export interface T3OrchestrationOptions {
   readonly agentPolicy?: AgentPolicy | null | undefined;
 }
 
-const FULL_TOOLS_SECTION = `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
+const fullToolsSection = (
+  restartNotice: string,
+) => `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`t3_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`t3_thread_organize\`.
 - Another machine: \`t3_environment_links\` lists linked ones. Pass its \`environmentId\` and that machine's \`threadId\` to T3 tools. Continuing this thread there: \`t3_thread_handoff\`, not a delegate.
 - Unlinked ("delegate this to my vps"): \`t3_environment_link\` with a \`hint\` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
 - In your reply, paste a thread's \`link\` verbatim as plain Markdown (never wrap it in backticks, and never write a plain title or bare id).
 - A login, token, PIN, pairing code or sudo password only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have. Sudo: if \`sudo -n <cmd>\` needs a password, use \`delivery: "file"\` and run \`sudo -S -p '' <cmd> < "$file"\`; the password takes stdin, so give other input as a file argument. Asked only to schedule: \`schedule_task\` without running its prompt.
 - Adding or changing an MCP server for T3 Code's agents: \`t3_mcp_server_update\`, never settings.json.
-${PROCESS_LIFETIME_BULLET}
+${PROCESS_LIFETIME_BULLET}${restartNotice}
 - T3 tools may load late. Try the name once before you call it absent.`;
 
 const toolsSection = (policy: AgentPolicy | null | undefined): string =>
-  policy && policy.kind !== "root" ? memberToolBullets(policy) : FULL_TOOLS_SECTION;
+  !policy
+    ? fullToolsSection("")
+    : policy.kind === "root"
+      ? fullToolsSection(`\n${RESTART_NOTICE_BULLET}`)
+      : memberToolBullets(policy);
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 export const t3CodeOrchestrationSections = (

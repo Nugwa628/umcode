@@ -35,6 +35,7 @@ import {
   GUIDELINES_V18,
   GUIDELINES_V21,
   GUIDELINES_V22,
+  GUIDELINES_V23,
   V17_ROLES,
 } from "./roles/shippedDefaults.ts";
 import {
@@ -194,10 +195,16 @@ export interface ReservationRow {
   readonly roleSource: string | null;
   readonly routeJson: string | null;
   readonly reviewSubject: string | null;
+  readonly exclusiveResource?: string | null | undefined;
   readonly releaseReason: ReleaseReason | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
+
+/** Who holds an exclusive resource in a tree: a live delegation or a running node of the root's active plan. */
+export type ResourceHolder =
+  | { readonly kind: "delegate"; readonly threadId: string | null }
+  | { readonly kind: "node"; readonly nodeId: string; readonly threadId: string | null };
 
 export interface ReservationInput {
   readonly id: string;
@@ -213,6 +220,7 @@ export interface ReservationInput {
   readonly roleSource?: string | null | undefined;
   readonly routeJson?: string | null | undefined;
   readonly reviewSubject?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
   readonly childThreadId?: string | undefined;
 }
 
@@ -533,14 +541,23 @@ export class OrchStore extends Context.Service<
         readonly reviewSubject?: string | null | undefined;
       },
     ) => StoreResult<void>;
-    /** One admission for a new key and a revived released one: tree limit and role or pool cap; a non-script key released as terminal stays released. The tree limit counts agents of non-owned roles only, and a null limit skips it. */
+    /** One admission for a new key and a revived released one: exclusive resource, tree limit and role or pool cap; a non-script key released as terminal stays released. The tree limit counts agents of non-owned roles only, and a null limit skips it. */
     readonly reserve: (
       input: ReservationInput,
       limit: number | null,
       cap?: RoleCap | null,
     ) => StoreResult<
-      { readonly row: ReservationRow; readonly created: boolean } | "full" | "role_full"
+      | { readonly row: ReservationRow; readonly created: boolean }
+      | { readonly resourceHeld: ResourceHolder }
+      | "full"
+      | "role_full"
     >;
+    /** The live reservation or active-plan running node holding `resource` in this tree, skipping one reservation. */
+    readonly resourceHolder: (
+      rootThreadId: string,
+      resource: string,
+      excludeReservationId?: string,
+    ) => StoreResult<ResourceHolder | null>;
     readonly getReservation: (id: string) => StoreResult<ReservationRow | null>;
     readonly reservationByKey: (
       kind: ReservationKind,
@@ -1067,6 +1084,19 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [20, NATIVE_SUBAGENT_MIGRATION],
   [21, REVIEWER_REUSE_MIGRATION],
   [22, MID_LARGE_LEAD_MIGRATION],
+  [
+    23,
+    [
+      `ALTER TABLE fork_orch_reservations ADD COLUMN exclusive_resource TEXT
+        CHECK (exclusive_resource IS NULL OR (length(exclusive_resource) BETWEEN 1 AND 48 AND exclusive_resource NOT GLOB '*[^a-z0-9._:-]*'))`,
+      `CREATE UNIQUE INDEX fork_orch_reservations_live_resource ON fork_orch_reservations (root_thread_id, exclusive_resource)
+        WHERE exclusive_resource IS NOT NULL AND state <> 'released'`,
+      `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V23["fanout-orchestrator"])}, revision = revision + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = 'fanout-orchestrator'
+        AND text = ${sqlText(GUIDELINES_V18["fanout-orchestrator"])}`,
+    ],
+  ],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -1173,6 +1203,7 @@ interface ReservationDb {
   readonly role_source: string | null;
   readonly route_json: string | null;
   readonly review_subject: string | null;
+  readonly exclusive_resource: string | null;
   readonly release_reason: ReleaseReason | null;
   readonly created_at: string;
   readonly updated_at: string;
@@ -1196,6 +1227,7 @@ const toReservation = (row: ReservationDb): ReservationRow => ({
   roleSource: row.role_source,
   routeJson: row.route_json,
   reviewSubject: row.review_subject,
+  exclusiveResource: row.exclusive_resource,
   releaseReason: row.release_reason,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
@@ -2195,6 +2227,42 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     return "ok" as const;
   });
 
+  const findResourceHolder = Effect.fn("OrchStore.findResourceHolder")(function* (
+    rootThreadId: string,
+    resource: string,
+    excludeReservationId: string | null,
+  ) {
+    const [reservation] = yield* sql<{ readonly child_thread_id: string | null }>`
+      SELECT child_thread_id FROM fork_orch_reservations
+      WHERE root_thread_id = ${rootThreadId} AND exclusive_resource = ${resource}
+        AND state <> 'released' AND (${excludeReservationId} IS NULL OR id <> ${excludeReservationId})
+      ORDER BY created_at LIMIT 1`;
+    if (reservation !== undefined) {
+      return { kind: "delegate", threadId: reservation.child_thread_id } satisfies ResourceHolder;
+    }
+    const [node] = yield* sql<{ readonly node_id: string; readonly thread_id: string | null }>`
+      SELECT n.node_id, n.thread_id FROM fork_orch_plan_nodes n
+      JOIN fork_orch_plans p ON p.plan_id = n.plan_id
+      WHERE p.root_thread_id = ${rootThreadId} AND p.state = 'active'
+        AND n.status = 'running' AND n.exclusive_resource = ${resource}
+      ORDER BY n.sort_key LIMIT 1`;
+    if (node !== undefined) {
+      return {
+        kind: "node",
+        nodeId: node.node_id,
+        threadId: node.thread_id,
+      } satisfies ResourceHolder;
+    }
+    return null;
+  });
+
+  const isLiveResourceViolation = (error: SqlError): boolean => {
+    if (error.reason._tag !== "UniqueViolation") return false;
+    const raw = error.reason.cause;
+    const text = `${error.reason.constraint ?? ""} ${raw instanceof Error ? raw.message : String(raw ?? "")}`;
+    return text.includes("exclusive_resource");
+  };
+
   const reserve: OrchStore["Service"]["reserve"] = (input, limit, cap) =>
     query(
       "Could not reserve a slot.",
@@ -2207,32 +2275,64 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           if (existing !== undefined && (existing.state !== "released" || terminal)) {
             return { row: toReservation(existing), created: false } as const;
           }
-          const verdict = yield* admits(existing?.root_thread_id ?? input.rootThreadId, limit, cap);
+          const rootThreadId = existing?.root_thread_id ?? input.rootThreadId;
+          const resource = input.exclusiveResource ?? null;
+          const heldBy = () =>
+            resource === null
+              ? Effect.succeed(null)
+              : findResourceHolder(rootThreadId, resource, existing?.id ?? null);
+          const holder = yield* heldBy();
+          if (holder !== null) return { resourceHeld: holder } as const;
+          const verdict = yield* admits(rootThreadId, limit, cap);
           if (verdict !== "ok") return verdict;
           const at = yield* now;
-          if (existing !== undefined) {
-            yield* sql`UPDATE fork_orch_reservations SET state = 'reserved', release_reason = NULL,
-                task_id = NULL, child_thread_id = ${input.childThreadId ?? null}, child_run_id = NULL,
-                role_slug = ${input.roleSlug ?? null}, role_source = ${input.roleSource ?? null},
-                route_json = ${input.routeJson ?? null},
-                lease_until = ${input.leaseUntil ?? null}, created_at = ${at}, updated_at = ${at}
-              WHERE id = ${existing.id} AND state = 'released'`;
-            return { row: (yield* readReservation(existing.id))!, created: true } as const;
-          }
-          yield* sql`INSERT INTO fork_orch_reservations (
-              id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
-              client_request_id, environment_id, state, lease_until, role_slug, role_source,
-              route_json, review_subject, child_thread_id, created_at, updated_at
-            ) VALUES (
-              ${input.id}, ${input.rootThreadId}, ${input.parentThreadId}, ${input.kind},
-              ${input.requestKey}, ${input.requestNamespace ?? null}, ${input.clientRequestId ?? null},
-              ${input.environmentId ?? null}, 'reserved', ${input.leaseUntil ?? null},
-              ${input.roleSlug ?? null}, ${input.roleSource ?? null}, ${input.routeJson ?? null},
-              ${input.reviewSubject ?? null}, ${input.childThreadId ?? null}, ${at}, ${at}
-            )`;
-          return { row: (yield* readReservation(input.id))!, created: true } as const;
+          const write =
+            existing !== undefined
+              ? sql`UPDATE fork_orch_reservations SET state = 'reserved', release_reason = NULL,
+                  task_id = NULL, child_thread_id = ${input.childThreadId ?? null}, child_run_id = NULL,
+                  role_slug = ${input.roleSlug ?? null}, role_source = ${input.roleSource ?? null},
+                  route_json = ${input.routeJson ?? null}, exclusive_resource = ${resource},
+                  lease_until = ${input.leaseUntil ?? null}, created_at = ${at}, updated_at = ${at}
+                WHERE id = ${existing.id} AND state = 'released'`
+              : sql`INSERT INTO fork_orch_reservations (
+                  id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
+                  client_request_id, environment_id, state, lease_until, role_slug, role_source,
+                  route_json, review_subject, exclusive_resource, child_thread_id, created_at, updated_at
+                ) VALUES (
+                  ${input.id}, ${input.rootThreadId}, ${input.parentThreadId}, ${input.kind},
+                  ${input.requestKey}, ${input.requestNamespace ?? null}, ${input.clientRequestId ?? null},
+                  ${input.environmentId ?? null}, 'reserved', ${input.leaseUntil ?? null},
+                  ${input.roleSlug ?? null}, ${input.roleSource ?? null}, ${input.routeJson ?? null},
+                  ${input.reviewSubject ?? null}, ${resource}, ${input.childThreadId ?? null}, ${at}, ${at}
+                )`;
+          const raced = yield* write.pipe(
+            Effect.as(null),
+            Effect.catchIf(isLiveResourceViolation, (error) =>
+              heldBy().pipe(
+                Effect.filterOrFail(
+                  (racer): racer is ResourceHolder => racer !== null,
+                  () => error,
+                ),
+              ),
+            ),
+          );
+          if (raced !== null) return { resourceHeld: raced } as const;
+          return {
+            row: (yield* readReservation(existing?.id ?? input.id))!,
+            created: true,
+          } as const;
         }),
       ),
+    );
+
+  const resourceHolder: OrchStore["Service"]["resourceHolder"] = (
+    rootThreadId,
+    resource,
+    excludeReservationId,
+  ) =>
+    query(
+      "Could not read the resource holder.",
+      findResourceHolder(rootThreadId, resource, excludeReservationId ?? null),
     );
 
   const getReservation: OrchStore["Service"]["getReservation"] = (id) =>
@@ -3136,6 +3236,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     softDeleteMember,
     setMemberIdentity,
     reserve,
+    resourceHolder,
     getReservation,
     reservationByKey,
     reservedRoleForChild,

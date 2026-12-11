@@ -315,14 +315,36 @@ const sqlCauseMessage = (error: OrchStoreError): string | null => {
   return raw === undefined ? null : String(raw);
 };
 
+const delegateResourceRefusal = Effect.fn("OrchPlan.delegateResourceRefusal")(function* (
+  store: OrchStore["Service"],
+  rootThreadId: string,
+  node: PlanNodeRow,
+) {
+  if (node.exclusiveResource === null) return null;
+  const holder = yield* store.resourceHolder(rootThreadId, node.exclusiveResource);
+  if (holder?.kind !== "delegate") return null;
+  const by =
+    holder.threadId === null
+      ? "another delegation that is still starting"
+      : `delegation ${linkOf(holder.threadId)}`;
+  return `Node "${node.nodeId}" waits on ${exclusiveHoldText({ kind: "resource", key: node.exclusiveResource })} held by ${by}; wait for it to finish first.`;
+});
+
 const claimNodeChecked = (
   store: OrchStore["Service"],
-  planId: string,
+  plan: Pick<PlanRow, "planId" | "rootThreadId">,
   node: PlanNodeRow,
   snapNodes: ReadonlyArray<PlanNodeRow>,
   input: Parameters<OrchStore["Service"]["plans"]["claimNode"]>[2],
 ) =>
-  store.plans.claimNode(planId, node.nodeId, input).pipe(
+  store.plans.claimNode(plan.planId, node.nodeId, input).pipe(
+    Effect.tap((claimed) =>
+      claimed !== null
+        ? Effect.void
+        : delegateResourceRefusal(store, plan.rootThreadId, node).pipe(
+            Effect.flatMap((refusal) => (refusal === null ? Effect.void : failInvalid(refusal))),
+          ),
+    ),
     Effect.catchTags({
       OrchStoreError: Effect.fnUntraced(function* (error) {
         if (!isSqlError(error.cause) || error.cause.reason._tag !== "UniqueViolation") {
@@ -339,7 +361,7 @@ const claimNodeChecked = (
         let held = findExclusiveHolder(snapNodes, node);
         if (held === null) {
           const running = yield* store.plans
-            .listRunningNodes(planId)
+            .listRunningNodes(plan.planId)
             .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<PlanNodeRow>));
           held = findExclusiveHolder(running, node);
         }
@@ -2412,30 +2434,24 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               );
             }
             const currentNode = currentSnap.nodes.find((n) => n.nodeId === node.nodeId) ?? node;
-            const claimed = yield* claimNodeChecked(
-              store,
-              plan.planId,
-              currentNode,
-              currentSnap.nodes,
-              {
-                launchAttemptId: manualAttemptId,
-                dispatchCommandId: `manual:${plan.planId}:${node.nodeId}:${manualAttemptId}`,
-                clientRequestAlias: null,
-                claimRootHead: null,
-                threadId: manualBindInfo.threadId,
-                taskId: manualBindInfo.taskId,
-                worktreePath: manualBindInfo.worktreePath,
-                baseCommitSha: manualBindInfo.baseCommitSha,
-                baseSource: manualBindInfo.baseSource,
-                baseTree: manualBindInfo.baseTree,
-                ...(from === "failed" ? { allowFromFailed: true } : {}),
-                ...(from === "blocked" ? { allowFromBlocked: true } : {}),
-                ...(args.notes !== undefined &&
-                (from === "failed" || from === "blocked" || node.kind === "review")
-                  ? { notes: args.notes }
-                  : {}),
-              },
-            );
+            const claimed = yield* claimNodeChecked(store, plan, currentNode, currentSnap.nodes, {
+              launchAttemptId: manualAttemptId,
+              dispatchCommandId: `manual:${plan.planId}:${node.nodeId}:${manualAttemptId}`,
+              clientRequestAlias: null,
+              claimRootHead: null,
+              threadId: manualBindInfo.threadId,
+              taskId: manualBindInfo.taskId,
+              worktreePath: manualBindInfo.worktreePath,
+              baseCommitSha: manualBindInfo.baseCommitSha,
+              baseSource: manualBindInfo.baseSource,
+              baseTree: manualBindInfo.baseTree,
+              ...(from === "failed" ? { allowFromFailed: true } : {}),
+              ...(from === "blocked" ? { allowFromBlocked: true } : {}),
+              ...(args.notes !== undefined &&
+              (from === "failed" || from === "blocked" || node.kind === "review")
+                ? { notes: args.notes }
+                : {}),
+            });
             if (claimed === null) {
               return yield* failStale("Node execution state changed during manual bind.", {
                 currentRevision: node.revision,
@@ -3456,6 +3472,7 @@ const emptyVerifyResult = (
   violations: [],
   violationsCount: 0,
   policyErrors: [policyError],
+  policyErrorsCount: 1,
   stats: {
     changedCount: 0,
     scannedFiles: 0,
@@ -3715,7 +3732,12 @@ const verifySharedPlanLane = Effect.fn("OrchPlan.verifySharedPlanLane")(function
                   dirty: dirty.slice(0, PLAN_LIMITS.maxVerifyListItems),
                   dirtyCount: verifyResult.dirtyCount + dirty.length,
                 }),
-            policyErrors: [...verifyResult.policyErrors, extra],
+            policyErrors:
+              verifyResult.policyErrors.length < PLAN_LIMITS.maxVerifyListItems
+                ? [...verifyResult.policyErrors, extra]
+                : verifyResult.policyErrors,
+            policyErrorsCount:
+              (verifyResult.policyErrorsCount ?? verifyResult.policyErrors.length) + 1,
           } satisfies PlanVerifyResult,
           node: buildPlanView(snap).nodes.find((n) => n.nodeId === S.nodeId)!,
         });
@@ -4187,13 +4209,18 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
                     ok: false,
                     stamped: false,
                     done: false,
-                    policyErrors: [
-                      ...verifyResult.policyErrors,
-                      {
-                        code: "checkout_changed" as const,
-                        detail: "Node worktree or base commit changed during verification.",
-                      },
-                    ],
+                    policyErrors:
+                      verifyResult.policyErrors.length < PLAN_LIMITS.maxVerifyListItems
+                        ? [
+                            ...verifyResult.policyErrors,
+                            {
+                              code: "checkout_changed" as const,
+                              detail: "Node worktree or base commit changed during verification.",
+                            },
+                          ]
+                        : verifyResult.policyErrors,
+                    policyErrorsCount:
+                      (verifyResult.policyErrorsCount ?? verifyResult.policyErrors.length) + 1,
                   } satisfies PlanVerifyResult,
                   node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
                 };
@@ -4241,6 +4268,8 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
                         ...verifyResult.policyErrors,
                         { code: commitFailure.code, detail: commitFailure.detail },
                       ],
+                      policyErrorsCount:
+                        (verifyResult.policyErrorsCount ?? verifyResult.policyErrors.length) + 1,
                     } satisfies PlanVerifyResult,
                     node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
                   };
@@ -4509,6 +4538,8 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
           formatExclusiveHoldRefusal(prelim.node.nodeId, held.hold, held.holder),
         );
       }
+      const delegateHold = yield* delegateResourceRefusal(store, args.rootThreadId, prelim.node);
+      if (delegateHold !== null) return yield* failInvalid(delegateHold);
     }
   }
   let decision: PlanReuse | null = null;
@@ -4802,7 +4833,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
               if (needsBaseTree && claimBaseTree === null) {
                 return yield* failStale("Node changed during replay; retry the launch.");
               }
-              const claimed = yield* claimNodeChecked(store, plan.planId, node, snap.nodes, {
+              const claimed = yield* claimNodeChecked(store, plan, node, snap.nodes, {
                 launchAttemptId: freshAttemptId,
                 dispatchCommandId,
                 clientRequestAlias: args.clientRequestId ?? null,

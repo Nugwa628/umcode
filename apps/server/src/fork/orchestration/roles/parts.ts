@@ -15,6 +15,9 @@ export const visibleTo =
   <T extends RolePartLike>(row: T): boolean =>
     row.ownedBy === null || row.ownedBy === callerRoleSlug;
 
+/** Deepest child a fan-out may itself be: a depth-1 fan-out shards into depth-2 fan-outs. */
+const MAX_FANOUT_SHARD_DEPTH = 2;
+
 export const partLaunchRefusal = (input: {
   readonly callerRoleSlug: string | null;
   readonly target: RolePartLike;
@@ -28,7 +31,7 @@ export const partLaunchRefusal = (input: {
   }
   const workers = ownedParts(input.roles, target.slug);
   if (workers.length === 0) return null;
-  if (callerRoleSlug === target.slug) {
+  if (callerRoleSlug === target.slug && childDepth > MAX_FANOUT_SHARD_DEPTH) {
     return `You are a fan-out; launch lanes as \`${workers[0]!.slug}\`, not another fan-out.`;
   }
   if (childDepth >= maxDepth) {

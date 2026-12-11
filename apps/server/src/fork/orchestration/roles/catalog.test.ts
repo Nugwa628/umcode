@@ -12,6 +12,7 @@ import {
   GUIDELINES_V18,
   GUIDELINES_V21,
   GUIDELINES_V22,
+  GUIDELINES_V23,
 } from "./shippedDefaults.ts";
 import { checkGuidelineText, GUIDELINES_MAX_BYTES, renderRoleGuidelines } from "./guidelines.ts";
 
@@ -128,7 +129,7 @@ describe("fan-out parts", () => {
     }
   });
 
-  it("ships the v18, v21 and v22 guidelines over the frozen v1 text", () => {
+  it("ships the v18, v21, v22 and v23 guidelines over the frozen v1 text", () => {
     expect(DEFAULT_ROLE_GUIDELINES["lead"]).toBe(GUIDELINES_V22.lead);
     expect(DEFAULT_ROLE_GUIDELINES["speccer"]).toBe(GUIDELINES_V22.speccer);
     expect(GUIDELINES_V22.lead.startsWith(`${GUIDELINES_V21.lead}\n`)).toBe(true);
@@ -145,8 +146,14 @@ describe("fan-out parts", () => {
       expect(text).toContain("related");
     }
     expect(DEFAULT_ROLE_GUIDELINES["fanout-orchestrator"]).toBe(
-      GUIDELINES_V18["fanout-orchestrator"],
+      GUIDELINES_V23["fanout-orchestrator"],
     );
+    expect(GUIDELINES_V23["fanout-orchestrator"]).toContain(
+      "shard into a few `fanout-orchestrator` children",
+    );
+    expect(GUIDELINES_V23["fanout-orchestrator"]).toContain("at depth 1");
+    expect(GUIDELINES_V23["fanout-orchestrator"]).toContain("not mechanical");
+    expect(GUIDELINES_V23["fanout-orchestrator"]).not.toContain("Send every lane");
     expect(GUIDELINES_V18.lead.startsWith(`${GUIDELINES_V1.lead}\n`)).toBe(true);
     expect(GUIDELINES_V18.speccer.startsWith(`${GUIDELINES_V1.speccer}\n`)).toBe(true);
     expect(GUIDELINES_V18.lead).toContain("`fanout-orchestrator`");
@@ -156,7 +163,8 @@ describe("fan-out parts", () => {
       (key) =>
         !Object.hasOwn(GUIDELINES_V18, key) &&
         !Object.hasOwn(GUIDELINES_V21, key) &&
-        !Object.hasOwn(GUIDELINES_V22, key),
+        !Object.hasOwn(GUIDELINES_V22, key) &&
+        !Object.hasOwn(GUIDELINES_V23, key),
     )) {
       expect(DEFAULT_ROLE_GUIDELINES[slug], slug).toBe(
         GUIDELINES_V1[slug as keyof typeof GUIDELINES_V1],

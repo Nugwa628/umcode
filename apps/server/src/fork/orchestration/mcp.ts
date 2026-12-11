@@ -28,7 +28,13 @@ import { sendGuardLayer } from "./sendGuard.ts";
 import { SendToolkit, sendHandlersLayer } from "./sendTool.ts";
 import { OrchStore, storeLayer } from "./store.ts";
 import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
-import { buildTree, isDescendantOf } from "./tree.ts";
+import {
+  activeWithAncestors,
+  buildTree,
+  compactTreeLine,
+  isDescendantOf,
+  orderDepthFirst,
+} from "./tree.ts";
 import { statusLayer } from "./status.ts";
 import { orchestrationMembersOnly } from "./visibility.ts";
 import { watchdogLayer } from "./watchdog.ts";
@@ -36,7 +42,7 @@ import { OrchTreeInput, OrchTreeResult } from "./wire.ts";
 
 const OrchTreeTool = Tool.make("t3_orch_tree", {
   description:
-    "The orchestration tree under this thread: every delegated agent and script worker, with role, status, model and token use. Structure only, no transcripts. `focus` all (default), leads or subtree; `threadId` must be you or one of your descendants.",
+    "The orchestration tree under this thread: every delegated agent and script worker, with role, status, model and token use. Structure only, no transcripts. `focus` all (default), leads or subtree; `threadId` must be you or one of your descendants. For large trees pass `activeOnly: true` (live nodes plus their ancestors) and `compact: true` (one `lines` entry per node instead of `nodes`).",
   parameters: OrchTreeInput,
   success: OrchTreeResult,
   failure: OrchestratorMcpFailure,
@@ -77,12 +83,19 @@ const handle = Effect.fn("orchestration.tree")(
       focus: input.focus ?? "all",
     });
     const nowMs = yield* Clock.currentTimeMillis;
+    const kept =
+      input.activeOnly === true ? activeWithAncestors(tree.nodes, scopeThreadId) : tree.nodes;
+    const nodes = kept.map((node) => withRelativeSinceMs(node, nowMs));
     return {
       rootThreadId: ThreadId.make(caller.membership.rootThreadId),
       maxDepth: mode?.maxDepth ?? 3,
       maxActive: mode?.maxActive ?? 24,
       active: tree.active,
-      nodes: tree.nodes.map((node) => withRelativeSinceMs(node, nowMs)),
+      ...(input.compact === true
+        ? {
+            lines: orderDepthFirst(nodes).map(({ node, depth }) => compactTreeLine(node, 0, depth)),
+          }
+        : { nodes }),
       truncated: tree.truncated,
     } satisfies OrchTreeResult;
   },
@@ -93,7 +106,7 @@ const handle = Effect.fn("orchestration.tree")(
   ),
 );
 
-const handlersLayer = McpToolAccess.toLayer(OrchToolkit, {
+export const handlersLayer = McpToolAccess.toLayer(OrchToolkit, {
   t3_orch_tree: McpToolAccess.readsAsCaller(handle),
 });
 

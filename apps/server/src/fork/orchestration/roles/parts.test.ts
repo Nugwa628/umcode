@@ -65,12 +65,21 @@ describe("partLaunchRefusal", () => {
     expect(refusal("fanout-orchestrator", worker, 3, 3)).toBeNull();
   });
 
-  it("refuses a fan-out launching another fan-out", () => {
-    expect(refusal("fanout-orchestrator", fanout)).toBe(
-      "You are a fan-out; launch lanes as `mechanical-implementer`, not another fan-out.",
-    );
-    expect(refusal("fanout-orchestrator", fanout, 3, 3)).toBe(
-      "You are a fan-out; launch lanes as `mechanical-implementer`, not another fan-out.",
+  it("lets a depth-1 fan-out shard into a depth-2 fan-out", () => {
+    expect(refusal("fanout-orchestrator", fanout, 2, 3)).toBeNull();
+    expect(refusal("fanout-orchestrator", fanout, 2, 4)).toBeNull();
+  });
+
+  it("refuses a fan-out launching another fan-out below depth 2", () => {
+    const nesting =
+      "You are a fan-out; launch lanes as `mechanical-implementer`, not another fan-out.";
+    expect(refusal("fanout-orchestrator", fanout, 3, 4)).toBe(nesting);
+    expect(refusal("fanout-orchestrator", fanout, 3, 3)).toBe(nesting);
+  });
+
+  it("refuses a depth-2 fan-out shard that could not launch its workers", () => {
+    expect(refusal("fanout-orchestrator", fanout, 2, 2)).toBe(
+      "`fanout-orchestrator` must launch its workers, but a child here is at depth 2 of 2 and cannot delegate. Hand the wave to your parent.",
     );
   });
 

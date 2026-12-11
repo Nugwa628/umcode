@@ -95,21 +95,11 @@ it("gives only the owner of a worker part that part, and keys it apart", () => {
   expect(agentPolicyOf("lead")!.key).not.toBe(fanout.key);
 });
 
-it("marks only a spec-reviewer worker as a plan reviewer and keys it apart", () => {
+it("gives a spec-reviewer the same policy as any other worker", () => {
   seed();
   const reviewer = agentPolicyOf("spec-reviewer")!;
-  const implementer = agentPolicyOf("implementer")!;
-  expect(reviewer).toMatchObject({
-    kind: "worker",
-    planReviewer: true,
-    key: "v2:worker:1/3:s1:t1:u0:r1",
-  });
-  expect(implementer.planReviewer).toBeFalsy();
-  expect(agentPolicyOf("lead")?.planReviewer).toBeFalsy();
-  expect(agentPolicyOf("root")?.planReviewer).toBeFalsy();
-  expect(reviewer.key).not.toBe(implementer.key);
-  seed({ unassignedCanDelegate: true });
-  expect(agentPolicyOf("spec-reviewer")?.planReviewer).toBe(true);
+  expect(reviewer).toMatchObject({ kind: "worker", key: "v2:worker:1/3:s1:t1:u0" });
+  expect(reviewer.key).toBe(agentPolicyOf("implementer")!.key);
 });
 
 it("makes a role-less member a worker unless the root lets it delegate", () => {

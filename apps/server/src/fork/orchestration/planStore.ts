@@ -3179,6 +3179,14 @@ export const makePlanQueries = ({ sql, now, query, guard, makeError }: PlanStore
               OR (${input.allowFromFailed ? 1 : 0} = 1 AND status = 'failed')
               OR (${input.allowFromBlocked ? 1 : 0} = 1 AND status = 'blocked')
             )
+            AND (exclusive_resource IS NULL OR NOT EXISTS (
+              SELECT 1
+              FROM fork_orch_reservations r
+              JOIN fork_orch_plans owner ON owner.root_thread_id = r.root_thread_id
+              WHERE owner.plan_id = ${planId}
+                AND r.exclusive_resource = fork_orch_plan_nodes.exclusive_resource
+                AND r.state <> 'released'
+            ))
             AND NOT EXISTS (
               WITH RECURSIVE prereq(node_id) AS (
                 SELECT e.depends_on

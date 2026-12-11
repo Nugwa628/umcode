@@ -3,6 +3,7 @@ import {
   GUIDELINES_V18,
   GUIDELINES_V21,
   GUIDELINES_V22,
+  GUIDELINES_V23,
 } from "./shippedDefaults.ts";
 
 export const ROLE_GLYPH_KEYS = [
@@ -229,6 +230,7 @@ export const DEFAULT_ROLE_GUIDELINES: Readonly<Record<string, string>> = {
   ...GUIDELINES_V18,
   ...GUIDELINES_V21,
   ...GUIDELINES_V22,
+  ...GUIDELINES_V23,
 };
 
 export const defaultRoleGuideline = (slug: string): string | null =>

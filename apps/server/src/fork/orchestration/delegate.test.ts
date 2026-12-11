@@ -1479,7 +1479,7 @@ it.effect("never lets an edited spec-reviewer role delegate or lead", () => {
       roleSource: "orch_delegate",
     });
     yield* resolveMembership("rev");
-    expect(agentPolicyOf("rev")).toMatchObject({ kind: "worker", planReviewer: true });
+    expect(agentPolicyOf("rev")).toMatchObject({ kind: "worker" });
     const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
     const refusal = yield* delegateRouted(scopeOf("rev"), input(), runWith(seen)).pipe(Effect.flip);
     expect(refusal.message).toContain("does not delegate");
@@ -1568,27 +1568,61 @@ it.effect("lets a fan-out launch its own worker part and records the worker role
   }).pipe(Effect.provide(env(fake)));
 });
 
-it.effect(
-  "refuses a fan-out launching a fan-out and a launch at the depth that cannot delegate",
-  () => {
-    const fake = partWorld(["fan", "root"], ["mid", "root"], ["deep", "mid"]);
-    return Effect.gen(function* () {
-      yield* partCaller("fan", "fanout-orchestrator");
-      yield* partCaller("mid", "lead");
-      yield* partCaller("deep", "lead", 2, "mid");
-      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
-      const nested = yield* delegatesAs("fan", "fanout-orchestrator", seen).pipe(Effect.flip);
-      expect(nested.message).toContain(
-        "You are a fan-out; launch lanes as `mechanical-implementer`, not another fan-out.",
-      );
-      const tooDeep = yield* delegatesAs("deep", "fanout-orchestrator", seen).pipe(Effect.flip);
-      expect(tooDeep.message).toContain("a child here is at depth 3 of 3 and cannot delegate");
-      yield* delegatesAs("root", "fanout-orchestrator", seen);
-      yield* delegatesAs("deep", "lead", seen);
-      expect(seen).toHaveLength(2);
-    }).pipe(Effect.provide(env(fake)));
-  },
-);
+it.effect("refuses a fan-out below depth 2 and a launch at the depth that cannot delegate", () => {
+  const fake = partWorld(["fan", "root"], ["shard", "fan"], ["mid", "root"], ["deep", "mid"]);
+  return Effect.gen(function* () {
+    yield* partCaller("fan", "fanout-orchestrator");
+    yield* partCaller("shard", "fanout-orchestrator", 2, "fan");
+    yield* partCaller("mid", "lead");
+    yield* partCaller("deep", "lead", 2, "mid");
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const nested = yield* delegatesAs("shard", "fanout-orchestrator", seen).pipe(Effect.flip);
+    expect(nested.message).toContain(
+      "You are a fan-out; launch lanes as `mechanical-implementer`, not another fan-out.",
+    );
+    const tooDeep = yield* delegatesAs("deep", "fanout-orchestrator", seen).pipe(Effect.flip);
+    expect(tooDeep.message).toContain("a child here is at depth 3 of 3 and cannot delegate");
+    yield* delegatesAs("root", "fanout-orchestrator", seen);
+    yield* delegatesAs("deep", "lead", seen);
+    expect(seen).toHaveLength(2);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("lets a depth-1 fan-out shard into a depth-2 fan-out that counts against the cap", () => {
+  const fake = partWorld(["fan", "root"]);
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    applyMode(yield* store.putMode("root", { enabled: true, maxActive: 2, source: "owner" }, 1));
+    yield* partCaller("fan", "fanout-orchestrator");
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const delegated = yield* delegatesAs("fan", "fanout-orchestrator", seen);
+    expect(seen).toHaveLength(1);
+    expect(delegated.result.taskId).toBe("task-1");
+    expect(yield* store.getMember("child-1")).toMatchObject({
+      parentThreadId: "fan",
+      depth: 2,
+      roleSlug: "fanout-orchestrator",
+    });
+    expect(yield* store.liveReservations("root")).toHaveLength(1);
+    const full = yield* delegatesAs("fan", "fanout-orchestrator", seen).pipe(Effect.flip);
+    expect(full.message).toContain("already runs 2 agents (limit 2)");
+    expect(yield* store.liveReservations("root")).toHaveLength(1);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("refuses a depth-2 fan-out when the depth limit is 2", () => {
+  const fake = partWorld(["fan", "root"]);
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    applyMode(yield* store.putMode("root", { enabled: true, maxDepth: 2, source: "owner" }, 1));
+    yield* partCaller("fan", "fanout-orchestrator");
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const refusal = yield* delegatesAs("fan", "fanout-orchestrator", seen).pipe(Effect.flip);
+    expect(refusal.message).toContain("a child here is at depth 2 of 2 and cannot delegate");
+    expect(seen).toHaveLength(0);
+    expect(yield* store.liveReservations("root")).toHaveLength(0);
+  }).pipe(Effect.provide(env(fake)));
+});
 
 it.effect("does not apply the launch gate to a recorded replay of the same request", () => {
   const fake = partWorld();

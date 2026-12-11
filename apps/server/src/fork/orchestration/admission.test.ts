@@ -19,8 +19,10 @@ import {
   barrierOver,
   raiseBarrier,
   reconcile,
+  releaseRefusedSlot,
   releaseSlot,
   reserveSlot,
+  resourceHeldText,
   scriptRequestKey,
   sweep,
   whileDispatching,
@@ -96,6 +98,87 @@ it.effect("answers a replayed key with the same reservation, and counts it once"
     expect(yield* store.activeCount("root")).toBe(1);
   }).pipe(Effect.provide(env())),
 );
+
+it.effect("refuses a held exclusive resource and admits it again once released", () =>
+  Effect.gen(function* () {
+    const gpu = { exclusiveResource: "gpu-0" };
+    const first = yield* reserveSlot({ ...request("first"), ...gpu });
+    if (first._tag !== "Reserved") return expect.unreachable("expected a reserved slot");
+    expect(first.row.exclusiveResource).toBe("gpu-0");
+    expect(yield* reserveSlot({ ...request("first"), ...gpu })).toMatchObject({
+      _tag: "Reserved",
+      replay: true,
+    });
+    expect(yield* reserveSlot({ ...request("second"), ...gpu })).toEqual({
+      _tag: "ResourceHeld",
+      resource: "gpu-0",
+      holder: { kind: "delegate", threadId: null },
+    });
+    expect(yield* reserveSlot({ ...request("other"), exclusiveResource: "gpu-1" })).toMatchObject({
+      _tag: "Reserved",
+    });
+    yield* releaseSlot(first.row, "terminal");
+    expect(yield* reserveSlot({ ...request("second"), ...gpu })).toMatchObject({
+      _tag: "Reserved",
+      replay: false,
+    });
+  }).pipe(Effect.provide(env())),
+);
+
+it.effect("lets a routed failover attempt re-reserve the resource its refused attempt held", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const origin = "command:mcp:ns:delegate-task:routed-gpu";
+    const retry = `${origin}~1`;
+    const gpu = { exclusiveResource: "gpu-0" };
+    const attempt0 = yield* reserveSlot({ ...request(origin), ...gpu });
+    if (attempt0._tag !== "Reserved") return expect.unreachable("expected a reserved slot");
+    yield* store.claimRoute(
+      {
+        originCommandId: origin,
+        rootThreadId: "root",
+        activeAttempt: 0,
+        activeClientRequestId: origin,
+        activeCommandId: origin,
+        activeReservationId: attempt0.row.id,
+        targetJson: "null",
+        routeJson: "{}",
+      },
+      null,
+    );
+    expect(yield* reserveSlot({ ...request(retry), ...gpu })).toMatchObject({
+      _tag: "ResourceHeld",
+    });
+    expect(yield* store.refuseRoute(origin, 0, "[]")).toBe(true);
+    yield* releaseRefusedSlot(origin);
+    expect(yield* store.getReservation(attempt0.row.id)).toMatchObject({
+      state: "released",
+      releaseReason: "refused",
+    });
+    expect(yield* reserveSlot({ ...request(retry), ...gpu })).toMatchObject({
+      _tag: "Reserved",
+      row: { exclusiveResource: "gpu-0" },
+    });
+  }).pipe(Effect.provide(env())),
+);
+
+it("names the holding delegation or plan node in the resource refusal", () => {
+  const link = (threadId: string) => `[t](${threadId})`;
+  expect(resourceHeldText("gpu-0", { kind: "delegate", threadId: "child-1" }, link)).toBe(
+    'The resource "gpu-0" is held by delegation [t](child-1); wait until it finishes, then delegate again.',
+  );
+  expect(resourceHeldText("gpu-0", { kind: "delegate", threadId: null }, link)).toBe(
+    'The resource "gpu-0" is held by another delegation that is still starting; wait until it finishes, then delegate again.',
+  );
+  expect(
+    resourceHeldText("db.main", { kind: "node", nodeId: "bench", threadId: "node-t" }, link),
+  ).toBe(
+    'The resource "db.main" is held by running plan node "bench" ([t](node-t)); wait until it finishes, then delegate again.',
+  );
+  expect(resourceHeldText("db.main", { kind: "node", nodeId: "bench", threadId: null }, link)).toBe(
+    'The resource "db.main" is held by running plan node "bench"; wait until it finishes, then delegate again.',
+  );
+});
 
 it.effect("holds a linked reservation under a two hour lease", () =>
   Effect.gen(function* () {

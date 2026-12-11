@@ -90,6 +90,92 @@ export const isDescendantOf = Effect.fn("OrchTree.isDescendantOf")(function* (
   return false;
 });
 
+const LIVE_STATUS: ReadonlySet<NodeStatus> = new Set(["starting", "working", "waiting", "input"]);
+const COMPACT_TITLE_LIMIT = 80;
+
+/** Active nodes, their ancestors and the scope node, in the original tree order. */
+export const activeWithAncestors = (
+  nodes: ReadonlyArray<TreeNode>,
+  scopeThreadId: string,
+): ReadonlyArray<TreeNode> => {
+  const byThread = new Map(nodes.map((node) => [node.threadId as string, node] as const));
+  const kept = new Set<string>([scopeThreadId]);
+  for (const node of nodes) {
+    if (!LIVE_STATUS.has(node.status) && node.activeBackground <= 0) continue;
+    let cursor: TreeNode | undefined = node;
+    for (let hops = 0; cursor !== undefined && hops < MAX_WALK_HOPS; hops++) {
+      if (kept.has(cursor.threadId) && cursor !== node) break;
+      kept.add(cursor.threadId);
+      cursor = cursor.parentThreadId === null ? undefined : byThread.get(cursor.parentThreadId);
+    }
+  }
+  return nodes.filter((node) => kept.has(node.threadId));
+};
+
+/** Preorder with displayed depth: each node is followed by its subtree, and any orphan root starts at depth 0 so indentation never attaches it to an unrelated sibling. */
+export const orderDepthFirst = <T extends Pick<TreeNode, "threadId" | "parentThreadId">>(
+  nodes: ReadonlyArray<T>,
+): ReadonlyArray<{ readonly node: T; readonly depth: number }> => {
+  const presentIds = new Set<string>(nodes.map((node) => node.threadId));
+  const childrenByParent = new Map<string, Array<T>>();
+  const roots: Array<T> = [];
+  for (const node of nodes) {
+    if (node.parentThreadId === null || !presentIds.has(node.parentThreadId)) {
+      roots.push(node);
+      continue;
+    }
+    const siblings = childrenByParent.get(node.parentThreadId) ?? [];
+    siblings.push(node);
+    childrenByParent.set(node.parentThreadId, siblings);
+  }
+  const ordered: Array<{ readonly node: T; readonly depth: number }> = [];
+  const visited = new Set<string>();
+  const visit = (start: T) => {
+    const stack: Array<{ readonly node: T; readonly depth: number }> = [{ node: start, depth: 0 }];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (visited.has(current.node.threadId)) continue;
+      visited.add(current.node.threadId);
+      ordered.push(current);
+      const children = childrenByParent.get(current.node.threadId) ?? [];
+      for (let index = children.length - 1; index >= 0; index--) {
+        stack.push({ node: children[index]!, depth: current.depth + 1 });
+      }
+    }
+  };
+  for (const root of roots) visit(root);
+  for (const node of nodes) visit(node);
+  return ordered;
+};
+
+const compactTokens = (tokens: TreeNode["tokens"]): string => {
+  if (tokens.unknown) return "?";
+  const total = tokens.total;
+  if (total >= 1_000_000) return `${(total / 1_000_000).toFixed(1)}M tok`;
+  if (total >= 1_000) return `${(total / 1_000).toFixed(1)}k tok`;
+  return `${Math.round(total)} tok`;
+};
+
+/** One indented line per node: `[status] title (role · tokens) link`. */
+export const compactTreeLine = (
+  node: TreeNode,
+  baseDepth: number,
+  displayDepth?: number,
+): string => {
+  const flat = node.title.replace(/\s+/g, " ").trim();
+  const title =
+    flat.length > COMPACT_TITLE_LIMIT ? `${flat.slice(0, COMPACT_TITLE_LIMIT - 1)}…` : flat;
+  const extras = [
+    node.activeBackground > 0 ? ` · bg ${node.activeBackground}` : "",
+    node.pendingQuestion ? " · asks" : "",
+  ].join("");
+  const indentDepth = displayDepth ?? Math.max(0, node.depth - baseDepth);
+  const head = `${"  ".repeat(Math.max(0, indentDepth))}[${node.status}] ${title} (${
+    node.role?.slug ?? "agent"
+  } · ${compactTokens(node.tokens)}${extras})`;
+  return node.link === "" ? head : `${head} ${node.link}`;
+};
+
 /** Structure and counters only: no transcript text reaches the wire. */
 export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeRequest) {
   const store = yield* OrchStore;

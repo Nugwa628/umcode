@@ -228,8 +228,7 @@ describe("T3 orchestration instructions by agent policy", () => {
   });
 
   it("tells every tier a server restart stops its processes and not to escape with systemd-run", () => {
-    const planReviewer = makeAgentPolicy({ ...policyFor("worker", 1), planReviewer: true });
-    for (const policy of [undefined, ...Object.values(TIERS), FANOUT, planReviewer]) {
+    for (const policy of [undefined, ...Object.values(TIERS), FANOUT]) {
       const sections = sectionsOf(policy).filter((section) =>
         section.includes("A T3 Code server restart or update stops every process you started"),
       );
@@ -243,8 +242,13 @@ describe("T3 orchestration instructions by agent policy", () => {
   });
 
   it("keeps every section of every tier under Codex's 4,000-byte entry limit", () => {
-    const planReviewer = makeAgentPolicy({ ...policyFor("worker", 1), planReviewer: true });
-    for (const policy of [undefined, ...Object.values(TIERS), FANOUT, planReviewer]) {
+    const fanout2 = makeAgentPolicy({
+      ...policyFor("lead", 2),
+      workerPart: "mechanical-implementer",
+    });
+    const fanoutMax2 = makeAgentPolicy({ ...FANOUT, maxDepth: 2 });
+    const policies = [undefined, ...Object.values(TIERS), FANOUT, fanout2, fanoutMax2];
+    for (const policy of policies) {
       for (const section of sectionsOf(policy)) {
         assert.isBelow(bytes(section), 4000);
       }
@@ -262,7 +266,7 @@ describe("T3 orchestration instructions by agent policy", () => {
     const [fanout] = sectionsOf(FANOUT);
     assert.include(
       fanout,
-      "- You are a fan-out: send each mechanical lane to your worker part `mechanical-implementer`, `implementer` only for a lane that needs a per-site decision, never another fan-out. Launch the whole wave in one turn and end it: results reach you together in one wake; a child's question still wakes you at once.",
+      "- You are a fan-out: send each mechanical lane to your worker part `mechanical-implementer`, `implementer` only for a lane that needs a per-site decision; for a very large wave, shard it into a few `fanout-orchestrator` children with disjoint file sets, each running its own workers. Launch the whole wave in one turn and end it: results reach you together in one wake; a child's question still wakes you at once.",
     );
     assert.notInclude(fanout, "Pick by the kind of work");
     for (const tier of [TIERS.worker1, TIERS.workerN]) {
@@ -270,6 +274,43 @@ describe("T3 orchestration instructions by agent policy", () => {
       assert.notInclude(section, "Pick by the kind of work");
       assert.notInclude(section, "You are a fan-out");
     }
+  });
+
+  it("lets only a depth-1 fan-out with room below it shard a very large wave", () => {
+    const fanoutAt = (depth: number, maxDepth: number) =>
+      makeAgentPolicy({
+        ...policyFor("lead", depth),
+        maxDepth,
+        workerPart: "mechanical-implementer",
+      });
+    const shard = "shard it into a few `fanout-orchestrator` children with disjoint file sets";
+    assert.include(sectionsOf(fanoutAt(1, 3))[0], shard);
+    assert.notInclude(sectionsOf(fanoutAt(1, 3))[0], "never another fan-out");
+    for (const [depth, maxDepth] of [
+      [2, 3],
+      [1, 2],
+    ] as const) {
+      const [section] = sectionsOf(fanoutAt(depth, maxDepth));
+      assert.include(
+        section,
+        "`implementer` only for a lane that needs a per-site decision, never another fan-out.",
+      );
+      assert.notInclude(section, "fanout-orchestrator");
+    }
+  });
+
+  it("tells root and leads, never workers, that a restart notice does not cover Umcode delegates", () => {
+    const restartNotice =
+      "After a restart, a provider notice that your subagents or background tasks were stopped covers only your own shells and native subagents.";
+    for (const [name, tier] of Object.entries(TIERS)) {
+      const [, tools] = sectionsOf(tier);
+      assert.equal(tools!.includes(restartNotice), tier.kind !== "worker", name);
+      assert.equal(textOf(tier).includes("`Tree holds`"), tier.kind !== "worker", name);
+    }
+    assert.include(sectionsOf(TIERS.root)[1], "check there before relaunching any.");
+    assert.notInclude(sectionsOf(TIERS.root)[0], restartNotice);
+    assert.include(sectionsOf(FANOUT)[1], restartNotice);
+    assert.notInclude(textOf(undefined), restartNotice);
   });
 
   it("offers t3_orch_guidelines to the root and to delegating leads, never to workers", () => {

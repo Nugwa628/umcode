@@ -63,6 +63,11 @@ const REVIEWER_ACTIONS: ReadonlySet<PlanToolAction> = new Set([
 const REVIEWER_ONLY_TEXT =
   "As a spec-reviewer you can read the plan (plan_tree, plan_full, plan_brief, …) and record a verdict with plan_approve or plan_reject; put problems in the plan_reject note.";
 
+const WORKER_ACTIONS: ReadonlySet<PlanToolAction> = new Set([...READ_ACTIONS, "finding_add"]);
+
+export const WORKER_ONLY_TEXT =
+  "You can read the plan (plan_tree, plan_full, plan_brief, …) and record findings with finding_add; ask your parent with t3_orch_ask_parent for anything else.";
+
 const isReadAction = (input: PlanToolInput): boolean => READ_ACTIONS.has(input.action);
 
 const PLAN_MUTATE_DISALLOWED_FIELDS = [
@@ -156,13 +161,10 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
       row.deletedAt === null &&
       row.rootThreadId === rootThreadId &&
       row.roleSlug === "spec-reviewer";
-    if (!live.canDelegate && !isReviewer) {
-      return yield* invalid(
-        "t3_orch_plan is for the coordinator, leads and assigned spec-reviewers. Ask your parent with t3_orch_ask_parent.",
-      );
-    }
-    if (isReviewer && !REVIEWER_ACTIONS.has(input.action)) {
-      return yield* invalid(REVIEWER_ONLY_TEXT);
+    if (isReviewer) {
+      if (!REVIEWER_ACTIONS.has(input.action)) return yield* invalid(REVIEWER_ONLY_TEXT);
+    } else if (!live.canDelegate && !WORKER_ACTIONS.has(input.action)) {
+      return yield* invalid(WORKER_ONLY_TEXT);
     }
   }
 

@@ -40,8 +40,11 @@ import {
   OrchStoreError,
   type ReservationKind,
   type ReservationRow,
+  type ResourceHolder,
   type RoleRow,
 } from "./store.ts";
+import { linkOf } from "./context.ts";
+import { exclusiveHoldText } from "./planWire.ts";
 import { partLaunchRefusal, visibleTo } from "./roles/parts.ts";
 import { isPreExecutionFailure, limitReasonOf, cooldownFromFailure } from "./roles/cooldowns.ts";
 import { providerSnapshot } from "./roles/cache.ts";
@@ -76,7 +79,8 @@ export type Slot =
   | { readonly _tag: "Reserved"; readonly row: ReservationRow; readonly replay: boolean }
   | { readonly _tag: "Terminal"; readonly row: ReservationRow }
   | { readonly _tag: "Full"; readonly active: number; readonly limit: number }
-  | { readonly _tag: "RoleFull"; readonly cap: RoleCapView };
+  | { readonly _tag: "RoleFull"; readonly cap: RoleCapView }
+  | { readonly _tag: "ResourceHeld"; readonly resource: string; readonly holder: ResourceHolder };
 
 export interface RoleCapView {
   readonly name: string;
@@ -96,6 +100,7 @@ export interface SlotRequest {
   readonly roleSource?: string | null | undefined;
   readonly routeJson?: string | null | undefined;
   readonly reviewSubject?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
   readonly childThreadId?: string | undefined;
 }
 
@@ -130,6 +135,21 @@ export const roleFullText = (cap: RoleCapView): string =>
     ? `Pool ${cap.name} already runs ${cap.limit} agents (its limit); wait for one to finish or cancel one.`
     : `Role ${cap.name} already runs ${cap.limit} agents (its limit); wait for one to finish or cancel one.`;
 
+export const resourceHeldText = (
+  resource: string,
+  holder: ResourceHolder,
+  formatLink: (threadId: string) => string = linkOf,
+): string => {
+  const held = `${exclusiveHoldText({ kind: "resource", key: resource })} is held by`;
+  const by =
+    holder.kind === "node"
+      ? `running plan node "${holder.nodeId}"${holder.threadId === null ? "" : ` (${formatLink(holder.threadId)})`}`
+      : holder.threadId === null
+        ? "another delegation that is still starting"
+        : `delegation ${formatLink(holder.threadId)}`;
+  return `The ${held} ${by}; wait until it finishes, then delegate again.`;
+};
+
 /** Takes the root lock only for the count and one insert; the launch runs after it is released. */
 export const reserveSlot = Effect.fn("OrchAdmission.reserve")(function* (input: SlotRequest) {
   const store = yield* OrchStore;
@@ -155,6 +175,13 @@ export const reserveSlot = Effect.fn("OrchAdmission.reserve")(function* (input: 
           _tag: "Full",
           active: yield* store.activeCount(input.rootThreadId, { treeCapped: true }),
           limit,
+        } as Slot;
+      }
+      if ("resourceHeld" in reserved) {
+        return {
+          _tag: "ResourceHeld",
+          resource: input.exclusiveResource!,
+          holder: reserved.resourceHeld,
         } as Slot;
       }
       if (reserved.row.state === "released") return { _tag: "Terminal", row: reserved.row } as Slot;
@@ -499,6 +526,13 @@ const makeScriptHooks = Effect.gen(function* () {
       }
       if (slot._tag === "RoleFull") {
         return { ok: false, hold: "capacity", reason: roleFullText(slot.cap) } as const;
+      }
+      if (slot._tag === "ResourceHeld") {
+        return {
+          ok: false,
+          hold: "capacity",
+          reason: resourceHeldText(slot.resource, slot.holder),
+        } as const;
       }
       if (slot._tag === "Terminal") {
         return { ok: false, reason: "this attempt already ran." } as const;

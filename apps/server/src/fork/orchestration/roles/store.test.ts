@@ -213,7 +213,7 @@ it.effect("caps a role or pool across trees inside the reservation transaction",
       expect(yield* store.reserve(reservation("a", "reviewer"), 24, cap)).toMatchObject({
         created: false,
       });
-      if (first !== "full" && first !== "role_full")
+      if (typeof first !== "string" && "row" in first)
         yield* store.releaseReservation(first.row.id, "terminal");
       expect(yield* store.reserve(reservation("c", "reviewer"), 24, cap)).toMatchObject({
         created: true,
@@ -228,7 +228,7 @@ it.effect("a revived reservation passes the same role cap as a new one, across r
       const store = yield* OrchStore;
       const cap = { slugs: ["reviewer"], limit: 1 };
       const a = yield* store.reserve(reservation("a", "reviewer"), 24, cap);
-      if (a === "full" || a === "role_full") return expect.unreachable();
+      if (typeof a === "string" || !("row" in a)) return expect.unreachable();
       yield* store.releaseReservation(a.row.id, "refused");
       const b = yield* store.reserve(
         { ...reservation("b", "reviewer"), rootThreadId: "other-root" },
@@ -238,7 +238,7 @@ it.effect("a revived reservation passes the same role cap as a new one, across r
       expect(b).toMatchObject({ created: true });
       expect(yield* store.reserve(reservation("a", "reviewer"), 24, cap)).toBe("role_full");
       expect(yield* store.getReservation(a.row.id)).toMatchObject({ state: "released" });
-      if (b === "full" || b === "role_full") return expect.unreachable();
+      if (typeof b === "string" || !("row" in b)) return expect.unreachable();
       yield* store.releaseReservation(b.row.id, "terminal");
       expect(yield* store.reserve(reservation("a", "reviewer"), 24, cap)).toMatchObject({
         created: true,

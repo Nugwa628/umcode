@@ -35,6 +35,7 @@ import * as ProjectService from "../../project/ProjectService.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { delegateRequestKey } from "./admission.ts";
 import * as Bus from "./bus.ts";
+import { linkOf } from "./context.ts";
 import {
   addPlanDecision,
   addPlanFinding,
@@ -5096,6 +5097,95 @@ describe("exclusiveResource and unified exclusivity", () => {
         expect(err.message).toContain(CHILD);
         expect((yield* realStore.plans.getNode(planId, "p5"))?.status).toBe("pending");
       }).pipe(Effect.provide(baseLayer));
+    },
+  );
+
+  it.effect(
+    "refuses launch and manual bind of a node whose resource an ad-hoc delegation holds, and blocks delegation while the node runs",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD).idle(CHILD2);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        yield* member(CHILD2, ROOT, ROOT, { taskId: "task-child-2" });
+        const adhoc = (key: string, rootThreadId: string, exclusiveResource: string) =>
+          store.reserve(
+            {
+              id: `res-${key}`,
+              rootThreadId,
+              parentThreadId: rootThreadId,
+              kind: "local_delegate",
+              requestKey: key,
+              requestNamespace: "ns-adhoc",
+              clientRequestId: key,
+              exclusiveResource,
+            },
+            null,
+          );
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Cargo Plan",
+          nodes: [
+            { nodeId: "cargo", title: "Cargo", kind: "build", exclusiveResource: "cargo-build" },
+            { nodeId: "gpu", title: "GPU", kind: "build", exclusiveResource: "gpu-0" },
+          ],
+        });
+        const planId = init.plan!.planId;
+        yield* approvePlanForTest(ROOT, planId);
+
+        let dispatched = 0;
+        const launch = (nodeId: string, childThreadId: string) =>
+          launchPlanNode({
+            scope: launchScope,
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: nodeId,
+            planId,
+            task: `Run ${nodeId}`,
+            dispatch: () => {
+              dispatched += 1;
+              return Effect.succeed({ childThreadId, taskId: `task-${nodeId}`, raw: {} });
+            },
+          });
+
+        yield* adhoc("cargo", ROOT, "cargo-build");
+        yield* adhoc("other-tree", "thread:other-root", "gpu-0");
+        const startingRefused = yield* flipMessage(launch("cargo", CHILD));
+        expect(startingRefused).toBe(
+          'Node "cargo" waits on resource "cargo-build" held by another delegation that is still starting; wait for it to finish first.',
+        );
+        expect(dispatched).toBe(0);
+
+        yield* store.bindReservation("res-cargo", { childThreadId: CHILD2 });
+        const bindRefused = yield* flipMessage(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "cargo",
+            status: "running",
+            threadId: CHILD,
+          }),
+        );
+        expect(bindRefused).toBe(
+          `Node "cargo" waits on resource "cargo-build" held by delegation ${linkOf(CHILD2)}; wait for it to finish first.`,
+        );
+        expect(yield* store.plans.getNode(planId, "cargo")).toMatchObject({
+          status: "pending",
+          launchCount: 0,
+        });
+
+        yield* launch("gpu", CHILD2);
+        expect(dispatched).toBe(1);
+
+        yield* store.releaseReservation("res-cargo", "terminal");
+        yield* launch("cargo", CHILD);
+        expect(dispatched).toBe(2);
+        expect(yield* adhoc("again", ROOT, "cargo-build")).toEqual({
+          resourceHeld: { kind: "node", nodeId: "cargo", threadId: CHILD },
+        });
+      }).pipe(Effect.provide(testEnv(world)));
     },
   );
 });

@@ -45,6 +45,7 @@ import {
 } from "./run.ts";
 import { makeAgentPolicy } from "@t3tools/provider-core/server/agentPolicy";
 import { t3CodeOrchestrationSections } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { DEFAULT_ROLE_GUIDELINES } from "../../apps/server/src/fork/orchestration/roles/catalog.ts";
 import { partLaunchRefusal } from "../../apps/server/src/fork/orchestration/roles/parts.ts";
 import { briefRoute, gradeDevice, shellInvocations } from "./device-grading.ts";
 import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
@@ -5467,6 +5468,24 @@ it("sends each tree member the roles note it would get, hiding the worker part f
   assert.include(fanout, fanoutLine);
   assert.include(fanout, partLine);
   assert.match(fanout, /<\/external_umcode_orchestration_roles>$/);
+});
+
+it("renders checked-out shipped role guidelines dynamically when setup.roleGuidelines is true", () => {
+  const base = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    tree: "fanout",
+  });
+  for (const id of ["fanout-depth1-shards-huge-wave", "fanout-small-wave-no-shard"]) {
+    const testCase = orchestrationCase(id);
+    assert.notInclude(testCase.prompt, "<role_guidelines", id);
+    const finalPrompt = String(
+      buildMessages(makeSample(testCase, base)).at(-1)?.content.at(-1)?.text ?? "",
+    );
+    assert.include(finalPrompt, '<role_guidelines role="fanout-orchestrator"', id);
+    assert.include(finalPrompt, DEFAULT_ROLE_GUIDELINES["fanout-orchestrator"]!, id);
+    assert.include(finalPrompt, testCase.prompt, id);
+  }
 });
 
 it("builds every tree case from its own tree and lists the tree tools", () => {

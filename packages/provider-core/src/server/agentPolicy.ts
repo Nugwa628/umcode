@@ -8,7 +8,6 @@ export interface AgentPolicy {
   readonly nativeSubagents: false;
   readonly nativeTodos: boolean;
   readonly canAskUser: boolean;
-  readonly planReviewer?: boolean;
   readonly workerPart?: string | undefined;
   readonly key: string;
 }
@@ -28,7 +27,6 @@ export const makeAgentPolicy = (fields: AgentPolicyFields): AgentPolicy => {
       fields.scriptsForLeads ? "s1" : "s0",
       fields.nativeTodos ? "t1" : "t0",
       canAskUser ? "u1" : "u0",
-      ...(fields.planReviewer === true ? ["r1"] : []),
       ...(fields.workerPart ? [`w:${fields.workerPart}`] : []),
     ].join(":"),
   };

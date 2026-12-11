@@ -22,7 +22,7 @@ import {
   type VerifyCheckoutDiffInput,
   type VerifySharedWorkspaceInput,
 } from "./planVerify.ts";
-import { PlanVerifyResult, type Policy } from "./planWire.ts";
+import { PLAN_LIMITS, PlanVerifyResult, type Policy } from "./planWire.ts";
 
 const decodeVerifyResult = Schema.decodeUnknownSync(PlanVerifyResult);
 
@@ -916,37 +916,122 @@ describe("planVerify git integration", () => {
       ).pipe(Effect.provide(testLayer)),
   );
 
-  it.live("rejects 401 changed symlinks immediately after diff-tree before any cat-file call", () =>
+  it.live("verifies a 750-file clean sweep", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const { dir, baseSha } = yield* makeTempRepo;
         yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
-        yield* fs.writeFileString(path.join(dir, "src/target.txt"), "ok\n");
-        for (let i = 0; i < 401; i++) {
-          yield* fs.symlink("target.txt", path.join(dir, `src/link-${i}`));
+        for (let i = 0; i < 450; i++) {
+          yield* fs.writeFileString(
+            path.join(dir, `src/f-${i}.ts`),
+            `export const f${i} = ${i};\n`,
+          );
+        }
+        for (let i = 0; i < 300; i++) {
+          yield* fs.symlink(`target-${i}.txt`, path.join(dir, `src/link-${i}`));
         }
         yield* gitExec(dir, ["add", "."]);
-        yield* gitExec(dir, ["commit", "-m", "add 401 symlinks"]);
+        yield* gitExec(dir, ["commit", "-m", "add 750 files"]);
 
-        const calledOps: Array<string> = [];
+        const symlinkReads: Array<string> = [];
         const realVcs = yield* VcsProcess.VcsProcess;
         const spyVcs = VcsProcess.VcsProcess.of({
           run: (input) => {
-            calledOps.push(`${input.operation}:${input.args.join(" ")}`);
+            if (input.operation === "PlanVerify.symlinkBatchRead")
+              symlinkReads.push(input.operation);
             return realVcs.run(input);
           },
         });
 
-        const result = yield* verifyCheckoutDiff(makeVerifyInput(dir, baseSha)).pipe(
-          Effect.provideService(VcsProcess.VcsProcess, spyVcs),
+        const result = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, {
+            policy: { rules: [], builtins: ["no_multiline_comments"] },
+          }),
+        ).pipe(Effect.provideService(VcsProcess.VcsProcess, spyVcs));
+        expect(result.policyErrors).toEqual([]);
+        expect(result.ok).toBe(true);
+        expect(result.changedCount).toBe(750);
+        expect(symlinkReads).toHaveLength(2);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("verifies 8000 clean 524-byte files without exceeding batch output limits", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir, baseSha } = yield* makeTempRepo;
+        const fileCount = 8_000;
+        const chunks: Array<string> = [];
+        const message = "add 8000 files";
+        chunks.push(
+          `commit refs/heads/main\ncommitter Test <test@example.com> 1700000000 +0000\ndata ${message.length}\n${message}\nfrom ${baseSha}\n`,
         );
+        for (let i = 0; i < fileCount; i++) {
+          const head = `export const f${i} = ${i};\n`;
+          const body = `${head}// ${"x".repeat(524 - head.length - 4)}\n`;
+          chunks.push(`M 100644 inline src/f-${i}.ts\ndata 524\n${body}\n`);
+        }
+        const setupVcs = yield* VcsProcess.VcsProcess;
+        yield* setupVcs.run({
+          operation: "test.planVerify.fastImport",
+          command: "git",
+          cwd: dir,
+          args: ["fast-import", "--quiet"],
+          env: gitEnv,
+          stdin: chunks.join(""),
+        });
+        yield* gitExec(dir, ["reset", "--hard", "main"]);
+
+        const operations: Array<string> = [];
+        const realVcs = yield* VcsProcess.VcsProcess;
+        const spyVcs = VcsProcess.VcsProcess.of({
+          run: (input) => {
+            operations.push(input.operation);
+            return realVcs.run(input);
+          },
+        });
+
+        const result = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, {
+            policy: { rules: [], builtins: ["no_multiline_comments"] },
+          }),
+        ).pipe(Effect.provideService(VcsProcess.VcsProcess, spyVcs));
+
+        expect(result.policyErrors).toEqual([]);
+        expect(result.policyErrorsCount).toBe(0);
+        expect(result.ok).toBe(true);
+        expect(result.changedCount).toBe(fileCount);
+        expect(result.stats.scannedFiles).toBe(fileCount);
+        expect(operations.filter((op) => op === "PlanVerify.blobBatchCheck")).toHaveLength(2);
+        expect(
+          operations.filter((op) => op === "PlanVerify.blobBatchRead").length,
+        ).toBeGreaterThanOrEqual(2);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("bounds policyErrors while counting every error", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { dir, baseSha } = yield* makeTempRepo;
+        yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+        const linkCount = PLAN_LIMITS.maxVerifyListItems + 50;
+        for (let i = 0; i < linkCount; i++) {
+          yield* fs.symlink(`../../etc/escape-${i}`, path.join(dir, `src/bad-link-${i}`));
+        }
+        yield* gitExec(dir, ["add", "."]);
+        yield* gitExec(dir, ["commit", "-m", "add escaping symlinks"]);
+
+        const result = yield* verifyCheckoutDiff(makeVerifyInput(dir, baseSha));
         expect(result.ok).toBe(false);
-        expect(result.policyErrors).toContainEqual(
-          expect.objectContaining({ code: "scan_incomplete", files: 402 }),
-        );
-        expect(calledOps.some((entry) => entry.includes("cat-file"))).toBe(false);
+        expect(result.policyErrors).toHaveLength(PLAN_LIMITS.maxVerifyListItems);
+        expect(result.policyErrors.every((e) => e.code === "symlink_escape")).toBe(true);
+        expect(result.policyErrorsCount).toBe(linkCount);
+        decodeVerifyResult(result);
       }),
     ).pipe(Effect.provide(testLayer)),
   );
@@ -1159,6 +1244,26 @@ describe("planVerify shared workspace", () => {
         expect(removed.result.diffHash).toBe(first.result.diffHash);
         expect(removed.result.foreign).toEqual(["src/b/two.ts"]);
         expect(removed.result.strays).toEqual([]);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("verifies more than 400 owned changed files", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir } = yield* makeTempRepo;
+        const base = yield* takeBase(dir);
+        for (let i = 0; i < 450; i++) {
+          yield* writeAt(dir, `src/a/f-${i}.ts`, `export const f${i} = ${i};\n`);
+        }
+        const out = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, {
+            policy: { rules: [], builtins: ["no_multiline_comments"] },
+          }),
+        );
+        expect(out.result.policyErrors).toEqual([]);
+        expect(out.result.ok).toBe(true);
+        expect(out.result.changedCount).toBe(450);
       }),
     ).pipe(Effect.provide(testLayer)),
   );

@@ -30,6 +30,7 @@ import {
   releaseRefusedSlot,
   releaseSlot,
   reserveSlot,
+  resourceHeldText,
   roleFullText,
   whileDispatching,
 } from "./admission.ts";
@@ -214,6 +215,7 @@ export interface DelegateRole {
   readonly roleSlug: string;
   readonly excludeModels?: ReadonlyArray<string> | undefined;
   readonly review?: ReviewOptions | undefined;
+  readonly exclusiveResource?: string | undefined;
 }
 
 export interface Delegated {
@@ -519,6 +521,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           roleSource,
           routeJson,
           reviewSubject: review === null ? null : review.subject,
+          exclusiveResource: role?.exclusiveResource,
           ...(childThreadId === null ? {} : { childThreadId }),
         }),
       ).pipe(storeError);
@@ -531,6 +534,9 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
         );
       }
       if (slot._tag === "RoleFull") return yield* refuse(roleFullText(slot.cap));
+      if (slot._tag === "ResourceHeld") {
+        return yield* refuse(resourceHeldText(slot.resource, slot.holder));
+      }
       const target = route?.target ?? null;
       const owned = owner === undefined || target === null ? undefined : { ...owner, target };
       if (owned?.claim != null) {

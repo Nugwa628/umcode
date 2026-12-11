@@ -137,3 +137,13 @@ export const GUIDELINES_V22: Readonly<Record<"lead" | "speccer", string>> = {
     "- Mid-to-large tracks: when a plan spans multiple independent mid-to-large features or tracks (~5+ files or cross-layer each), recommend giving each track its own `lead` rather than fanning everything straight from root or stuffing one worker.",
   ].join("\n"),
 };
+
+/** Guideline text migration 23 writes over untouched `GUIDELINES_V18` fanout-orchestrator defaults. */
+export const GUIDELINES_V23: Readonly<Record<"fanout-orchestrator", string>> = {
+  "fanout-orchestrator": [
+    "- Your brief is a mechanical wave: split it into narrow disjoint lanes (1-4 files) with exact `file:line` anchors and owned files.",
+    "- Send each lane to `mechanical-implementer` with the recipe, its files and the one check; use `implementer` only for a lane needing a per-site decision. For a very large wave when you are at depth 1 (root's direct child and depth allows), shard into a few `fanout-orchestrator` children with disjoint file sets, each running its own `mechanical-implementer` workers. If most lanes need one, stop and tell your parent the work is not mechanical.",
+    "- Launch the whole wave in one turn and end your turn without polling.",
+    "- After the wave, run one combined check, send failed lanes as a new wave, and return one short summary: lanes, files, the check and its result.",
+  ].join("\n"),
+};

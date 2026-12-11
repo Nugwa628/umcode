@@ -667,13 +667,13 @@ const callerScope = (threadId: string) =>
     thread: { ...scope.thread, threadId },
   }) as unknown as McpInvocationContext.McpInvocationScope;
 
-const asFanout = (threadId: string, roleSlug: string) =>
+const asFanout = (threadId: string, roleSlug: string, depth = 1, parentThreadId = "root") =>
   Effect.gen(function* () {
     yield* (yield* OrchStore).upsertMember({
       threadId,
       rootThreadId: "root",
-      parentThreadId: "root",
-      depth: 1,
+      parentThreadId,
+      depth,
       kind: "subagent",
       roleSlug,
       roleSource: "orch_delegate",
@@ -681,9 +681,9 @@ const asFanout = (threadId: string, roleSlug: string) =>
     });
     putMember(threadId, {
       rootThreadId: "root",
-      depth: 1,
+      depth,
       kind: "subagent",
-      parentThreadId: "root",
+      parentThreadId,
       roleSlug,
     });
   });
@@ -736,60 +736,85 @@ it.effect(
   },
 );
 
+it.effect("refuses a fan-out below depth 2 and a fan-out at the last depth before routing", () => {
+  const { layer, world } = harness([freshClaude, codex]);
+  world.child("root", "fan", "task-fan");
+  world.child("fan", "shard", "task-shard");
+  world.child("root", "mid", "task-mid");
+  world.child("mid", "deep", "task-deep");
+  return Effect.gen(function* () {
+    resetRolesSnapshotForTests();
+    resetLiveRolesForTests();
+    yield* asFanout("fan", "fanout-orchestrator");
+    yield* asFanout("shard", "fanout-orchestrator", 2, "fan");
+    yield* asFanout("mid", "lead");
+    yield* asFanout("deep", "lead", 2, "mid");
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const run = (next: OrchestratorMcpDelegateTaskInput) => {
+      seen.push(next);
+      return Effect.succeed(resultOf("task-part", "child-part"));
+    };
+    const options = { roleSlug: "fanout-orchestrator" };
+    const nested = yield* delegateRouted(
+      callerScope("shard"),
+      { task: "Wave" } as never,
+      run,
+      options,
+    ).pipe(Effect.flip);
+    expect(nested.message).toContain("You are a fan-out; launch lanes as `mechanical-implementer`");
+    const tooDeep = yield* delegateRouted(
+      callerScope("deep"),
+      { task: "Wave" } as never,
+      run,
+      options,
+    ).pipe(Effect.flip);
+    expect(tooDeep.message).toContain("a child here is at depth 3 of 3 and cannot delegate");
+    expect(seen).toHaveLength(0);
+    const fromRoot = yield* delegateRouted(scope, { task: "Wave" } as never, run, options);
+    expect(fromRoot.route?.roleSlug).toBe("fanout-orchestrator");
+    expect(seen).toHaveLength(1);
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect(
-  "refuses a fan-out launching a fan-out and a fan-out at the last depth before routing",
+  "routes a depth-1 fan-out's shard, counts it against the cap, and refuses it at depth limit 2",
   () => {
     const { layer, world } = harness([freshClaude, codex]);
     world.child("root", "fan", "task-fan");
-    world.child("root", "mid", "task-mid");
-    world.child("mid", "deep", "task-deep");
     return Effect.gen(function* () {
       resetRolesSnapshotForTests();
       resetLiveRolesForTests();
+      const store = yield* OrchStore;
       yield* asFanout("fan", "fanout-orchestrator");
-      yield* asFanout("mid", "lead");
-      yield* (yield* OrchStore).upsertMember({
-        threadId: "deep",
-        rootThreadId: "root",
-        parentThreadId: "mid",
-        depth: 2,
-        kind: "subagent",
-        roleSlug: "lead",
-        roleSource: "orch_delegate",
-        source: "delegate",
-      });
-      putMember("deep", {
-        rootThreadId: "root",
-        depth: 2,
-        kind: "subagent",
-        parentThreadId: "mid",
-        roleSlug: "lead",
-      });
       const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
       const run = (next: OrchestratorMcpDelegateTaskInput) => {
         seen.push(next);
-        return Effect.succeed(resultOf("task-part", "child-part"));
+        return Effect.succeed(resultOf("task-shard", "child-shard"));
       };
       const options = { roleSlug: "fanout-orchestrator" };
-      const nested = yield* delegateRouted(
+      const shard = yield* delegateRouted(
         callerScope("fan"),
-        { task: "Wave" } as never,
+        { task: "Shard", clientRequestId: "shard-1" } as never,
         run,
         options,
-      ).pipe(Effect.flip);
-      expect(nested.message).toContain(
-        "You are a fan-out; launch lanes as `mechanical-implementer`",
       );
-      const tooDeep = yield* delegateRouted(
-        callerScope("deep"),
-        { task: "Wave" } as never,
+      expect(shard.route?.roleSlug).toBe("fanout-orchestrator");
+      expect(seen).toHaveLength(1);
+      expect(yield* store.liveReservations("root")).toHaveLength(1);
+      applyMode(
+        yield* store.putMode(
+          "root",
+          { enabled: true, maxDepth: 2, source: "owner" },
+          (yield* store.getMode("root"))!.revision,
+        ),
+      );
+      const refused = yield* delegateRouted(
+        callerScope("fan"),
+        { task: "Shard", clientRequestId: "shard-2" } as never,
         run,
         options,
       ).pipe(Effect.flip);
-      expect(tooDeep.message).toContain("a child here is at depth 3 of 3 and cannot delegate");
-      expect(seen).toHaveLength(0);
-      const fromRoot = yield* delegateRouted(scope, { task: "Wave" } as never, run, options);
-      expect(fromRoot.route?.roleSlug).toBe("fanout-orchestrator");
+      expect(refused.message).toContain("a child here is at depth 2 of 2 and cannot delegate");
       expect(seen).toHaveLength(1);
     }).pipe(Effect.provide(layer));
   },

@@ -168,7 +168,7 @@ const buildWorstCasePlanView = (
         verifiedHeadSha: sha64,
         diffHash: sha64,
         policyRevision: 99999,
-        changedCount: PLAN_LIMITS.maxVerifyChangedFiles,
+        changedCount: 5_000,
         verifiedBy: id64,
         verifiedAt: ts,
       },

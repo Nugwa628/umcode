@@ -71,6 +71,7 @@ import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import { handlerServices } from "../fork/fronts/testkit.ts";
 import { applyMode } from "../fork/orchestration/membership.ts";
 import * as MembershipCache from "../fork/orchestration/membershipCache.ts";
+import { WORKER_ONLY_TEXT } from "../fork/orchestration/planTool.ts";
 import { OrchStore, storeLayer as orchStoreLayer } from "../fork/orchestration/store.ts";
 import * as MilestoneHub from "../milestones/MilestoneHub.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
@@ -2969,7 +2970,7 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
           "t3_orch_send",
           "t3_todos",
         ],
-        worker: ["preview_open", "t3_orch_ask_parent", "t3_todos"],
+        worker: ["preview_open", "t3_orch_ask_parent", "t3_orch_plan", "t3_todos"],
         reviewer: ["preview_open", "t3_orch_ask_parent", "t3_orch_plan", "t3_todos"],
         outsider: [...names].sort(),
       } as const;
@@ -3007,6 +3008,7 @@ it.live(
         const members = {
           "thread-rv-reviewer": "spec-reviewer",
           "thread-rv-worker": "implementer",
+          "thread-rv-peer": "reviewer",
         } as const;
         yield* Effect.gen(function* () {
           const store = yield* OrchStore;
@@ -3035,7 +3037,7 @@ it.live(
             parentThreadId: root,
           });
         }
-        const tokens: ReadonlyArray<string> = ["root", "reviewer", "worker"];
+        const tokens: ReadonlyArray<string> = ["root", "reviewer", "worker", "peer", "outsider"];
         const scopes = new Map(
           tokens.map((token) => [
             token,
@@ -3168,9 +3170,13 @@ it.live(
 
         expect(yield* listed("reviewer")).toContain("t3_orch_plan");
         expect(yield* searched("reviewer")).toContain("t3_orch_plan");
-        expect(yield* listed("worker")).not.toContain("t3_orch_plan");
-        expect(yield* searched("worker")).not.toContain("t3_orch_plan");
-        expect((yield* plan("worker", { action: "plan_tree" })).isError).toBe(true);
+        for (const member of ["worker", "peer"]) {
+          expect(yield* listed(member), member).toContain("t3_orch_plan");
+          expect(yield* searched(member), member).toContain("t3_orch_plan");
+        }
+        expect(yield* listed("outsider")).not.toContain("t3_orch_plan");
+        expect(yield* searched("outsider")).not.toContain("t3_orch_plan");
+        expect((yield* plan("outsider", { action: "plan_tree" })).isError).toBe(true);
 
         const init = yield* plan("root", {
           action: "plan_init",
@@ -3179,6 +3185,37 @@ it.live(
         });
         expect(init.isError).toBe(false);
         const planId = init.result.planId as string;
+
+        const peerRpc = yield* rpcFor("peer");
+        const peerCall = yield* peerRpc("tools/call", {
+          name: "tool_call",
+          arguments: {
+            name: "t3_orch_plan",
+            arguments: { action: "plan_brief", planId, nodeId: "a" },
+          },
+        });
+        expect(peerCall.result?.isError, JSON.stringify(peerCall)).not.toBe(true);
+        const peerBrief = yield* plan("peer", { action: "plan_brief", planId, nodeId: "a" });
+        expect(peerBrief.isError, peerBrief.text).toBe(false);
+        expect((yield* plan("peer", { action: "plan_tree" })).isError).toBe(false);
+        expect((yield* plan("peer", { action: "plan_full", planId })).isError).toBe(false);
+        const peerFinding = yield* plan("peer", {
+          action: "finding_add",
+          planId,
+          nodeId: "a",
+          source: "review",
+          severity: "P2",
+          summary: "Peer reviewer finding",
+        });
+        expect(peerFinding.isError, peerFinding.text).toBe(false);
+        for (const refused of [
+          { action: "plan_add_node", planId, nodeId: "b", title: "B", kind: "review" },
+          { action: "plan_approve", planId, reviewRevision: 1, reviewGeneration: 0 },
+        ]) {
+          const result = yield* plan("peer", refused);
+          expect(result.isError, refused.action).toBe(true);
+          expect(result.text, refused.action).toContain(WORKER_ONLY_TEXT);
+        }
 
         const unassigned = yield* plan("reviewer", {
           action: "plan_approve",
@@ -3401,9 +3438,7 @@ it.live("refuses intra-tree sends and over-granted owner asks through the produc
         planId: "plan_over_grant",
         question: "May I?",
       });
-      expect(overGrant).toContain(
-        "t3_orch_plan is for the coordinator, leads and assigned spec-reviewers",
-      );
+      expect(overGrant).toContain(WORKER_ONLY_TEXT);
       const overGrantFront = yield* call("plain", "t3_todos", {
         action: "front",
         id: "ask",

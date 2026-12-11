@@ -1040,6 +1040,16 @@ export type OrchErrorResponse = typeof OrchErrorResponse.Type;
 export const OrchTreeInput = Schema.Struct({
   focus: Schema.optionalKey(Schema.Literals(["all", "leads", "subtree"])),
   threadId: Schema.optionalKey(ThreadId),
+  compact: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description: "Return one summary line per node in `lines` instead of full `nodes`.",
+    }),
+  ),
+  activeOnly: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description: "Return only active nodes, the path to them from the scope, and the scope node.",
+    }),
+  ),
 });
 export type OrchTreeInput = typeof OrchTreeInput.Type;
 
@@ -1048,7 +1058,8 @@ export const OrchTreeResult = Schema.Struct({
   maxDepth: Schema.Int,
   maxActive: Schema.Int,
   active: Schema.Int,
-  nodes: Schema.Array(TreeNode),
+  nodes: Schema.optionalKey(Schema.Array(TreeNode)),
+  lines: Schema.optionalKey(Schema.Array(Schema.String)),
   truncated: Schema.Boolean,
 });
 export type OrchTreeResult = typeof OrchTreeResult.Type;

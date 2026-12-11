@@ -23,7 +23,7 @@ export const resolver = Effect.gen(function* () {
     Option.isSome(service) ? service.value.forThread(threadId) : null;
 });
 
-type Tier = "all" | "delegators" | "planReaders" | "belowRoot" | "askUser" | "root" | "never";
+type Tier = "all" | "delegators" | "belowRoot" | "askUser" | "root" | "never";
 
 const tiers = (tier: Tier, names: string): ReadonlyArray<readonly [string, Tier]> =>
   names
@@ -45,7 +45,7 @@ export const TOOL_TIERS: Readonly<Record<string, Tier>> = Object.fromEntries([
     unlink_pull_request unlink_pull_requests list_thread_pull_requests watch_pull_request
     unwatch_pull_request read_pull_request_guide write_pull_request_guides
     list_issues read_issue create_issue comment_on_issue set_issue_state link_issue unlink_issue
-    list_thread_issues t3_worktree_status t3_worktree_list`,
+    list_thread_issues t3_worktree_status t3_worktree_list t3_orch_plan`,
   ),
   ...tiers(
     "delegators",
@@ -53,7 +53,6 @@ export const TOOL_TIERS: Readonly<Record<string, Tier>> = Object.fromEntries([
     task_status t3_workflow_stop t3_orch_tree t3_pending_request t3_orch_send t3_orch_question
     t3_orch_guidelines`,
   ),
-  ...tiers("planReaders", "t3_orch_plan"),
   ...tiers("belowRoot", "t3_orch_ask_parent"),
   ...tiers("askUser", "request_secret"),
   ...tiers(
@@ -78,8 +77,6 @@ const allowsTier = (tier: Tier, policy: AgentPolicy): boolean => {
       return true;
     case "delegators":
       return policy.kind !== "worker";
-    case "planReaders":
-      return policy.kind !== "worker" || policy.planReviewer === true;
     case "belowRoot":
       return policy.depth >= 1;
     case "askUser":
