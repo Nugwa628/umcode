@@ -9,6 +9,7 @@ import {
   type ServerProvider,
   type ServerSettings as ServerSettingsShape,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -65,7 +66,9 @@ export interface FakeTask {
   cancelledRunId?: string | null;
   readonly remote?: boolean;
   disposed?: boolean;
-  startedAt?: string | undefined;
+  startedAt?: string | DateTime.Utc | undefined;
+  completedAt?: string | DateTime.Utc | null | undefined;
+  updatedAt?: string | DateTime.Utc | undefined;
 }
 
 export interface FakeThread {
@@ -210,6 +213,8 @@ export class FakeWorld {
             title: task.id,
             childThreadId: task.childThreadId,
             ...(task.startedAt === undefined ? {} : { startedAt: task.startedAt }),
+            ...(task.completedAt === undefined ? {} : { completedAt: task.completedAt }),
+            ...(task.updatedAt === undefined ? {} : { updatedAt: task.updatedAt }),
             ...(task.remote === true
               ? {
                   remoteChild: {

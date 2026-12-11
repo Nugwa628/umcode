@@ -512,6 +512,7 @@ export interface StopReceiptInfo {
   readonly threadId: string;
   readonly commandType: string;
   readonly status: string;
+  readonly acceptedAt?: string | null | undefined;
 }
 
 /** Reads an orchestration command receipt from statev2.sqlite for Stop validation. */
@@ -521,7 +522,7 @@ export const readStopReceipt = (commandId: string): StopReceiptInfo | null => {
   try {
     const row = db
       .prepare(
-        `SELECT aggregate_kind, aggregate_id, command_type, status FROM orchestration_command_receipts
+        `SELECT aggregate_kind, aggregate_id, command_type, status, accepted_at FROM orchestration_command_receipts
          WHERE command_id = ? LIMIT 1`,
       )
       .get(commandId) as
@@ -530,6 +531,7 @@ export const readStopReceipt = (commandId: string): StopReceiptInfo | null => {
           readonly aggregate_id: string;
           readonly command_type: string;
           readonly status: string;
+          readonly accepted_at: string | null;
         }
       | undefined;
     return row === undefined
@@ -539,6 +541,7 @@ export const readStopReceipt = (commandId: string): StopReceiptInfo | null => {
           threadId: row.aggregate_id,
           commandType: row.command_type,
           status: row.status,
+          acceptedAt: row.accepted_at,
         };
   } catch (cause) {
     if (cause instanceof Error && cause.message.includes("no such table")) return null;

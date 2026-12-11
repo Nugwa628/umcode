@@ -2103,3 +2103,154 @@ it.effect(
     }).pipe(Effect.provide(env(fake)));
   },
 );
+
+it.effect(
+  "renders a healed zombie as completed while fresh, resumed and disposed-delivery tasks stay working",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "healed", "zombie");
+    fake.child("root", "fresh", "task-fresh");
+    fake.child("root", "resumed", "task-resumed");
+    fake.child("root", "disposed", "task-disposed");
+    const tasks = fake.threads.get("root")!.tasks;
+    tasks.push({ id: "t3", childThreadId: "healed", status: "completed" });
+    tasks.find((task) => task.id === "task-resumed")!.status = "completed";
+    tasks.find((task) => task.id === "task-disposed")!.disposed = true;
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "resumed"
+          ? {
+              ...shell,
+              activeRunId: "run-2",
+              status: "running",
+              activityRunStatus: "running",
+              activityRunStartedAt: DateTime.makeUnsafe("2026-01-01T00:06:00.000Z"),
+            }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const [id, taskId] of [
+        ["healed", "zombie"],
+        ["fresh", "task-fresh"],
+        ["resumed", "task-resumed"],
+        ["disposed", "task-disposed"],
+      ] as const) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId,
+          source: "follower",
+        });
+      }
+      yield* store.markEnded("resumed", "2026-01-01T00:05:00.000Z");
+      const statusesOf = (tree: {
+        readonly nodes: ReadonlyArray<{ readonly threadId: string; readonly status: string }>;
+      }) => new Map(tree.nodes.map((node) => [node.threadId, node.status] as const));
+      const before = statusesOf(
+        yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" }),
+      );
+      expect(before.get("healed")).toBe("working");
+
+      tasks.find((task) => task.id === "zombie")!.status = "interrupted";
+      yield* handleStoredEvent({
+        sequence: 20,
+        commandId: null,
+        event: {
+          type: "subagent.updated",
+          threadId: "root",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:07:00.000Z"),
+          payload: {
+            id: "zombie",
+            threadId: "root",
+            childThreadId: "healed",
+            origin: "app_owned",
+            status: "interrupted",
+          },
+        },
+      } as never);
+      expect(yield* store.getMember("healed")).toMatchObject({ taskId: "t3" });
+
+      const after = statusesOf(
+        yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" }),
+      );
+      expect(after.get("healed")).toBe("completed");
+      expect(after.get("fresh")).toBe("working");
+      expect(after.get("resumed")).toBe("working");
+      expect(after.get("disposed")).toBe("working");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "terminal handoff to an interrupted sibling keeps a direct run resumed after its completedAt working",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "healed", "zombie");
+    const tasks = fake.threads.get("root")!.tasks;
+    tasks.push({
+      id: "t3",
+      childThreadId: "healed",
+      status: "interrupted",
+      completedAt: "2026-01-01T00:05:00.000Z",
+    });
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "healed"
+          ? {
+              ...shell,
+              activeRunId: "run-resumed",
+              status: "running",
+              activityRunStatus: "running",
+              activityRunStartedAt: DateTime.makeUnsafe("2026-01-01T00:06:00.000Z"),
+            }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "healed",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "zombie",
+        source: "follower",
+      });
+      tasks[0]!.status = "completed";
+      yield* handleStoredEvent({
+        sequence: 20,
+        commandId: null,
+        event: {
+          type: "subagent.updated",
+          threadId: "root",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:07:00.000Z"),
+          payload: {
+            id: "zombie",
+            threadId: "root",
+            childThreadId: "healed",
+            origin: "app_owned",
+            status: "completed",
+          },
+        },
+      } as never);
+      expect(yield* store.getMember("healed")).toMatchObject({
+        taskId: "t3",
+        endedAt: "2026-01-01T00:05:00.000Z",
+      });
+      const tree = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+      expect(tree.nodes.find((node) => node.threadId === "healed")?.status).toBe("working");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);

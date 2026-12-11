@@ -16957,9 +16957,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (transfer.sourcePoint.runId === childRun.id ||
             (options.task.id === forkedFrom.nodeId && transfer.sourcePoint.runId === undefined)),
       );
-      if (existingResultTransfer !== undefined) {
-        return;
-      }
+      // A run reports once: another open task resolving to it settles without a transfer or wake.
+      const alreadyReported = existingResultTransfer !== undefined;
+      if (alreadyReported && task.result !== null) return;
+      const deliveryState = task.completionDelivery?.state;
+      const deliverySettled =
+        deliveryState === "acknowledged" ||
+        deliveryState === "delivered" ||
+        deliveryState === "disposed";
 
       const now = yield* DateTime.now;
       const result = subagentResultForRun(childProjection, { ...childRun, status: outcome });
@@ -16984,7 +16989,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cancelledRunId: childRun.id,
               completionDelivery: { state: "disposed" as const, observedByRunId: null },
             }
-          : {}),
+          : alreadyReported && !deliverySettled
+            ? { completionDelivery: { state: "disposed" as const, observedByRunId: null } }
+            : {}),
       };
       const completionPlan = yield* planDelegatedCompletionDelivery({
         parentProjection,
@@ -16993,33 +17000,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedTask,
         now,
       });
-      const resultTransferId = yield* idAllocator.allocate.contextTransfer({
-        sourceThreadId: childThreadId,
-        targetThreadId: parentThreadId,
-        type: "subagent_result",
-      });
-      const resultTransfer: OrchestrationV2ContextTransfer = {
-        id: resultTransferId,
-        type: "subagent_result",
-        sourceThreadId: childThreadId,
-        targetThreadId: parentThreadId,
-        sourcePoint: {
-          ...contextSourcePointForRun(childProjection, childRun),
-          ...(result.turnItemId === null ? {} : { turnItemId: result.turnItemId }),
-        },
-        basePoint: null,
-        sourceProviderInstanceId: childRun.providerInstanceId,
-        targetProviderInstanceId:
-          parentRun?.providerInstanceId ?? parentProjection.thread.providerInstanceId,
-        targetRunId: parentRun?.id ?? null,
-        status: "consumed",
-        resolution: null,
-        createdBy: "system",
-        error: null,
-        createdAt: now,
-        updatedAt: now,
-        consumedAt: now,
-      };
+      const resultTransfer: OrchestrationV2ContextTransfer | undefined = alreadyReported
+        ? undefined
+        : {
+            id: yield* idAllocator.allocate.contextTransfer({
+              sourceThreadId: childThreadId,
+              targetThreadId: parentThreadId,
+              type: "subagent_result",
+            }),
+            type: "subagent_result",
+            sourceThreadId: childThreadId,
+            targetThreadId: parentThreadId,
+            sourcePoint: {
+              ...contextSourcePointForRun(childProjection, childRun),
+              ...(result.turnItemId === null ? {} : { turnItemId: result.turnItemId }),
+            },
+            basePoint: null,
+            sourceProviderInstanceId: childRun.providerInstanceId,
+            targetProviderInstanceId:
+              parentRun?.providerInstanceId ?? parentProjection.thread.providerInstanceId,
+            targetRunId: parentRun?.id ?? null,
+            status: "consumed",
+            resolution: null,
+            createdBy: "system",
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+            consumedAt: now,
+          };
 
       const completionEvents: ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">> = [
         {
@@ -17074,14 +17082,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 },
               },
             ]),
-        {
-          type: "context-transfer.created",
-          threadId: parentThreadId,
-          ...(parentRun === undefined ? {} : { runId: parentRun.id }),
-          providerInstanceId: childRun.providerInstanceId,
-          occurredAt: now,
-          payload: resultTransfer,
-        },
+        ...(resultTransfer === undefined
+          ? []
+          : [
+              {
+                type: "context-transfer.created" as const,
+                threadId: parentThreadId,
+                ...(parentRun === undefined ? {} : { runId: parentRun.id }),
+                providerInstanceId: childRun.providerInstanceId,
+                occurredAt: now,
+                payload: resultTransfer,
+              },
+            ]),
       ];
       yield* writeSystemEvents(completionEvents, [], { updateDelegatedCompletionOnly: true });
       yield* releaseFinishedDelegateSessions(childThreadId, childRun.id, task.id);
@@ -18996,7 +19008,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             candidate.childThreadId === command.threadId &&
             isOrchestrationV2WorkActive(candidate.status),
         );
-        if (input.requireLive === true && task === undefined) {
+        const refuseUnlessReplay = Effect.gen(function* () {
           const replay = yield* commandReceipts
             .getByCommandId(command.commandId)
             .pipe(mapDispatchError(command));
@@ -19007,50 +19019,109 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cause: `Task ${input.taskId} is no longer active on this thread; nothing was stopped.`,
             });
           }
+        });
+        if (input.requireLive === true && task === undefined) {
+          yield* refuseUnlessReplay;
         }
-        const child = yield* projectionStore
-          .getThreadRecords(
-            command.threadId,
-            ["runs", "messages", "subagents", "providerThreads"],
-            { messageRoles: ["user"] },
-          )
-          .pipe(mapDispatchError(command));
-        const followUpRun = child.runs
-          .filter((run) => run.delegatedTaskId === input.taskId)
-          .toSorted((a, b) => b.ordinal - a.ordinal)[0];
-        const unsettled =
-          followUpRun === undefined
-            ? child.thread.forkedFrom?.type === "node" &&
-              child.thread.forkedFrom.nodeId === input.taskId &&
-              progressAfterTurn(child).state !== "result_available"
-            : delegatedTaskTerminalStatus(runOutcome(followUpRun)) === null ||
-              delegatedTaskAwaitsWork(delegatedTaskRuns(child, input.taskId), child);
         yield* threadDispatch.withLock(
           command.threadId,
           Effect.gen(function* () {
+            const readChild = () =>
+              projectionStore
+                .getThreadRecords(
+                  command.threadId,
+                  ["runs", "messages", "subagents", "providerThreads"],
+                  { messageRoles: ["user"] },
+                )
+                .pipe(mapDispatchError(command));
+            const checkTaskState = Effect.fnUntraced(function* (
+              child: Effect.Success<ReturnType<typeof readChild>>,
+            ) {
+              const taskRuns = delegatedTaskRuns(child, input.taskId);
+              const followUpRun = child.runs
+                .filter((run) => run.delegatedTaskId === input.taskId)
+                .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+              const isOriginalTask =
+                child.thread.forkedFrom?.type === "node" &&
+                child.thread.forkedFrom.nodeId === input.taskId;
+              const taskResultRun =
+                taskRuns.length > 0 ? delegatedTaskResultRun(taskRuns) : undefined;
+              const otherFollowUpRunIds =
+                taskRuns.length === 0 && isOriginalTask
+                  ? new Set(
+                      [
+                        ...new Set(
+                          child.runs.flatMap((run) =>
+                            run.delegatedTaskId !== undefined &&
+                            run.delegatedTaskId !== input.taskId
+                              ? [run.delegatedTaskId]
+                              : [],
+                          ),
+                        ),
+                      ].flatMap((otherId) =>
+                        delegatedTaskRuns(child, otherId).map((run) => run.id),
+                      ),
+                    )
+                  : new Set<RunId>();
+              const originalChild =
+                otherFollowUpRunIds.size === 0
+                  ? child
+                  : {
+                      ...child,
+                      runs: child.runs.filter((run) => !otherFollowUpRunIds.has(run.id)),
+                    };
+              const originalReported =
+                input.requireLive === true && taskRuns.length === 0 && isOriginalTask
+                  ? (yield* projectionStore
+                      .getThreadRecords(command.threadId, ["contextTransfers"])
+                      .pipe(mapDispatchError(command))).contextTransfers.some(
+                      (transfer) =>
+                        transfer.type === "subagent_result" &&
+                        transfer.sourceThreadId === command.threadId &&
+                        transfer.targetThreadId === input.parentThreadId &&
+                        (transfer.sourcePoint.runId === undefined ||
+                          originalChild.runs.some(
+                            (run) =>
+                              run.id === transfer.sourcePoint.runId &&
+                              delegatedTaskTerminalStatus(runOutcome(run)) !== null,
+                          )),
+                    )
+                  : false;
+              const unsettled =
+                taskRuns.length > 0
+                  ? taskResultRun === undefined ||
+                    delegatedTaskTerminalStatus(runOutcome(taskResultRun)) === null ||
+                    delegatedTaskAwaitsWork(taskRuns, child)
+                  : isOriginalTask &&
+                    !originalReported &&
+                    progressAfterTurn(originalChild).state !== "result_available";
+              const activeRun = child.runs
+                .filter(isLiveRun)
+                .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+              return { followUpRun, activeRun, unsettled };
+            });
+
+            const before = yield* readChild();
+            const beforeState = yield* checkTaskState(before);
+            // Under both locks, requireLive refuses once the task's own run and awaited work settled.
+            if (input.requireLive === true && !beforeState.unsettled) {
+              yield* refuseUnlessReplay;
+            }
             // Hold intake closed until descendants stop and this thread's Stop commits.
             yield* input.stopDescendants((command) =>
               commandThreadId(command) === input.command.threadId
                 ? dispatchWithReceiptEffect(command)
                 : dispatchWithReceipt(command),
             );
-            const child = yield* projectionStore
-              .getThreadRecords(
-                command.threadId,
-                ["runs", "messages", "subagents", "providerThreads"],
-                { messageRoles: ["user"] },
-              )
-              .pipe(mapDispatchError(command));
-            const followUpRun = child.runs
-              .filter((run) => run.delegatedTaskId === input.taskId)
-              .toSorted((a, b) => b.ordinal - a.ordinal)[0];
-            const activeRun = child.runs
-              .filter(isLiveRun)
-              .toSorted((a, b) => b.ordinal - a.ordinal)[0];
-            const cancelledRun = followUpRun ?? activeRun ?? progressAfterTurn(child).resultRun;
+            const child = yield* readChild();
+            const state = yield* checkTaskState(child);
+            const cancelledRun =
+              state.followUpRun ?? state.activeRun ?? progressAfterTurn(child).resultRun;
             const now = yield* DateTime.now;
+            // Preserve the pre-stopDescendants unsettled decision so stopping the last awaited child
+            // still commits cancelledRunId instead of letting the task settle as completed.
             const cancelledTask =
-              task !== undefined && unsettled && cancelledRun !== undefined
+              task !== undefined && beforeState.unsettled && cancelledRun !== undefined
                 ? { ...task, cancelledRunId: cancelledRun.id, updatedAt: now }
                 : undefined;
             // The marker, Stop receipt and interrupt outbox commit together under both locks.

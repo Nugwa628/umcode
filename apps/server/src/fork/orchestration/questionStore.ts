@@ -699,6 +699,7 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
     threadIds: ReadonlyArray<string>,
     reason: string,
     scope: "all" | "non_blocking",
+    createdAtMax?: string,
   ): StoreResult<Closed> =>
     guard(
       "Could not cancel the questions.",
@@ -708,12 +709,17 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
           const at = yield* now;
           const rows = yield* sql<QuestionDb>`SELECT * FROM fork_orch_questions
             WHERE status = 'open' AND asker_thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))
-              AND (${scope === "all" ? 1 : 0} = 1 OR blocking = 0)`;
+              AND (${scope === "all" ? 1 : 0} = 1 OR blocking = 0)
+              AND (${createdAtMax === undefined ? 1 : 0} = 1 OR created_at <= ${createdAtMax ?? ""})`;
           const closed = yield* cancelRows(rows, reason, at);
           if (scope === "all") {
             yield* sql`UPDATE fork_orch_outbox SET state = 'abandoned', last_error = ${QUESTION_CLOSED}, updated_at = ${at}
               WHERE kind = 'question_answer' AND state = 'pending'
-                AND thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))`;
+                AND thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))
+                AND (${createdAtMax === undefined ? 1 : 0} = 1
+                  OR subject_id IN (
+                    SELECT question_id FROM fork_orch_questions WHERE created_at <= ${createdAtMax ?? ""}
+                  ))`;
           }
           return { rows: closed };
         }),

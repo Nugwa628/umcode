@@ -47,7 +47,7 @@ import {
   snapshotQuestionIds,
   subtreeThreadIds,
 } from "./questions.ts";
-import { OrchStore, type OrchStoreError } from "./store.ts";
+import { OrchStore, OrchStoreError } from "./store.ts";
 
 /** Past this many threads a cancel refuses rather than stop work it did not check. */
 export const cancelLimits = { maxCollected: 2_000 };
@@ -124,12 +124,34 @@ const exceeds = (modes: Modes, ceiling: Modes): "runtime" | "interaction" | null
       ? "interaction"
       : null;
 
+const isoOf = (value: unknown): string | undefined => {
+  if (DateTime.isDateTime(value)) return DateTime.formatIso(value);
+  if (typeof value === "string") {
+    const parsed = DateTime.make(value);
+    return Option.isSome(parsed) ? DateTime.formatIso(parsed.value) : undefined;
+  }
+  return undefined;
+};
+
+const afterCutoff = (timestamp: unknown, cutoffMs: number | undefined): boolean => {
+  if (cutoffMs === undefined) return false;
+  const ms = DateTime.isDateTime(timestamp)
+    ? DateTime.toEpochMillis(timestamp)
+    : typeof timestamp === "string"
+      ? Date.parse(timestamp)
+      : Number.NaN;
+  return Number.isFinite(ms) && ms > cutoffMs;
+};
+
 /** Live reads only: every descendant of `start`, through subagents, linked records, scripts and their live workers. */
 export const collect = Effect.fn("OrchCancel.collect")(function* (
   services: Services,
   start: string,
+  cutoffAt?: string,
 ) {
   const { threads, jobs } = services;
+  const parsedCutoff = cutoffAt === undefined ? Number.NaN : Date.parse(cutoffAt);
+  const cutoffMs = Number.isFinite(parsedCutoff) ? parsedCutoff : undefined;
   const found: Collected = {
     threads: new Map(),
     jobs: new Map(),
@@ -155,6 +177,7 @@ export const collect = Effect.fn("OrchCancel.collect")(function* (
     const records = yield* threads.getThreadRecords(ThreadId.make(current), ["subagents"]);
     for (const task of records.subagents) {
       if (task.origin !== "app_owned" || !ACTIVE.has(task.status)) continue;
+      if (afterCutoff(task.startedAt, cutoffMs)) continue;
       if (task.remoteChild !== undefined) {
         found.linked.set(task.id, { ownerThreadId: current, taskId: task.id });
       } else {
@@ -166,6 +189,7 @@ export const collect = Effect.fn("OrchCancel.collect")(function* (
       const open = yield* jobs.openJobsByCallerThread(current);
       for (const job of open) {
         if (job.runId === null || job.state === "ended") continue;
+        if (afterCutoff(job.createdAt, cutoffMs)) continue;
         found.jobs.set(job.runId, { job, modes: modesOfPayload(job.payloadJson) });
         const live = yield* jobs.liveWorkersOfRun(job.runId);
         for (const worker of live) {
@@ -336,6 +360,7 @@ export interface ExecuteInput {
   readonly run?: RunCancel | undefined;
   readonly reason: string;
   readonly stopped: Set<string>;
+  readonly scoped?: boolean | undefined;
 }
 
 /** Resolved: stopped, already terminal, or held back by the ceiling for good. Unresolved: a stop or read failed and must be retried. */
@@ -375,6 +400,7 @@ const lookupStopReceipt = Effect.fn("OrchCancel.lookupStopReceipt")(function* (
           threadId: receipt.value.threadId,
           commandType: receipt.value.commandType,
           status: receipt.value.status,
+          acceptedAt: DateTime.formatIso(receipt.value.acceptedAt),
         }
       : null;
   }
@@ -529,9 +555,19 @@ const stopTaskAsOwner = Effect.fn("OrchCancel.stopTask")(function* (
     const child = yield* services.threads.getThreadShell(ThreadId.make(childThreadId));
     if (child !== null && exceeds(child, plan.effectiveCeiling) !== null) return "resolved";
   }
+  if (input.scoped === true && !(yield* taskActive(services, ownerId, taskId))) {
+    input.stopped.add(taskId);
+    return "resolved";
+  }
   const scope = ownerScopeOf(input.scope, ownerId, owner.providerInstanceId);
   const ran = yield* exitUnlessInterrupted(
-    input.run(scope, { taskId: NodeId.make(taskId), reason: input.reason }),
+    input.scoped === true
+      ? input.run(
+          scope,
+          { taskId: NodeId.make(taskId), reason: input.reason },
+          { requireLive: true, stopDescendants: false },
+        )
+      : input.run(scope, { taskId: NodeId.make(taskId), reason: input.reason }),
   );
   if (Exit.isFailure(ran) && (yield* taskActive(services, ownerId, taskId))) {
     return yield* failedStop(`task ${taskId}`, ran.cause);
@@ -641,6 +677,38 @@ const warnQuestions = (error: unknown) =>
     message: String(error),
   });
 
+/** Accepted Stop receipt timestamp for `childThreadId`, failing on transient read errors so callers retry before widening cutoffs. */
+export const lookupAcceptedStopCutoff = Effect.fn("OrchCancel.lookupAcceptedStopCutoff")(function* (
+  stopCommandId: string,
+  childThreadId: string,
+) {
+  const receipts = Option.getOrUndefined(yield* Effect.serviceOption(CommandReceiptStoreV2));
+  const receipt =
+    receipts !== undefined
+      ? yield* receipts.getByCommandId(CommandId.make(stopCommandId)).pipe(
+          Effect.map((found) =>
+            Option.isSome(found)
+              ? {
+                  aggregateKind: "thread",
+                  threadId: found.value.threadId,
+                  commandType: found.value.commandType,
+                  status: found.value.status,
+                  acceptedAt: DateTime.formatIso(found.value.acceptedAt),
+                }
+              : null,
+          ),
+          Effect.mapError(
+            (cause) => new OrchStoreError({ message: "Could not read the Stop receipt.", cause }),
+          ),
+        )
+      : yield* Effect.try({
+          try: () => readStopReceipt(stopCommandId),
+          catch: (cause) =>
+            new OrchStoreError({ message: "Could not read the Stop receipt.", cause }),
+        });
+  return isAcceptedStopFor(receipt, childThreadId) ? isoOf(receipt?.acceptedAt) : undefined;
+});
+
 /** Persists concrete stop actions before execution and atomically acknowledges only resolved ones. */
 export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (input: {
   readonly ownerThreadId: string;
@@ -651,10 +719,23 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   readonly persisted?: PersistedCascadePlan | undefined;
   readonly sweepPending?: boolean | undefined;
   readonly bound?: boolean | undefined;
+  readonly cutoffAt?: string | undefined;
   readonly activate?: (() => Effect.Effect<boolean, OrchStoreError>) | undefined;
   readonly discard?: (() => Effect.Effect<boolean, OrchStoreError>) | undefined;
+  readonly recordCutoff?:
+    | ((
+        cutoffAt: string | undefined,
+      ) => Effect.Effect<
+        | { readonly active: false }
+        | { readonly active: true; readonly cutoffAt: string | undefined },
+        OrchStoreError
+      >)
+    | undefined;
   readonly recordPlan?:
-    | ((plan: PersistedCascadePlan) => Effect.Effect<PersistedCascadePlan, OrchStoreError>)
+    | ((
+        plan: PersistedCascadePlan,
+        cutoffAt?: string,
+      ) => Effect.Effect<PersistedCascadePlan | null, OrchStoreError>)
     | undefined;
   readonly acknowledge?:
     | ((
@@ -687,13 +768,88 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     }
     if (input.activate !== undefined && !(yield* input.activate())) return true;
   }
+  let cutoffAt = input.cutoffAt;
+  if (input.bound !== true && cutoffAt === undefined && input.taskId !== undefined) {
+    // Prefer the immutable accepted Stop receipt over task.completedAt, which can land later.
+    if (input.stopCommandId !== undefined) {
+      const receiptRead = yield* lookupStopReceipt(services, input.stopCommandId).pipe(
+        Effect.map((receipt) => ({ _tag: "Found" as const, receipt })),
+        Effect.catch((error: unknown) => Effect.succeed({ _tag: "Transient" as const, error })),
+      );
+      if (receiptRead._tag === "Transient") {
+        yield* Effect.logWarning(
+          "Deferring unbound Stop cascade: could not read Stop receipt cutoff.",
+          {
+            ownerThreadId: input.ownerThreadId,
+            childThreadId: input.childThreadId,
+            taskId: input.taskId,
+            stopCommandId: input.stopCommandId,
+            error: receiptRead.error,
+          },
+        );
+        return false;
+      }
+      if (isAcceptedStopFor(receiptRead.receipt, input.childThreadId)) {
+        cutoffAt = isoOf(receiptRead.receipt?.acceptedAt);
+      }
+    }
+    if (cutoffAt === undefined) {
+      const ownerRead = yield* threads
+        .getThreadRecords(ThreadId.make(input.ownerThreadId), ["subagents"], {
+          subagentIds: [NodeId.make(input.taskId)],
+        })
+        .pipe(
+          Effect.map((records) => ({ _tag: "Found" as const, records })),
+          Effect.catch((error: unknown) => {
+            const gone =
+              typeof error === "object" &&
+              error !== null &&
+              "cause" in error &&
+              typeof error.cause === "object" &&
+              error.cause !== null &&
+              "_tag" in error.cause &&
+              error.cause._tag === "ProjectionStoreThreadNotFoundError";
+            return Effect.succeed(
+              gone ? ({ _tag: "Gone" } as const) : ({ _tag: "Transient", error } as const),
+            );
+          }),
+        );
+      if (ownerRead._tag === "Transient") {
+        // Keep the unbound journal pending until the cutoff can be established; never rescan unbounded.
+        yield* Effect.logWarning(
+          "Deferring unbound Stop cascade: could not read stopped task cutoff.",
+          {
+            ownerThreadId: input.ownerThreadId,
+            childThreadId: input.childThreadId,
+            taskId: input.taskId,
+            error: ownerRead.error,
+          },
+        );
+        return false;
+      }
+      const stoppedTask =
+        ownerRead._tag === "Found"
+          ? ownerRead.records.subagents.find((candidate) => candidate.id === input.taskId)
+          : undefined;
+      cutoffAt = isoOf(stoppedTask?.completedAt);
+      if (cutoffAt === undefined && stoppedTask?.cancelledRunId != null) {
+        cutoffAt = isoOf(stoppedTask.updatedAt);
+      }
+    }
+  }
+  if (input.bound !== true && input.recordCutoff !== undefined) {
+    // Persist/adopt the canonical stored cutoff and exit if another drain already settled this Stop.
+    const recorded = yield* input.recordCutoff(cutoffAt);
+    if (!recorded.active) return true;
+    cutoffAt = recorded.cutoffAt;
+  }
   if (input.bound === true) {
     // Only the questions snapshotted with the Stop; a failure keeps the journal open for a retry.
     yield* closeQuestionIds(input.persisted?.questionIds ?? [], QUESTIONS_CANCELLED).pipe(
       Effect.provideService(OrchStore, store),
     );
   } else {
-    yield* closeSubtree(input.childThreadId, [], QUESTIONS_CANCELLED).pipe(
+    yield* closeSubtree(input.childThreadId, [], QUESTIONS_CANCELLED, cutoffAt).pipe(
       Effect.provideService(OrchStore, store),
       Effect.catch(warnQuestions),
     );
@@ -706,7 +862,7 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     freshCeiling = ceilingOf([owner, child]);
     // A bound plan was snapshotted under the cancel's barrier; work started since is not part of it.
     const collected =
-      input.bound === true ? undefined : yield* collect(services, input.childThreadId);
+      input.bound === true ? undefined : yield* collect(services, input.childThreadId, cutoffAt);
     if (collected?.overflow === true) {
       yield* Effect.logWarning("A cancelled task's subtree is too large to cascade into.", {
         childThreadId: input.childThreadId,
@@ -729,8 +885,9 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   }
   const activePlan =
     input.recordPlan !== undefined
-      ? yield* input.recordPlan({ effectiveCeiling, actions: merged })
+      ? yield* input.recordPlan({ effectiveCeiling, actions: merged }, cutoffAt)
       : { effectiveCeiling, actions: merged };
+  if (activePlan === null) return true;
   const at = yield* DateTime.now;
   const run = cancelRunner;
   const scope = {
@@ -759,6 +916,7 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     run,
     reason: "stopped because its owner task was cancelled",
     stopped: new Set<string>(),
+    ...(input.bound === true || cutoffAt !== undefined ? { scoped: true } : {}),
   });
   if (input.acknowledge !== undefined) {
     const canFinish = unresolved.length === 0 && !sweepActive();

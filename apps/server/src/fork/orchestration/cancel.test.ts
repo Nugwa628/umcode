@@ -1501,6 +1501,7 @@ it.effect("readStopReceipt returns receipt metadata from statev2.sqlite for Stop
         threadId: "worker",
         commandType: "thread.stop",
         status: "rejected",
+        acceptedAt: "2026-01-01T00:00:00.000Z",
       });
       expect(readStopReceipt("cmd-other-thread")?.threadId).toBe("other");
       expect(readStopReceipt("cmd-other-type")?.commandType).toBe("thread.turn.start");
@@ -1509,6 +1510,7 @@ it.effect("readStopReceipt returns receipt metadata from statev2.sqlite for Stop
         threadId: "worker",
         commandType: "thread.stop",
         status: "accepted",
+        acceptedAt: "2026-01-01T00:00:00.000Z",
       });
     } finally {
       close();
@@ -2047,3 +2049,64 @@ it.effect("refuses a direct Stop, with no upstream call, when its snapshot canno
     expect(yield* journalStates(real)).toEqual([]);
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect(
+  "scoped delayed cascades skip already-terminal tasks and pass requireLive + stopDescendants: false for live ones",
+  () => {
+    const fake = tree();
+    fake.child("lead", "worker-live", "task-live");
+    fake.child("lead", "worker-done", "task-done");
+    fake.threads.get("lead")!.tasks.find((entry) => entry.id === "task-done")!.status = "completed";
+    const calls: Array<{
+      readonly taskId: string;
+      readonly options:
+        | { readonly requireLive?: boolean; readonly stopDescendants?: boolean }
+        | undefined;
+    }> = [];
+    const run = (
+      _scope: McpInvocationContext.McpThreadInvocationScope,
+      input: OrchestratorMcpTaskCancelInput,
+      options?: { readonly requireLive?: boolean; readonly stopDescendants?: boolean },
+    ) =>
+      Effect.sync(() => {
+        calls.push({ taskId: input.taskId, options });
+        return cancelled;
+      });
+    return Effect.gen(function* () {
+      const store = yield* seed;
+      rememberCancelRunner(run as never);
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "task-lead",
+        state: "prepared",
+        bound: true,
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [
+            {
+              _tag: "Task",
+              taskId: "task-done",
+              ownerThreadId: "lead",
+              childThreadId: "worker-done",
+            },
+            {
+              _tag: "Task",
+              taskId: "task-live",
+              ownerThreadId: "lead",
+              childThreadId: "worker-live",
+            },
+          ],
+          questionIds: [],
+        },
+      } as never);
+      const task = fake.threads.get("root")!.tasks.find((entry) => entry.id === "task-lead")!;
+      task.status = "cancelled";
+      task.cancelledRunId = "run-1";
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(calls).toEqual([
+        { taskId: "task-live", options: { requireLive: true, stopDescendants: false } },
+      ]);
+    }).pipe(Effect.provide(env(fake, true)));
+  },
+);
