@@ -1479,7 +1479,7 @@ it.effect("never lets an edited spec-reviewer role delegate or lead", () => {
       roleSource: "orch_delegate",
     });
     yield* resolveMembership("rev");
-    expect(agentPolicyOf("rev")).toMatchObject({ kind: "worker", planReviewer: true });
+    expect(agentPolicyOf("rev")).toMatchObject({ kind: "worker" });
     const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
     const refusal = yield* delegateRouted(scopeOf("rev"), input(), runWith(seen)).pipe(Effect.flip);
     expect(refusal.message).toContain("does not delegate");
@@ -1489,3 +1489,192 @@ it.effect("never lets an edited spec-reviewer role delegate or lead", () => {
     Effect.provide(Layer.mergeAll(env(fake), absentReceipts())),
   );
 });
+
+const PART_REFUSAL = "is the worker part of `fanout-orchestrator`; only a fanout-orchestrator";
+
+const partCaller = (
+  threadId: string,
+  roleSlug: string | null,
+  depth = 1,
+  parentThreadId = "root",
+) =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId,
+      rootThreadId: "root",
+      parentThreadId,
+      depth,
+      kind: "subagent",
+      roleSlug,
+      roleSource: "orch_delegate",
+      source: "delegate",
+    });
+    putMember(threadId, {
+      rootThreadId: "root",
+      depth,
+      kind: "subagent",
+      parentThreadId,
+      roleSlug,
+    });
+  });
+
+const delegatesAs = (
+  threadId: string,
+  roleSlug: string,
+  seen: Array<OrchestratorMcpDelegateTaskInput>,
+) => delegateRouted(scopeOf(threadId), input(), runWith(seen), { roleSlug });
+
+const partWorld = (...callers: ReadonlyArray<readonly [id: string, parent: string]>) => {
+  resetRolesSnapshotForTests();
+  const fake = world();
+  for (const [id, parent] of callers) fake.child(parent, id, `task-${id}`);
+  return fake;
+};
+
+it.effect(
+  "refuses a worker part to the root and a lead at the final guard, reserving nothing",
+  () => {
+    const fake = partWorld(["lead", "root"]);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* partCaller("lead", "lead");
+      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+      for (const threadId of ["root", "lead"]) {
+        const refusal = yield* delegatesAs(threadId, "mechanical-implementer", seen).pipe(
+          Effect.flip,
+        );
+        expect(refusal.message, threadId).toContain(PART_REFUSAL);
+      }
+      expect(seen).toHaveLength(0);
+      expect(yield* store.liveReservations("root")).toHaveLength(0);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect("lets a fan-out launch its own worker part and records the worker role", () => {
+  const fake = partWorld(["fan", "root"]);
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* partCaller("fan", "fanout-orchestrator");
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const delegated = yield* delegatesAs("fan", "mechanical-implementer", seen);
+    expect(seen).toHaveLength(1);
+    expect(delegated.result.taskId).toBe("task-1");
+    expect(yield* store.getMember("child-1")).toMatchObject({
+      parentThreadId: "fan",
+      roleSlug: "mechanical-implementer",
+    });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("refuses a fan-out below depth 2 and a launch at the depth that cannot delegate", () => {
+  const fake = partWorld(["fan", "root"], ["shard", "fan"], ["mid", "root"], ["deep", "mid"]);
+  return Effect.gen(function* () {
+    yield* partCaller("fan", "fanout-orchestrator");
+    yield* partCaller("shard", "fanout-orchestrator", 2, "fan");
+    yield* partCaller("mid", "lead");
+    yield* partCaller("deep", "lead", 2, "mid");
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const nested = yield* delegatesAs("shard", "fanout-orchestrator", seen).pipe(Effect.flip);
+    expect(nested.message).toContain(
+      "You are a fan-out; launch lanes as `mechanical-implementer`, not another fan-out.",
+    );
+    const tooDeep = yield* delegatesAs("deep", "fanout-orchestrator", seen).pipe(Effect.flip);
+    expect(tooDeep.message).toContain("a child here is at depth 3 of 3 and cannot delegate");
+    yield* delegatesAs("root", "fanout-orchestrator", seen);
+    yield* delegatesAs("deep", "lead", seen);
+    expect(seen).toHaveLength(2);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("lets a depth-1 fan-out shard into a depth-2 fan-out that counts against the cap", () => {
+  const fake = partWorld(["fan", "root"]);
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    applyMode(yield* store.putMode("root", { enabled: true, maxActive: 2, source: "owner" }, 1));
+    yield* partCaller("fan", "fanout-orchestrator");
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const delegated = yield* delegatesAs("fan", "fanout-orchestrator", seen);
+    expect(seen).toHaveLength(1);
+    expect(delegated.result.taskId).toBe("task-1");
+    expect(yield* store.getMember("child-1")).toMatchObject({
+      parentThreadId: "fan",
+      depth: 2,
+      roleSlug: "fanout-orchestrator",
+    });
+    expect(yield* store.liveReservations("root")).toHaveLength(1);
+    const full = yield* delegatesAs("fan", "fanout-orchestrator", seen).pipe(Effect.flip);
+    expect(full.message).toContain("already runs 2 agents (limit 2)");
+    expect(yield* store.liveReservations("root")).toHaveLength(1);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("refuses a depth-2 fan-out when the depth limit is 2", () => {
+  const fake = partWorld(["fan", "root"]);
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    applyMode(yield* store.putMode("root", { enabled: true, maxDepth: 2, source: "owner" }, 1));
+    yield* partCaller("fan", "fanout-orchestrator");
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const refusal = yield* delegatesAs("fan", "fanout-orchestrator", seen).pipe(Effect.flip);
+    expect(refusal.message).toContain("a child here is at depth 2 of 2 and cannot delegate");
+    expect(seen).toHaveLength(0);
+    expect(yield* store.liveReservations("root")).toHaveLength(0);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("does not apply the launch gate to a recorded replay of the same request", () => {
+  const fake = partWorld();
+  return Effect.gen(function* () {
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const first = yield* delegateRouted(
+      scopeOf("root"),
+      input({ clientRequestId: "replay-1" }),
+      runWith(seen),
+      { roleSlug: "fanout-orchestrator" },
+    );
+    expect(first.result.taskId).toBe("task-1");
+    const again = yield* delegateRouted(
+      scopeOf("root"),
+      input({ clientRequestId: "replay-1" }),
+      runWith(seen),
+      { roleSlug: "fanout-orchestrator" },
+    );
+    expect(again.result.taskId).toBe("task-1");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect(
+  "does not regress a newer task_id or reopen ended_at when a delegate finalizer finishes late",
+  () => {
+    const fake = world();
+    return Effect.gen(function* () {
+      yield* allowRoleless;
+      const store = yield* OrchStore;
+      const childId = childOf("late-finalizer");
+      yield* forkDelegate(
+        scopeOf("root"),
+        input({ clientRequestId: "late-finalizer" as never }),
+        () =>
+          Effect.gen(function* () {
+            yield* store.upsertMember({
+              threadId: childId,
+              rootThreadId: "root",
+              parentThreadId: "root",
+              depth: 1,
+              kind: "subagent",
+              taskId: "task-2",
+              source: "follower",
+            });
+            yield* store.markEnded(childId, "2026-01-02T00:00:00.000Z");
+            return resultOf("task-1", childId);
+          }).pipe(Effect.orDie),
+      );
+      expect(yield* store.getMember(childId)).toMatchObject({
+        taskId: "task-2",
+        endedAt: "2026-01-02T00:00:00.000Z",
+      });
+    }).pipe(Effect.provide(env(fake)));
+  },
+);

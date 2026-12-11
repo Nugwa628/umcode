@@ -294,6 +294,7 @@ export interface ThreadDetailScreenProps {
   readonly composerDraftKey: string | null;
   readonly followUpBehavior: FollowUpBehavior;
   readonly canSteerActiveTurn: boolean;
+  readonly canRestartActiveTurn: boolean;
   readonly isSavingQueuedEdit: boolean;
   readonly onCancelQueuedRunEdit: () => void;
   readonly onRemoveQueuedEditAttachment: (attachmentId: string) => void;
@@ -2038,13 +2039,17 @@ function ThreadDetailBody(
                         }
                         interactionLocked={props.draftMode?.interactionLocked}
                         draftKey={props.composerDraftKey ?? undefined}
-                        followUpBehavior={
+                        followUpBehavior={props.followUpBehavior}
+                        approvalRedirect={
                           props.activePendingApprovals.length > 0 &&
                           props.activePendingUserInput === null
-                            ? "steer"
-                            : props.followUpBehavior
+                            ? props.activePendingApprovals[0]?.supportsFeedback
+                              ? "feedback"
+                              : "decline"
+                            : null
                         }
                         canSteerActiveTurn={props.canSteerActiveTurn}
+                        canRestartActiveTurn={props.canRestartActiveTurn}
                         hidden={composerSlotHidden}
                         queuedEdit={
                           props.queuedRunEdit === null

@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
@@ -1272,6 +1273,220 @@ export const PLAN_DECISIONS_V16_MIGRATION: ReadonlyArray<string> = [
   END`,
 ];
 
+export const PLAN_EXCLUSIVE_RESOURCE_MIGRATION: ReadonlyArray<string> = [
+  `ALTER TABLE fork_orch_plan_nodes ADD COLUMN exclusive_resource TEXT
+    CHECK (exclusive_resource IS NULL OR (length(exclusive_resource) BETWEEN 1 AND 48 AND exclusive_resource NOT GLOB '*[^a-z0-9._:-]*'))`,
+  `CREATE UNIQUE INDEX fork_orch_plan_nodes_running_resource ON fork_orch_plan_nodes (plan_id, exclusive_resource)
+    WHERE exclusive_resource IS NOT NULL AND status = 'running'`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn18_ins BEFORE INSERT ON fork_orch_plan_nodes
+  WHEN NEW.exclusive_resource IS NOT NULL AND NEW.kind = 'decision'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N18 exclusive_resource is not valid on decision nodes');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn18_upd BEFORE UPDATE OF exclusive_resource ON fork_orch_plan_nodes
+  WHEN NEW.exclusive_resource IS NOT NULL AND NEW.kind = 'decision'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N18 exclusive_resource is not valid on decision nodes');
+  END`,
+  `DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn8`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn8 BEFORE UPDATE ON fork_orch_plan_nodes
+  WHEN OLD.status = 'done' AND NEW.status = 'done' AND (
+    NEW.stamp_id IS NOT OLD.stamp_id
+    OR NEW.verified_head_sha IS NOT OLD.verified_head_sha
+    OR NEW.base_commit_sha IS NOT OLD.base_commit_sha
+    OR NEW.base_source IS NOT OLD.base_source
+    OR NEW.launch_attempt_id IS NOT OLD.launch_attempt_id
+    OR NEW.thread_id IS NOT OLD.thread_id
+    OR NEW.worktree_path IS NOT OLD.worktree_path
+    OR NEW.owned_json IS NOT OLD.owned_json
+    OR NEW.produces_json IS NOT OLD.produces_json
+    OR NEW.consumes_json IS NOT OLD.consumes_json
+    OR NEW.done_via IS NOT OLD.done_via
+    OR NEW.attested_sha IS NOT OLD.attested_sha
+    OR NEW.review_slot IS NOT OLD.review_slot
+    OR NEW.base_tree IS NOT OLD.base_tree
+    OR NEW.reuse_thread_id IS NOT OLD.reuse_thread_id
+    OR NEW.spec IS NOT OLD.spec
+    OR NEW.exclusive_resource IS NOT OLD.exclusive_resource
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N8 done node evidence and contract fields are immutable');
+  END`,
+];
+
+const PLAN_NODES_V22_COLUMNS = `${PLAN_NODES_V15_COLUMNS}, spec, exclusive_resource`;
+
+export const PLAN_SCALE_V24_MIGRATION: ReadonlyArray<string> = [
+  ...CROSS_TABLE_NODE_TRIGGERS.map(([name]) => `DROP TRIGGER IF EXISTS ${name}`),
+  ...ARCHIVED_CHILD_TRIGGERS.map(([name]) => `DROP TRIGGER IF EXISTS ${name}`),
+  `CREATE TABLE fork_orch_plan_nodes_v23 (
+    plan_id              TEXT NOT NULL REFERENCES fork_orch_plans (plan_id),
+    node_id              TEXT NOT NULL CHECK (node_id GLOB '[a-z0-9]*' AND node_id NOT GLOB '*[^a-z0-9-]*' AND length(node_id) <= 48),
+    title                TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+    kind                 TEXT NOT NULL CHECK (kind IN ('seam','lane','build','review','decision','hotfix','milestone')),
+    status               TEXT NOT NULL CHECK (status IN ('pending','running','done','failed','blocked')),
+    allow_empty          INTEGER NOT NULL DEFAULT 0 CHECK (allow_empty IN (0,1)),
+    owned_json           TEXT NOT NULL DEFAULT '[]' CHECK (length(owned_json) <= 24000),
+    produces_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(produces_json) <= 6000),
+    consumes_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(consumes_json) <= 6000),
+    launch_attempt_id    TEXT CHECK (launch_attempt_id IS NULL OR (launch_attempt_id GLOB 'la_*' AND length(launch_attempt_id) <= 40)),
+    launch_count         INTEGER NOT NULL DEFAULT 0 CHECK (launch_count BETWEEN 0 AND 20),
+    dispatch_command_id  TEXT CHECK (dispatch_command_id IS NULL OR length(dispatch_command_id) <= 400),
+    client_request_alias TEXT CHECK (client_request_alias IS NULL OR length(client_request_alias) <= 256),
+    dispatch_epoch       INTEGER NOT NULL DEFAULT 0,
+    claimed_at           TEXT,
+    claim_root_head      TEXT CHECK (claim_root_head IS NULL OR (length(claim_root_head) IN (40,64) AND claim_root_head NOT GLOB '*[^0-9a-f]*')),
+    thread_id            TEXT,
+    task_id              TEXT,
+    worktree_path        TEXT CHECK (worktree_path IS NULL OR length(worktree_path) <= 1024),
+    base_commit_sha      TEXT CHECK (base_commit_sha IS NULL OR (length(base_commit_sha) IN (40,64) AND base_commit_sha NOT GLOB '*[^0-9a-f]*')),
+    base_source          TEXT CHECK (base_source IN ('prepared','manual','unknown')),
+    stamp_id             INTEGER,
+    verified_head_sha    TEXT CHECK (verified_head_sha IS NULL OR (length(verified_head_sha) IN (40,64) AND verified_head_sha NOT GLOB '*[^0-9a-f]*')),
+    artifact_path        TEXT CHECK (artifact_path IS NULL OR length(artifact_path) <= 100),
+    notes                TEXT CHECK (notes IS NULL OR length(notes) <= 1000),
+    sort_key             INTEGER NOT NULL,
+    revision             INTEGER NOT NULL,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    started_at           TEXT,
+    finished_at          TEXT,
+    last_thread_id       TEXT,
+    last_head            TEXT,
+    done_via             TEXT CHECK (done_via IS NULL OR done_via IN ('verify','report','direct','decision')),
+    attested_sha         TEXT ${shaColumnCheck("attested_sha")},
+    review_slot          TEXT CHECK (review_slot IS NULL OR (length(review_slot) BETWEEN 1 AND 48 AND review_slot NOT GLOB '*[^a-z0-9._:-]*')),
+    reuse_thread_id      TEXT,
+    base_tree            TEXT ${shaColumnCheck("base_tree")},
+    spec                 TEXT CHECK (spec IS NULL OR length(spec) <= 1000),
+    exclusive_resource   TEXT CHECK (exclusive_resource IS NULL OR (length(exclusive_resource) BETWEEN 1 AND 48 AND exclusive_resource NOT GLOB '*[^a-z0-9._:-]*')),
+    review_pending       INTEGER NOT NULL DEFAULT 0 CHECK (review_pending IN (0, 1)),
+    compacted_into       TEXT,
+    PRIMARY KEY (plan_id, node_id),
+    FOREIGN KEY (plan_id, node_id, stamp_id) REFERENCES fork_orch_plan_stamps (plan_id, node_id, stamp_id),
+    CHECK (kind NOT IN ('review','decision','milestone') OR owned_json = '[]'),
+    CHECK (kind <> 'decision' OR (status IN ('pending','done') AND launch_attempt_id IS NULL AND thread_id IS NULL)),
+    CHECK (kind <> 'milestone' OR (launch_attempt_id IS NULL AND thread_id IS NULL AND produces_json = '[]' AND consumes_json = '[]')),
+    CHECK (compacted_into IS NULL OR (status = 'done' AND kind <> 'milestone')),
+    CHECK (status <> 'running' OR launch_attempt_id IS NOT NULL),
+    CHECK ((launch_attempt_id IS NULL) = (claimed_at IS NULL)),
+    CHECK (launch_attempt_id IS NULL OR status IN ('running','done','failed','blocked')),
+    CHECK (
+      (base_source IS NULL AND base_commit_sha IS NULL)
+      OR (base_source = 'unknown' AND base_commit_sha IS NULL)
+      OR (base_source IN ('prepared','manual') AND base_commit_sha IS NOT NULL)
+    ),
+    CHECK ((stamp_id IS NULL) = (verified_head_sha IS NULL))
+  )`,
+  `INSERT INTO fork_orch_plan_nodes_v23 (${PLAN_NODES_V22_COLUMNS}, review_pending, compacted_into)
+    SELECT ${PLAN_NODES_V22_COLUMNS},
+      CASE WHEN n.kind IN ('seam','lane','build') AND n.status <> 'done' AND NOT EXISTS (
+        SELECT 1 FROM fork_orch_plans p
+        WHERE p.plan_id = n.plan_id AND p.review_state IN ('approved','owner_approved')
+          AND p.review_revision = p.structural_revision
+      ) THEN 1 ELSE 0 END,
+      NULL
+    FROM fork_orch_plan_nodes n`,
+  `DROP TABLE fork_orch_plan_nodes`,
+  `ALTER TABLE fork_orch_plan_nodes_v23 RENAME TO fork_orch_plan_nodes`,
+  findPlanDdl(PLAN_MIGRATION, "CREATE INDEX fork_orch_plan_nodes_running "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE INDEX fork_orch_plan_nodes_thread "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE UNIQUE INDEX fork_orch_plan_nodes_running_slot "),
+  findPlanDdl(
+    PLAN_EXCLUSIVE_RESOURCE_MIGRATION,
+    "CREATE UNIQUE INDEX fork_orch_plan_nodes_running_resource ",
+  ),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn1 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn2 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn3 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn4 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn5 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn6 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn7 "),
+  findPlanDdl(PLAN_EXCLUSIVE_RESOURCE_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn8 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn10 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn11 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn12 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn13 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn14_ins "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn14_upd "),
+  findPlanDdl(PLAN_DECISION_PREREQ_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn15 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn16 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn17_ins "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn17_upd "),
+  findPlanDdl(PLAN_EXCLUSIVE_RESOURCE_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn18_ins "),
+  findPlanDdl(PLAN_EXCLUSIVE_RESOURCE_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn18_upd "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_ins "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_upd "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_del "),
+  `CREATE UNIQUE INDEX fork_orch_plan_nodes_milestone ON fork_orch_plan_nodes (plan_id) WHERE kind = 'milestone'`,
+  `CREATE INDEX fork_orch_plan_nodes_live ON fork_orch_plan_nodes (plan_id) WHERE compacted_into IS NULL`,
+  `CREATE INDEX fork_orch_plan_findings_active
+    ON fork_orch_plan_findings (plan_id, CAST(substr(finding_id, 2) AS INTEGER) ASC)
+    WHERE status IN ('open', 'assigned')`,
+  `CREATE INDEX fork_orch_plan_findings_closed_node
+    ON fork_orch_plan_findings (plan_id, node_id, CAST(substr(finding_id, 2) AS INTEGER) DESC)
+    WHERE status NOT IN ('open', 'assigned')`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn19 BEFORE UPDATE OF compacted_into ON fork_orch_plan_nodes
+  WHEN OLD.compacted_into IS NOT NULL
+    OR NEW.compacted_into IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM fork_orch_plan_nodes m
+      WHERE m.plan_id = NEW.plan_id AND m.node_id = NEW.compacted_into
+        AND m.kind = 'milestone' AND m.status = 'done'
+    )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N19 compacted_into is set once, to a done milestone of the same plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn20 BEFORE INSERT ON fork_orch_plan_nodes
+  WHEN NEW.compacted_into IS NOT NULL
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N20 cannot insert pre-compacted node');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn21 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN OLD.kind = 'milestone' AND OLD.status = 'done' AND NEW.status <> 'done'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N21 cannot reopen completed milestone');
+  END`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN compacted_count INTEGER NOT NULL DEFAULT 0`,
+  `CREATE TABLE fork_orch_plan_landed_interfaces (
+    plan_id          TEXT NOT NULL REFERENCES fork_orch_plans (plan_id) ON DELETE CASCADE,
+    interface_name   TEXT NOT NULL,
+    producer_node_id TEXT NOT NULL,
+    PRIMARY KEY (plan_id, interface_name, producer_node_id)
+  )`,
+  ...CROSS_TABLE_NODE_TRIGGERS.map(([, ddl]) => ddl),
+  ...ARCHIVED_CHILD_TRIGGERS.map(([, ddl]) => ddl),
+];
+
+export const REVIEW_EXEMPT_KINDS: ReadonlySet<PlanNodeKind> = new Set([
+  "review",
+  "decision",
+  "hotfix",
+  "milestone",
+]);
+
+export function isNodeApproved(node: {
+  readonly kind: PlanNodeKind;
+  readonly reviewPending: boolean;
+}): boolean {
+  return REVIEW_EXEMPT_KINDS.has(node.kind) || !node.reviewPending;
+}
+
+export class PlanFindingsLimitExceeded extends Schema.TaggedError<PlanFindingsLimitExceeded>()(
+  "PlanFindingsLimitExceeded",
+  {
+    activeCount: Schema.Int,
+    reactivatingCount: Schema.Int,
+    limit: Schema.Int,
+  },
+) {}
+
+const isPlanFindingsLimitExceeded = Schema.is(PlanFindingsLimitExceeded);
+
+export const planFindingsLimitOf = (error: OrchStoreError): PlanFindingsLimitExceeded | null =>
+  isPlanFindingsLimitExceeded(error.cause) ? error.cause : null;
+
 export type PlanDoneVia = "verify" | "report" | "direct" | "decision";
 
 export type PlanEvidenceKind = "commit" | "tree";
@@ -1352,6 +1567,7 @@ export interface PlanNodeRow {
   readonly doneVia: PlanDoneVia | null;
   readonly attestedSha: string | null;
   readonly reviewSlot: string | null;
+  readonly exclusiveResource: string | null;
   readonly reuseThreadId: string | null;
   readonly baseTree: string | null;
   readonly artifactPath: string | null;
@@ -1363,6 +1579,8 @@ export interface PlanNodeRow {
   readonly updatedAt: string;
   readonly startedAt: string | null;
   readonly finishedAt: string | null;
+  readonly reviewPending: boolean;
+  readonly compactedInto: string | null;
 }
 
 export interface PlanEdgeRow {
@@ -1462,6 +1680,9 @@ export interface PlanSnapshot {
   readonly decisions: ReadonlyArray<PlanDecisionRow>;
   readonly stamps: ReadonlyArray<PlanStampRow>;
   readonly endedNodeIds: ReadonlySet<string>;
+  readonly compactedCount: number;
+  readonly landedInterfaces: ReadonlyArray<string>;
+  readonly landedProducers: ReadonlyMap<string, ReadonlyArray<string>>;
 }
 
 export interface PlanNodeCreateInput {
@@ -1477,6 +1698,8 @@ export interface PlanNodeCreateInput {
   readonly spec?: string | null | undefined;
   readonly sortKey?: number | undefined;
   readonly reviewSlot?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
+  readonly reviewPending?: boolean | undefined;
 }
 
 export interface PlanInitInput {
@@ -1488,7 +1711,9 @@ export interface PlanInitInput {
   readonly workspacePath?: string | null | undefined;
   readonly workspaceCommonDir?: string | null | undefined;
   readonly ambientFiles?: ReadonlyArray<string> | undefined;
-  readonly nodes?: ReadonlyArray<PlanNodeCreateInput> | undefined;
+  readonly nodes?:
+    | ReadonlyArray<PlanNodeCreateInput & { readonly done?: boolean | undefined }>
+    | undefined;
   readonly edges?:
     | ReadonlyArray<{ readonly nodeId: string; readonly dependsOn: string }>
     | undefined;
@@ -1509,9 +1734,81 @@ export interface PlanNodePatchInput {
   readonly spec?: string | null | undefined;
   readonly sortKey?: number | undefined;
   readonly reviewSlot?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
+  readonly amendAttemptId?: string | undefined;
   readonly expectedStatus?: PlanNodeStatus | undefined;
   readonly expectedAttemptId?: string | null | undefined;
   readonly expectedEpoch?: number | undefined;
+}
+
+export type ShapeWrite =
+  | {
+      readonly kind: "insertNode";
+      readonly input: PlanNodeCreateInput;
+      readonly deps: ReadonlyArray<string>;
+      readonly opIndex: number;
+      readonly opPrefix?: string | undefined;
+    }
+  | {
+      readonly kind: "patchNode";
+      readonly nodeId: string;
+      readonly patch: PlanNodePatchInput;
+      readonly deps?: ReadonlyArray<string> | undefined;
+      readonly opIndex: number;
+      readonly opPrefix?: string | undefined;
+    }
+  | {
+      readonly kind: "removeNode";
+      readonly nodeId: string;
+      readonly opIndex: number;
+      readonly opPrefix?: string | undefined;
+    };
+
+export interface ShapeApplyInput {
+  readonly writes: ReadonlyArray<ShapeWrite>;
+  readonly structural: boolean;
+  readonly reviewDelta?: ReadonlySet<string> | undefined;
+}
+
+export interface PlanCompactInput {
+  readonly nodeIds?: ReadonlyArray<string> | undefined;
+  readonly note?: string | undefined;
+  readonly at?: string | undefined;
+}
+
+export interface PlanCompactResult {
+  readonly milestone: PlanNodeRow | null;
+  readonly compactedIds: ReadonlyArray<string>;
+  readonly compactedCount: number;
+  readonly planRevision: number;
+  readonly invalidIds?: ReadonlyArray<string>;
+}
+
+export interface PlanFindingsQuery {
+  readonly statuses?: ReadonlyArray<PlanFindingStatus> | undefined;
+  readonly nodeId?: string | undefined;
+  readonly severity?: PlanFindingSeverity | undefined;
+  readonly afterNumber?: number | undefined;
+  readonly limit: number;
+}
+
+export interface PlanFindingsPage {
+  readonly findings: ReadonlyArray<PlanFindingRow>;
+  readonly hasMore: boolean;
+  readonly counts: {
+    readonly total: number;
+    readonly open: number;
+    readonly assigned: number;
+    readonly resolved: number;
+    readonly deferred: number;
+  };
+}
+
+export interface PlanCompactedProducer {
+  readonly nodeId: string;
+  readonly title: string;
+  readonly produces: ReadonlyArray<string>;
+  readonly notes: string | null;
 }
 
 export interface PlanNodeClaimInput {
@@ -1528,6 +1825,7 @@ export interface PlanNodeClaimInput {
   readonly baseTree?: string | null | undefined;
   readonly notes?: string | null | undefined;
   readonly allowFromFailed?: boolean | undefined;
+  readonly allowFromBlocked?: boolean | undefined;
 }
 
 export interface PlanNodeBindInput {
@@ -1647,6 +1945,7 @@ interface PlanDb {
   readonly review_reason: PlanReviewReason | null;
   readonly review_note: string | null;
   readonly reviewed_at: string | null;
+  readonly compacted_count: number;
 }
 
 interface PlanNodeDb {
@@ -1678,6 +1977,7 @@ interface PlanNodeDb {
   readonly done_via: PlanDoneVia | null;
   readonly attested_sha: string | null;
   readonly review_slot: string | null;
+  readonly exclusive_resource: string | null;
   readonly reuse_thread_id: string | null;
   readonly base_tree: string | null;
   readonly artifact_path: string | null;
@@ -1689,6 +1989,8 @@ interface PlanNodeDb {
   readonly updated_at: string;
   readonly started_at: string | null;
   readonly finished_at: string | null;
+  readonly review_pending: number;
+  readonly compacted_into: string | null;
 }
 
 interface PlanEdgeDb {
@@ -1864,6 +2166,7 @@ const toNode = (row: PlanNodeDb): PlanNodeRow => ({
   doneVia: row.done_via,
   attestedSha: row.attested_sha,
   reviewSlot: row.review_slot,
+  exclusiveResource: row.exclusive_resource,
   reuseThreadId: row.reuse_thread_id,
   baseTree: row.base_tree,
   artifactPath: row.artifact_path,
@@ -1875,6 +2178,8 @@ const toNode = (row: PlanNodeDb): PlanNodeRow => ({
   updatedAt: row.updated_at,
   startedAt: row.started_at,
   finishedAt: row.finished_at,
+  reviewPending: row.review_pending === 1,
+  compactedInto: row.compacted_into,
 });
 
 const toEdge = (row: PlanEdgeDb): PlanEdgeRow => ({
@@ -1977,6 +2282,26 @@ const formatPlanViewTaskId = (raw: string): string =>
 
 const numericSuffix = (id: string): number => Number(id.slice(1));
 
+export const findingViewOf = (finding: PlanFindingRow): FindingView => {
+  const note = truncateCodeUnits(finding.note, PLAN_LIMITS.maxFindingNoteView);
+  return {
+    findingId: finding.findingId,
+    source: finding.source,
+    severity: finding.severity,
+    summary: finding.summary,
+    nodeId: finding.nodeId,
+    status: finding.status,
+    deferredBy: finding.deferredBy,
+    note: note.value,
+    noteTruncated: note.truncated,
+    createdBy: formatPlanViewActorId(finding.createdBy),
+    closedBy: finding.closedBy === null ? null : formatPlanViewActorId(finding.closedBy),
+    revision: finding.revision,
+    createdAt: finding.createdAt,
+    updatedAt: finding.updatedAt,
+  };
+};
+
 export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
   if (snapshot === null) return emptyPlanView();
   const { plan, nodes, edges, findings, decisions, stamps, endedNodeIds } = snapshot;
@@ -2004,6 +2329,8 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
     interfacesConsumed: node.consumes,
     launchCount: node.launchCount,
     sortKey: node.sortKey,
+    reviewSlot: node.reviewSlot,
+    exclusiveResource: node.exclusiveResource,
   }));
   const gateEdges: ReadonlyArray<GateEdgeInput> = sortedEdges.map((edge) => ({
     nodeId: edge.nodeId,
@@ -2017,8 +2344,10 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
 
   const gateResult = validatePlanGate1(gateNodes, gateEdges, gateFindings, {
     ambientFiles: plan.ambientFiles,
+    landedInterfaces: snapshot.landedInterfaces,
+    landedProducers: snapshot.landedProducers,
   });
-  const ready = readySet(gateNodes, gateEdges, gateResult);
+  const gateReady = readySet(gateNodes, gateEdges, gateResult);
 
   const stampMap = new Map<string, StampView>();
   for (const stamp of stamps) {
@@ -2044,6 +2373,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
 
   const nodeById = new Map<string, PlanNodeRow>();
   for (const node of sortedNodes) nodeById.set(node.nodeId, node);
+  const ready = gateReady.ready.filter((nodeId) => isNodeApproved(nodeById.get(nodeId)!));
 
   const depsByNode = new Map<string, Array<string>>();
   for (const edge of sortedEdges) {
@@ -2087,9 +2417,12 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       doneVia: node.doneVia,
       attestedSha: node.attestedSha,
       reviewSlot: node.reviewSlot,
+      exclusiveResource: node.exclusiveResource,
       ...(node.reuseThreadId !== null && node.reuseThreadId !== node.threadId
         ? { reuseThreadId: node.reuseThreadId }
         : {}),
+      ...(isNodeApproved(node) ? {} : { reviewPending: true }),
+      ...(node.kind === "milestone" ? { compactedCount: snapshot.compactedCount } : {}),
     };
   });
 
@@ -2098,25 +2431,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
     dependsOn: edge.dependsOn,
   }));
 
-  const findingViews: Array<FindingView> = sortedFindings.map((finding) => {
-    const note = truncateCodeUnits(finding.note, PLAN_LIMITS.maxFindingNoteView);
-    return {
-      findingId: finding.findingId,
-      source: finding.source,
-      severity: finding.severity,
-      summary: finding.summary,
-      nodeId: finding.nodeId,
-      status: finding.status,
-      deferredBy: finding.deferredBy,
-      note: note.value,
-      noteTruncated: note.truncated,
-      createdBy: formatPlanViewActorId(finding.createdBy),
-      closedBy: finding.closedBy === null ? null : formatPlanViewActorId(finding.closedBy),
-      revision: finding.revision,
-      createdAt: finding.createdAt,
-      updatedAt: finding.updatedAt,
-    };
-  });
+  const findingViews: Array<FindingView> = sortedFindings.map(findingViewOf);
 
   let decisionsAwaitingPrerequisites = 0;
   const decisionViews: Array<DecisionView> = sortedDecisions.map((decision) => {
@@ -2197,14 +2512,19 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
   let running = 0;
   let blocked = 0;
   let pending = 0;
-  let done = 0;
+  let liveDone = 0;
+  let doneWork = 0;
   let failed = 0;
+  let pendingReview = 0;
   for (const node of sortedNodes) {
     if (node.status === "running") running += 1;
     else if (node.status === "blocked") blocked += 1;
     else if (node.status === "pending") pending += 1;
-    else if (node.status === "done") done += 1;
-    else if (node.status === "failed") failed += 1;
+    else if (node.status === "done") {
+      liveDone += 1;
+      if (node.kind !== "milestone") doneWork += 1;
+    } else if (node.status === "failed") failed += 1;
+    if (node.status !== "done" && !isNodeApproved(node)) pendingReview += 1;
   }
 
   let openTotal = 0;
@@ -2221,19 +2541,21 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
   const pendingDecisions = sortedDecisions.filter((d) => d.status === "pending").length;
   const counts: PlanCounts = {
     running,
-    ready: ready.ready.length,
+    ready: ready.length,
     blocked,
     pending,
-    done,
+    done: doneWork + snapshot.compactedCount,
     failed,
     pendingDecisions,
     decisionsAwaitingPrerequisites,
     openFindings: { total: openTotal, p0: openP0, unassigned: openUnassigned },
     complete:
       sortedNodes.length > 0 &&
-      done === sortedNodes.length &&
+      liveDone === sortedNodes.length &&
       openTotal === 0 &&
       pendingDecisions === 0,
+    pendingReview,
+    compacted: snapshot.compactedCount,
   };
 
   return {
@@ -2271,6 +2593,11 @@ interface PlanStoreDeps {
   readonly sql: SqlClient.SqlClient;
   readonly now: Effect.Effect<string>;
   readonly query: <A>(message: string, effect: Effect.Effect<A, SqlError>) => StoreResult<A>;
+  readonly guard: <A, E>(
+    message: string,
+    effect: Effect.Effect<A, E>,
+  ) => Effect.Effect<A, Exclude<E, SqlError> | OrchStoreError>;
+  readonly makeError: (message: string, cause?: unknown) => OrchStoreError;
 }
 
 export const planOutboxPrefixRange = (planId: string) => ({
@@ -2312,9 +2639,16 @@ export interface PlanReviewTransitionInput {
   readonly reason?: PlanReviewReason | null | undefined;
   readonly note?: string | null | undefined;
   readonly reviewedAt?: "now" | null | undefined;
+  readonly nodeFlags?: "clear" | "markActive" | undefined;
 }
 
-export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
+const REVIEW_EXEMPT_KINDS_JSON = encodeJson([...REVIEW_EXEMPT_KINDS]);
+const OPEN_FINDING_STATUSES: ReadonlyArray<PlanFindingStatus> = ["open", "assigned"];
+const isActiveFindingStatus = (status: PlanFindingStatus): boolean =>
+  OPEN_FINDING_STATUSES.includes(status);
+const COMPACTED_MILESTONE_TITLE = "Compacted milestone";
+
+export const makePlanQueries = ({ sql, now, query, guard, makeError }: PlanStoreDeps) => {
   const readPlan = (planId: string) =>
     sql<PlanDb>`SELECT * FROM fork_orch_plans WHERE plan_id = ${planId}`.pipe(
       Effect.map((rows) => (rows[0] === undefined ? null : toPlan(rows[0]))),
@@ -2364,6 +2698,10 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       revision = revision + 1,
       updated_at = ${at}`;
 
+  const reopenReviewPendingSql = () => sql`CASE
+      WHEN status = 'done' AND kind NOT IN (SELECT value FROM json_each(${REVIEW_EXEMPT_KINDS_JSON}))
+      THEN 1 ELSE review_pending END`;
+
   const markStructuralSql = (planId: string, at: string) =>
     sql<{ readonly revision: number }>`UPDATE fork_orch_plans SET ${structuralSetSql(at)}
       WHERE plan_id = ${planId} AND state = 'active'
@@ -2375,10 +2713,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
   ): StoreResult<PlanRow | null> =>
     query(
       "Could not update the plan review.",
-      Effect.gen(function* () {
-        const at = yield* now;
-        const pinned = input.to === "unreviewed" ? 0 : 1;
-        const rows = yield* sql<PlanDb>`UPDATE fork_orch_plans SET
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const at = yield* now;
+          const pinned = input.to === "unreviewed" ? 0 : 1;
+          const rows = yield* sql<PlanDb>`UPDATE fork_orch_plans SET
             review_state = ${input.to},
             review_revision = CASE WHEN ${pinned} = 1 THEN structural_revision ELSE NULL END,
             reviewer_thread_id = CASE WHEN ${input.reviewerThreadId === undefined ? 0 : 1} = 1
@@ -2397,8 +2736,19 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             AND review_generation = ${input.generation}
             AND structural_revision = ${input.structuralRevision}
           RETURNING *`;
-        return rows[0] === undefined ? null : toPlan(rows[0]);
-      }),
+          if (rows[0] === undefined) return null;
+          if (input.nodeFlags === "clear") {
+            yield* sql`UPDATE fork_orch_plan_nodes SET review_pending = 0
+            WHERE plan_id = ${planId} AND compacted_into IS NULL AND review_pending = 1`;
+          } else if (input.nodeFlags === "markActive") {
+            yield* sql`UPDATE fork_orch_plan_nodes SET review_pending = 1
+            WHERE plan_id = ${planId} AND compacted_into IS NULL AND review_pending = 0
+              AND status <> 'done'
+              AND kind NOT IN (SELECT value FROM json_each(${REVIEW_EXEMPT_KINDS_JSON}))`;
+          }
+          return toPlan(rows[0]);
+        }),
+      ),
     );
 
   const abandonDecisionOutboxSql = Effect.fn("PlanStore.abandonDecisionOutboxSql")(function* (
@@ -2468,7 +2818,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
   const insertNodeSql = (planId: string, input: PlanNodeCreateInput, sortKey: number, at: string) =>
     sql`INSERT INTO fork_orch_plan_nodes (
       plan_id, node_id, title, kind, status, allow_empty, owned_json, produces_json, consumes_json,
-      artifact_path, notes, spec, review_slot, sort_key, revision, created_at, updated_at
+      artifact_path, notes, spec, review_slot, exclusive_resource, review_pending,
+      sort_key, revision, created_at, updated_at
     ) VALUES (
       ${planId}, ${input.nodeId}, ${input.title}, ${input.kind}, 'pending',
       ${input.allowEmpty === true ? 1 : 0},
@@ -2476,7 +2827,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       ${encodeJson(input.produces ?? [])},
       ${encodeJson(input.consumes ?? [])},
       ${input.artifactPath ?? null}, ${input.notes ?? null}, ${input.spec ?? null},
-      ${input.reviewSlot ?? null},
+      ${input.reviewSlot ?? null}, ${input.exclusiveResource ?? null},
+      ${!REVIEW_EXEMPT_KINDS.has(input.kind) && input.reviewPending === true ? 1 : 0},
       ${sortKey}, 1, ${at}, ${at}
     )`;
 
@@ -2504,7 +2856,12 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     const nodes = input.nodes ?? [];
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i]!;
-      yield* insertNodeSql(input.planId, node, node.sortKey ?? i, at);
+      yield* insertNodeSql(
+        input.planId,
+        { ...node, reviewPending: node.reviewPending ?? node.done !== true },
+        node.sortKey ?? i,
+        at,
+      );
     }
     for (const edge of input.edges ?? []) {
       yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
@@ -2558,6 +2915,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         started_at = NULL,
         finished_at = NULL,
         notes = CASE WHEN ${setNotes ? 1 : 0} = 1 THEN ${options?.notes ?? null} ELSE notes END,
+        review_pending = ${reopenReviewPendingSql()},
         revision = revision + 1,
         updated_at = ${at}
       WHERE plan_id = ${planId}
@@ -2755,6 +3113,135 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       }),
     );
 
+  const patchNodeSql = Effect.fn("PlanStore.patchNodeSql")(function* (
+    planId: string,
+    nodeId: string,
+    patch: PlanNodePatchInput,
+    at: string,
+  ) {
+    const current = yield* readNode(planId, nodeId);
+    if (current === null) return null;
+    const expectedStatus = patch.expectedStatus ?? null;
+    const hasExpectedAttempt = patch.expectedAttemptId !== undefined;
+    const expectedAttempt = patch.expectedAttemptId ?? null;
+    const expectedEpoch = patch.expectedEpoch ?? null;
+    const next = {
+      title: patch.title ?? current.title,
+      spec: patch.spec !== undefined ? patch.spec : current.spec,
+      artifactPath: patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath,
+      reviewSlot: patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot,
+      exclusiveResource:
+        patch.exclusiveResource !== undefined ? patch.exclusiveResource : current.exclusiveResource,
+      ownedFiles: patch.ownedFiles ?? current.ownedFiles,
+      produces: patch.produces ?? current.produces,
+      consumes: patch.consumes ?? current.consumes,
+      allowEmpty: patch.allowEmpty ?? current.allowEmpty,
+      sortKey: patch.sortKey ?? current.sortKey,
+    };
+    const structural =
+      encodeJson(next) !==
+      encodeJson({
+        title: current.title,
+        spec: current.spec,
+        artifactPath: current.artifactPath,
+        reviewSlot: current.reviewSlot,
+        exclusiveResource: current.exclusiveResource,
+        ownedFiles: current.ownedFiles,
+        produces: current.produces,
+        consumes: current.consumes,
+        allowEmpty: current.allowEmpty,
+        sortKey: current.sortKey,
+      });
+    const amendsRunningOwned =
+      current.status === "running" &&
+      patch.ownedFiles !== undefined &&
+      encodeJson(next.ownedFiles) !== encodeJson(current.ownedFiles);
+    if (amendsRunningOwned && patch.amendAttemptId === undefined) {
+      return yield* Effect.die(
+        new Error("updateNode: amendAttemptId is required to change ownedFiles while running."),
+      );
+    }
+    const amendAttemptId = amendsRunningOwned ? patch.amendAttemptId : undefined;
+    const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+        title = ${next.title},
+        allow_empty = ${next.allowEmpty ? 1 : 0},
+        owned_json = ${encodeJson(next.ownedFiles)},
+        produces_json = ${encodeJson(next.produces)},
+        consumes_json = ${encodeJson(next.consumes)},
+        artifact_path = ${next.artifactPath},
+        notes = ${patch.notes !== undefined ? patch.notes : current.notes},
+        spec = ${next.spec},
+        sort_key = ${next.sortKey},
+        review_slot = ${next.reviewSlot},
+        exclusive_resource = ${next.exclusiveResource},
+        revision = revision + 1,
+        updated_at = ${at}
+      WHERE plan_id = ${planId}
+        AND node_id = ${nodeId}
+        AND (${expectedStatus} IS NULL OR status = ${expectedStatus})
+        AND (${hasExpectedAttempt ? 1 : 0} = 0 OR launch_attempt_id IS ${expectedAttempt})
+        AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
+      RETURNING *`;
+    if (rows[0] === undefined) return null;
+    if (amendAttemptId !== undefined) {
+      // T-A1 keeps attempts append-only, so the amended ownedFiles open a new window instead.
+      yield* closeAttemptsSql(planId, nodeId, at);
+      yield* sql`INSERT INTO fork_orch_plan_attempts (
+          plan_id, node_id, launch_attempt_id, owned_json, started_at, ended_at
+        ) VALUES (
+          ${planId}, ${nodeId}, ${amendAttemptId}, ${rows[0].owned_json}, ${at}, NULL
+        )`;
+    }
+    return { node: toNode(rows[0]), structural };
+  });
+
+  const removeNodeSql = Effect.fn("PlanStore.removeNodeSql")(function* (
+    planId: string,
+    nodeId: string,
+  ) {
+    const existing = yield* readNode(planId, nodeId);
+    if (existing === null) return false;
+    yield* sql`DELETE FROM fork_orch_plan_edges WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
+    const rows = yield* sql<{ readonly node_id: string }>`DELETE FROM fork_orch_plan_nodes
+      WHERE plan_id = ${planId} AND node_id = ${nodeId} RETURNING node_id`;
+    return rows.length > 0;
+  });
+
+  const replaceDepsSql = Effect.fn("PlanStore.replaceDepsSql")(function* (
+    planId: string,
+    nodeId: string,
+    dependsOn: ReadonlyArray<string>,
+  ) {
+    const existingRows = yield* sql<{
+      readonly depends_on: string;
+      readonly effective: string;
+    }>`SELECT e.depends_on, COALESCE(d.compacted_into, e.depends_on) AS effective
+      FROM fork_orch_plan_edges e
+      JOIN fork_orch_plan_nodes d ON d.plan_id = e.plan_id AND d.node_id = e.depends_on
+      WHERE e.plan_id = ${planId} AND e.node_id = ${nodeId}`;
+    const desired = new Set(dependsOn);
+    const covered = new Set<string>();
+    let changed = false;
+    for (const row of existingRows) {
+      if (desired.has(row.effective) || desired.has(row.depends_on)) {
+        covered.add(row.effective);
+        covered.add(row.depends_on);
+      } else {
+        yield* sql`DELETE FROM fork_orch_plan_edges
+          WHERE plan_id = ${planId} AND node_id = ${nodeId} AND depends_on = ${row.depends_on}`;
+        changed = true;
+      }
+    }
+    for (const dep of desired) {
+      if (!covered.has(dep)) {
+        yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
+          VALUES (${planId}, ${nodeId}, ${dep})`;
+        changed = true;
+      }
+    }
+    return changed;
+  });
+
   const updateNode = (
     planId: string,
     nodeId: string,
@@ -2763,60 +3250,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     query(
       "Could not update the plan node.",
       Effect.gen(function* () {
-        const current = yield* readNode(planId, nodeId);
-        if (current === null) return null;
         const at = yield* now;
-        const expectedStatus = patch.expectedStatus ?? null;
-        const hasExpectedAttempt = patch.expectedAttemptId !== undefined;
-        const expectedAttempt = patch.expectedAttemptId ?? null;
-        const expectedEpoch = patch.expectedEpoch ?? null;
-        const next = {
-          title: patch.title ?? current.title,
-          spec: patch.spec !== undefined ? patch.spec : current.spec,
-          artifactPath:
-            patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath,
-          reviewSlot: patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot,
-          ownedFiles: patch.ownedFiles ?? current.ownedFiles,
-          produces: patch.produces ?? current.produces,
-          consumes: patch.consumes ?? current.consumes,
-          allowEmpty: patch.allowEmpty ?? current.allowEmpty,
-          sortKey: patch.sortKey ?? current.sortKey,
-        };
-        const structural =
-          encodeJson(next) !==
-          encodeJson({
-            title: current.title,
-            spec: current.spec,
-            artifactPath: current.artifactPath,
-            reviewSlot: current.reviewSlot,
-            ownedFiles: current.ownedFiles,
-            produces: current.produces,
-            consumes: current.consumes,
-            allowEmpty: current.allowEmpty,
-            sortKey: current.sortKey,
-          });
-        const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
-            title = ${patch.title ?? current.title},
-            allow_empty = ${(patch.allowEmpty ?? current.allowEmpty) ? 1 : 0},
-            owned_json = ${encodeJson(patch.ownedFiles ?? current.ownedFiles)},
-            produces_json = ${encodeJson(patch.produces ?? current.produces)},
-            consumes_json = ${encodeJson(patch.consumes ?? current.consumes)},
-            artifact_path = ${patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath},
-            notes = ${patch.notes !== undefined ? patch.notes : current.notes},
-            spec = ${patch.spec !== undefined ? patch.spec : current.spec},
-            sort_key = ${patch.sortKey ?? current.sortKey},
-            review_slot = ${patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot},
-            revision = revision + 1,
-            updated_at = ${at}
-          WHERE plan_id = ${planId}
-            AND node_id = ${nodeId}
-            AND (${expectedStatus} IS NULL OR status = ${expectedStatus})
-            AND (${hasExpectedAttempt ? 1 : 0} = 0 OR launch_attempt_id IS ${expectedAttempt})
-            AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
-          RETURNING *`;
-        if (rows[0] === undefined) return null;
-        yield* structural ? markStructuralSql(planId, at) : bumpPlanSql(planId, at);
-        return toNode(rows[0]);
+        const updated = yield* patchNodeSql(planId, nodeId, patch, at);
+        if (updated === null) return null;
+        yield* updated.structural ? markStructuralSql(planId, at) : bumpPlanSql(planId, at);
+        return updated.node;
       }),
     );
 
@@ -2824,16 +3262,98 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     query(
       "Could not remove the plan node.",
       Effect.gen(function* () {
-        const existing = yield* readNode(planId, nodeId);
-        if (existing === null) return false;
-        yield* sql`DELETE FROM fork_orch_plan_edges WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
-        const rows = yield* sql<{ readonly node_id: string }>`DELETE FROM fork_orch_plan_nodes
-          WHERE plan_id = ${planId} AND node_id = ${nodeId} RETURNING node_id`;
-        if (rows.length === 0) return false;
+        const removed = yield* removeNodeSql(planId, nodeId);
+        if (!removed) return false;
         yield* markStructuralSql(planId, yield* now);
         return true;
       }),
     );
+
+  const applyShape = (planId: string, input: ShapeApplyInput): StoreResult<void> => {
+    if (input.writes.length === 0) return Effect.void;
+    return guard(
+      "Could not apply the plan shape update.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const at = yield* now;
+          const legacyDelta = new Set<string>();
+          for (const write of input.writes) {
+            const prefix = write.opPrefix;
+            const wrap = <A>(
+              baseMessage: string,
+              effect: Effect.Effect<A, SqlError>,
+            ): StoreResult<A> =>
+              query(baseMessage, effect).pipe(
+                Effect.mapError((err) =>
+                  prefix === undefined ? err : makeError(`${prefix}: ${err.message}`, err.cause),
+                ),
+              );
+            if (write.kind === "insertNode") {
+              yield* wrap(
+                "Could not add the plan node.",
+                Effect.gen(function* () {
+                  const sortKey = write.input.sortKey ?? (yield* nextNodeSortKeySql(planId));
+                  yield* insertNodeSql(planId, write.input, sortKey, at);
+                  for (const dep of new Set(write.deps)) {
+                    yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
+                      VALUES (${planId}, ${write.input.nodeId}, ${dep})`;
+                  }
+                }),
+              );
+              legacyDelta.add(write.input.nodeId);
+            } else if (write.kind === "patchNode") {
+              const patched = yield* wrap(
+                "Could not update the plan node.",
+                Effect.gen(function* () {
+                  const updated = yield* patchNodeSql(planId, write.nodeId, write.patch, at);
+                  if (updated === null) return null;
+                  const depsChanged =
+                    write.deps !== undefined &&
+                    (yield* replaceDepsSql(planId, write.nodeId, write.deps));
+                  if (updated.structural || depsChanged) legacyDelta.add(write.nodeId);
+                  return updated;
+                }),
+              );
+              if (patched === null) {
+                return yield* makeError(
+                  prefix === undefined
+                    ? `Could not update the plan node "${write.nodeId}".`
+                    : `${prefix}: Could not update the plan node "${write.nodeId}".`,
+                );
+              }
+            } else {
+              const removed = yield* wrap(
+                "Could not remove the plan node.",
+                removeNodeSql(planId, write.nodeId),
+              );
+              if (!removed) {
+                return yield* makeError(
+                  prefix === undefined
+                    ? `Could not remove the plan node "${write.nodeId}".`
+                    : `${prefix}: Could not remove the plan node "${write.nodeId}".`,
+                );
+              }
+            }
+          }
+          const delta = input.reviewDelta ?? (input.structural ? legacyDelta : new Set<string>());
+          const structural = input.reviewDelta === undefined ? input.structural : delta.size > 0;
+          yield* query(
+            "Could not bump the plan revision.",
+            Effect.gen(function* () {
+              if (delta.size > 0) {
+                yield* sql`UPDATE fork_orch_plan_nodes SET review_pending = 1
+                  WHERE plan_id = ${planId} AND compacted_into IS NULL AND review_pending = 0
+                    AND status <> 'done'
+                    AND kind NOT IN (SELECT value FROM json_each(${REVIEW_EXEMPT_KINDS_JSON}))
+                    AND node_id IN (SELECT value FROM json_each(${encodeJson([...delta])}))`;
+              }
+              yield* structural ? markStructuralSql(planId, at) : bumpPlanSql(planId, at);
+            }),
+          );
+        }),
+      ),
+    );
+  };
 
   const transitionNodeToPending = (
     planId: string,
@@ -2847,17 +3367,19 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
   ): StoreResult<PlanNodeRow | null> =>
     query(
       "Could not reset the plan node to pending.",
-      Effect.gen(function* () {
-        const at = yield* now;
-        const current = yield* readNode(planId, nodeId);
-        const updated = yield* resetNodeToPendingSql(planId, nodeId, at, options);
-        if (updated !== null) {
-          yield* isStructuralTransition(current, "pending")
-            ? markStructuralSql(planId, at)
-            : bumpPlanSql(planId, at);
-        }
-        return updated;
-      }),
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const at = yield* now;
+          const current = yield* readNode(planId, nodeId);
+          const updated = yield* resetNodeToPendingSql(planId, nodeId, at, options);
+          if (updated !== null) {
+            yield* isStructuralTransition(current, "pending")
+              ? markStructuralSql(planId, at)
+              : bumpPlanSql(planId, at);
+          }
+          return updated;
+        }),
+      ),
     );
 
   const transitionNodeStatus = (
@@ -2874,24 +3396,25 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         })
       : query(
           "Could not update the plan node status.",
-          Effect.gen(function* () {
-            const at = yield* now;
-            const current = yield* readNode(planId, nodeId);
-            const setNotes = input.notes !== undefined;
-            const setStamp = input.stampId !== undefined;
-            const setHead = input.verifiedHeadSha !== undefined;
-            const isDone = input.status === "done";
-            const doneVia = input.status === "done" ? input.doneVia : null;
-            const attestedSha = input.status === "done" ? (input.attestedSha ?? null) : null;
-            const setFinished =
-              input.status === "done" ||
-              input.status === "failed" ||
-              (current?.status === "running" && input.status === "blocked");
-            const expectedStatus = input.expectedStatus ?? null;
-            const hasExpectedAttempt = input.expectedAttemptId !== undefined;
-            const expectedAttempt = input.expectedAttemptId ?? null;
-            const expectedEpoch = input.expectedEpoch ?? null;
-            const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+          sql.withTransaction(
+            Effect.gen(function* () {
+              const at = yield* now;
+              const current = yield* readNode(planId, nodeId);
+              const setNotes = input.notes !== undefined;
+              const setStamp = input.stampId !== undefined;
+              const setHead = input.verifiedHeadSha !== undefined;
+              const isDone = input.status === "done";
+              const doneVia = input.status === "done" ? input.doneVia : null;
+              const attestedSha = input.status === "done" ? (input.attestedSha ?? null) : null;
+              const setFinished =
+                input.status === "done" ||
+                input.status === "failed" ||
+                (current?.status === "running" && input.status === "blocked");
+              const expectedStatus = input.expectedStatus ?? null;
+              const hasExpectedAttempt = input.expectedAttemptId !== undefined;
+              const expectedAttempt = input.expectedAttemptId ?? null;
+              const expectedEpoch = input.expectedEpoch ?? null;
+              const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
                 status = ${input.status},
                 notes = CASE WHEN ${setNotes ? 1 : 0} = 1 THEN ${input.notes ?? null} ELSE notes END,
                 stamp_id = CASE WHEN ${setStamp ? 1 : 0} = 1 THEN ${input.stampId ?? null} ELSE stamp_id END,
@@ -2899,6 +3422,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
                 done_via = CASE WHEN ${isDone ? 1 : 0} = 1 THEN ${doneVia} ELSE NULL END,
                 attested_sha = CASE WHEN ${isDone ? 1 : 0} = 1 THEN ${attestedSha} ELSE NULL END,
                 finished_at = CASE WHEN ${setFinished ? 1 : 0} = 1 THEN ${at} ELSE finished_at END,
+                review_pending = CASE WHEN ${isDone ? 1 : 0} = 1 THEN review_pending ELSE ${reopenReviewPendingSql()} END,
                 revision = revision + 1,
                 updated_at = ${at}
               WHERE plan_id = ${planId}
@@ -2907,13 +3431,14 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
                 AND (${hasExpectedAttempt ? 1 : 0} = 0 OR launch_attempt_id IS ${expectedAttempt})
                 AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
               RETURNING *`;
-            if (rows[0] === undefined) return null;
-            yield* closeAttemptsSql(planId, nodeId, at);
-            yield* isStructuralTransition(current, input.status)
-              ? markStructuralSql(planId, at)
-              : bumpPlanSql(planId, at);
-            return toNode(rows[0]);
-          }),
+              if (rows[0] === undefined) return null;
+              yield* closeAttemptsSql(planId, nodeId, at);
+              yield* isStructuralTransition(current, input.status)
+                ? markStructuralSql(planId, at)
+                : bumpPlanSql(planId, at);
+              return toNode(rows[0]);
+            }),
+          ),
         );
 
   const claimNode = (
@@ -2950,7 +3475,19 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             revision = revision + 1,
             updated_at = ${at}
           WHERE plan_id = ${planId} AND node_id = ${nodeId}
-            AND (status = 'pending' OR (${input.allowFromFailed ? 1 : 0} = 1 AND status = 'failed'))
+            AND (
+              status = 'pending'
+              OR (${input.allowFromFailed ? 1 : 0} = 1 AND status = 'failed')
+              OR (${input.allowFromBlocked ? 1 : 0} = 1 AND status = 'blocked')
+            )
+            AND (exclusive_resource IS NULL OR NOT EXISTS (
+              SELECT 1
+              FROM fork_orch_reservations r
+              JOIN fork_orch_plans owner ON owner.root_thread_id = r.root_thread_id
+              WHERE owner.plan_id = ${planId}
+                AND r.exclusive_resource = fork_orch_plan_nodes.exclusive_resource
+                AND r.state <> 'released'
+            ))
             AND NOT EXISTS (
               WITH RECURSIVE prereq(node_id) AS (
                 SELECT e.depends_on
@@ -3110,43 +3647,73 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     query(
       "Could not update node dependencies.",
       Effect.gen(function* () {
-        const existingRows = yield* sql<{ readonly depends_on: string }>`SELECT depends_on
-          FROM fork_orch_plan_edges WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
-        const existing = new Set(existingRows.map((row) => row.depends_on));
-        const desired = new Set(dependsOn);
-        let changed = false;
-        for (const dep of existing) {
-          if (!desired.has(dep)) {
-            yield* sql`DELETE FROM fork_orch_plan_edges
-              WHERE plan_id = ${planId} AND node_id = ${nodeId} AND depends_on = ${dep}`;
-            changed = true;
-          }
+        if (yield* replaceDepsSql(planId, nodeId, dependsOn)) {
+          yield* markStructuralSql(planId, yield* now);
         }
-        for (const dep of desired) {
-          if (!existing.has(dep)) {
-            yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
-              VALUES (${planId}, ${nodeId}, ${dep})`;
-            changed = true;
-          }
-        }
-        if (changed) yield* markStructuralSql(planId, yield* now);
       }),
     );
 
   const getFinding = (planId: string, findingId: string): StoreResult<PlanFindingRow | null> =>
     query("Could not read the plan finding.", readFinding(planId, findingId));
 
-  const listFindings = (planId: string): StoreResult<ReadonlyArray<PlanFindingRow>> =>
-    query(
-      "Could not list plan findings.",
-      sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings WHERE plan_id = ${planId}`.pipe(
-        Effect.map((rows) =>
-          rows
-            .map(toFinding)
-            .toSorted((a, b) => numericSuffix(a.findingId) - numericSuffix(b.findingId)),
+  function listFindings(planId: string): StoreResult<ReadonlyArray<PlanFindingRow>>;
+  function listFindings(planId: string, opts: PlanFindingsQuery): StoreResult<PlanFindingsPage>;
+  function listFindings(
+    planId: string,
+    opts?: PlanFindingsQuery,
+  ): StoreResult<ReadonlyArray<PlanFindingRow> | PlanFindingsPage> {
+    if (opts === undefined) {
+      return query(
+        "Could not list plan findings.",
+        sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings WHERE plan_id = ${planId}`.pipe(
+          Effect.map((rows) =>
+            rows
+              .map(toFinding)
+              .toSorted((a, b) => numericSuffix(a.findingId) - numericSuffix(b.findingId)),
+          ),
         ),
-      ),
+      );
+    }
+    const limit = Math.max(1, Math.floor(opts.limit));
+    const nodeId = opts.nodeId ?? null;
+    const severity = opts.severity ?? null;
+    return query(
+      "Could not list plan findings.",
+      Effect.gen(function* () {
+        const rows = yield* sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings
+          WHERE plan_id = ${planId}
+            AND status IN (SELECT value FROM json_each(${encodeJson(opts.statuses ?? OPEN_FINDING_STATUSES)}))
+            AND (${nodeId} IS NULL OR node_id = ${nodeId})
+            AND (${severity} IS NULL OR severity = ${severity})
+            AND CAST(substr(finding_id, 2) AS INTEGER) > ${opts.afterNumber ?? 0}
+          ORDER BY CAST(substr(finding_id, 2) AS INTEGER)
+          LIMIT ${limit + 1}`;
+        const [counts] = yield* sql<{
+          readonly n_total: number;
+          readonly n_open: number;
+          readonly n_assigned: number;
+          readonly n_resolved: number;
+          readonly n_deferred: number;
+        }>`SELECT count(*) AS n_total,
+            coalesce(sum(status = 'open'), 0) AS n_open,
+            coalesce(sum(status = 'assigned'), 0) AS n_assigned,
+            coalesce(sum(status = 'verified_closed'), 0) AS n_resolved,
+            coalesce(sum(status = 'owner_deferred'), 0) AS n_deferred
+          FROM fork_orch_plan_findings WHERE plan_id = ${planId}`;
+        return {
+          findings: rows.slice(0, limit).map(toFinding),
+          hasMore: rows.length > limit,
+          counts: {
+            total: counts?.n_total ?? 0,
+            open: counts?.n_open ?? 0,
+            assigned: counts?.n_assigned ?? 0,
+            resolved: counts?.n_resolved ?? 0,
+            deferred: counts?.n_deferred ?? 0,
+          },
+        } satisfies PlanFindingsPage;
+      }),
     );
+  }
 
   const addFinding = (planId: string, input: PlanFindingCreateInput): StoreResult<PlanFindingRow> =>
     query(
@@ -3171,24 +3738,49 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       }),
     );
 
+  const ensureFindingsCapacitySql = Effect.fn("PlanStore.ensureFindingsCapacity")(function* (
+    planId: string,
+    reactivatingCount: number,
+  ) {
+    if (reactivatingCount === 0) return;
+    const [row] = yield* sql<{ readonly n: number }>`SELECT count(*) AS n
+      FROM fork_orch_plan_findings
+      WHERE plan_id = ${planId} AND status IN ('open', 'assigned')`;
+    const activeCount = row?.n ?? 0;
+    if (activeCount + reactivatingCount <= PLAN_LIMITS.maxFindings) return;
+    return yield* makeError(
+      `Plan already has ${activeCount} open or assigned findings; reopening ${reactivatingCount} more would exceed ${PLAN_LIMITS.maxFindings}. Close some first.`,
+      new PlanFindingsLimitExceeded({
+        activeCount,
+        reactivatingCount,
+        limit: PLAN_LIMITS.maxFindings,
+      }),
+    );
+  });
+
   const updateFinding = (
     planId: string,
     findingId: string,
     patch: PlanFindingUpdateInput,
   ): StoreResult<PlanFindingRow | null> =>
-    query(
+    guard(
       "Could not update the plan finding.",
-      Effect.gen(function* () {
-        const current = yield* readFinding(planId, findingId);
-        if (current === null) return null;
-        const at = yield* now;
-        const nextNodeId = patch.nodeId !== undefined ? patch.nodeId : current.nodeId;
-        const nextStatus = patch.status ?? current.status;
-        const nextDeferredBy =
-          patch.deferredBy !== undefined ? patch.deferredBy : current.deferredBy;
-        const nextNote = patch.note !== undefined ? patch.note : current.note;
-        const nextClosedBy = patch.closedBy !== undefined ? patch.closedBy : current.closedBy;
-        const rows = yield* sql<PlanFindingDb>`UPDATE fork_orch_plan_findings SET
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const current = yield* readFinding(planId, findingId);
+          if (current === null) return null;
+          const at = yield* now;
+          const nextNodeId = patch.nodeId !== undefined ? patch.nodeId : current.nodeId;
+          const nextStatus = patch.status ?? current.status;
+          yield* ensureFindingsCapacitySql(
+            planId,
+            isActiveFindingStatus(nextStatus) && !isActiveFindingStatus(current.status) ? 1 : 0,
+          );
+          const nextDeferredBy =
+            patch.deferredBy !== undefined ? patch.deferredBy : current.deferredBy;
+          const nextNote = patch.note !== undefined ? patch.note : current.note;
+          const nextClosedBy = patch.closedBy !== undefined ? patch.closedBy : current.closedBy;
+          const rows = yield* sql<PlanFindingDb>`UPDATE fork_orch_plan_findings SET
             node_id = ${nextNodeId},
             status = ${nextStatus},
             deferred_by = ${nextDeferredBy},
@@ -3198,10 +3790,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             updated_at = ${at}
           WHERE plan_id = ${planId} AND finding_id = ${findingId}
           RETURNING *`;
-        if (rows[0] === undefined) return null;
-        yield* bumpPlanSql(planId, at);
-        return toFinding(rows[0]);
-      }),
+          if (rows[0] === undefined) return null;
+          yield* bumpPlanSql(planId, at);
+          return toFinding(rows[0]);
+        }),
+      ),
     );
 
   const getDecision = (planId: string, decisionId: string): StoreResult<PlanDecisionRow | null> =>
@@ -3340,20 +3933,25 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       readonly title: string;
     }>;
   } | null> =>
-    query(
+    guard(
       "Could not reopen the plan decision.",
-      Effect.gen(function* () {
-        const current = yield* readDecision(planId, decisionId);
-        if (current === null) return null;
-        const at = yield* now;
-        const reopenedRows = yield* sql<{
-          readonly finding_id: string;
-        }>`UPDATE fork_orch_plan_findings
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const current = yield* readDecision(planId, decisionId);
+          if (current === null) return null;
+          const at = yield* now;
+          const [deferred] = yield* sql<{ readonly n: number }>`SELECT count(*) AS n
+          FROM fork_orch_plan_findings
+          WHERE plan_id = ${planId} AND deferred_by = ${decisionId} AND status = 'owner_deferred'`;
+          yield* ensureFindingsCapacitySql(planId, deferred?.n ?? 0);
+          const reopenedRows = yield* sql<{
+            readonly finding_id: string;
+          }>`UPDATE fork_orch_plan_findings
           SET status = 'open', deferred_by = NULL, revision = revision + 1, updated_at = ${at}
           WHERE plan_id = ${planId} AND deferred_by = ${decisionId} AND status = 'owner_deferred'
           RETURNING finding_id`;
-        yield* resetNodeToPendingSql(planId, current.nodeId, at);
-        yield* sql`UPDATE fork_orch_plan_decisions SET
+          yield* resetNodeToPendingSql(planId, current.nodeId, at);
+          yield* sql`UPDATE fork_orch_plan_decisions SET
             status = 'pending',
             answer = NULL,
             option_id = NULL,
@@ -3363,18 +3961,19 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             revision = revision + 1,
             updated_at = ${at}
           WHERE plan_id = ${planId} AND decision_id = ${decisionId}`;
-        const abandoned = yield* abandonDecisionOutboxSql(planId, outboxReason, at, decisionId);
-        yield* bumpPlanSql(planId, at);
-        return {
-          decision: (yield* readDecision(planId, decisionId))!,
-          node: (yield* readNode(planId, current.nodeId))!,
-          reopenedFindingIds: reopenedRows
-            .map((row) => row.finding_id)
-            .toSorted((a, b) => numericSuffix(a) - numericSuffix(b)),
-          abandonedOutbox: abandoned.count,
-          abandonedBatchRows: abandoned.abandonedBatchRows,
-        };
-      }),
+          const abandoned = yield* abandonDecisionOutboxSql(planId, outboxReason, at, decisionId);
+          yield* bumpPlanSql(planId, at);
+          return {
+            decision: (yield* readDecision(planId, decisionId))!,
+            node: (yield* readNode(planId, current.nodeId))!,
+            reopenedFindingIds: reopenedRows
+              .map((row) => row.finding_id)
+              .toSorted((a, b) => numericSuffix(a) - numericSuffix(b)),
+            abandonedOutbox: abandoned.count,
+            abandonedBatchRows: abandoned.abandonedBatchRows,
+          };
+        }),
+      ),
     );
 
   const listPendingDecisionHolds = (
@@ -3587,51 +4186,366 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       ),
     );
 
-  const loadSnapshotSql = Effect.fn("PlanStore.loadSnapshot")(function* (plan: PlanRow) {
-    const [nodeRows, edgeRows, findingRows, decisionRows, stampRows, endedRows] = yield* Effect.all(
-      [
-        sql<PlanNodeDb>`SELECT * FROM fork_orch_plan_nodes WHERE plan_id = ${plan.planId}
-        ORDER BY sort_key, node_id`,
-        sql<PlanEdgeDb>`SELECT * FROM fork_orch_plan_edges WHERE plan_id = ${plan.planId}
-        ORDER BY node_id, depends_on`,
-        sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings WHERE plan_id = ${plan.planId}`,
-        sql<PlanDecisionDb>`SELECT * FROM fork_orch_plan_decisions WHERE plan_id = ${plan.planId}`,
-        sql<PlanStampDb>`SELECT s.* FROM fork_orch_plan_stamps s
-        JOIN fork_orch_plan_nodes n
-          ON n.plan_id = s.plan_id AND n.node_id = s.node_id AND n.stamp_id = s.stamp_id
-        WHERE s.plan_id = ${plan.planId}`,
-        sql<{ readonly node_id: string }>`SELECT n.node_id FROM fork_orch_members m
-        JOIN fork_orch_plan_nodes n ON n.thread_id = m.thread_id
-        WHERE n.plan_id = ${plan.planId} AND m.ended_at IS NOT NULL AND m.ended_at >= n.claimed_at`,
-      ],
+  const setTitle = (
+    planId: string,
+    title: string,
+    atOverride?: string,
+  ): StoreResult<PlanRow | null> =>
+    query(
+      "Could not rename the plan.",
+      Effect.gen(function* () {
+        const at = atOverride ?? (yield* now);
+        const rows = yield* sql<PlanDb>`UPDATE fork_orch_plans
+          SET title = ${title}, revision = revision + 1, updated_at = ${at}
+          WHERE plan_id = ${planId} AND state = 'active'
+          RETURNING *`;
+        return rows[0] === undefined ? null : toPlan(rows[0]);
+      }),
     );
+
+  const readCompactedCountSql = (planId: string) =>
+    sql<{ readonly compacted_count: number }>`SELECT compacted_count FROM fork_orch_plans
+      WHERE plan_id = ${planId}`.pipe(Effect.map((rows) => rows[0]?.compacted_count ?? 0));
+
+  // A resolved decision stays live while it gates nodes none of which is running or done; failed can still reset to pending.
+  const reopenableDecisionNodesSql = (planId: string, decisionNodeIds: ReadonlyArray<string>) =>
+    decisionNodeIds.length === 0
+      ? Effect.succeed(new Set<string>() as ReadonlySet<string>)
+      : sql<{ readonly origin: string }>`WITH RECURSIVE
+          seed(origin) AS (SELECT value FROM json_each(${encodeJson(decisionNodeIds)})),
+          down(origin, node_id) AS (
+            SELECT s.origin, e.node_id FROM seed s
+              JOIN fork_orch_plan_edges e ON e.plan_id = ${planId} AND e.depends_on = s.origin
+            UNION
+            SELECT d.origin, e.node_id FROM down d
+              JOIN fork_orch_plan_edges e ON e.plan_id = ${planId} AND e.depends_on = d.node_id
+          ),
+          affected(origin, node_id) AS (
+            SELECT origin, node_id FROM down
+            UNION
+            SELECT dec.node_id, f.node_id FROM fork_orch_plan_decisions dec
+              JOIN fork_orch_plan_findings f
+                ON f.plan_id = dec.plan_id AND f.deferred_by = dec.decision_id
+              WHERE dec.plan_id = ${planId} AND dec.node_id IN (SELECT origin FROM seed)
+                AND f.status = 'owner_deferred' AND f.node_id IS NOT NULL
+          )
+        SELECT a.origin FROM affected a
+          JOIN fork_orch_plan_nodes n ON n.plan_id = ${planId} AND n.node_id = a.node_id
+          GROUP BY a.origin
+          HAVING sum(n.status = 'done') = 0`.pipe(
+          Effect.map((rows) => new Set(rows.map((row) => row.origin)) as ReadonlySet<string>),
+        );
+
+  const listCompactedAliases = (planId: string): StoreResult<ReadonlyMap<string, string>> =>
+    query(
+      "Could not list compacted plan nodes.",
+      sql<{
+        readonly node_id: string;
+        readonly compacted_into: string;
+      }>`SELECT node_id, compacted_into
+        FROM fork_orch_plan_nodes
+        WHERE plan_id = ${planId} AND compacted_into IS NOT NULL`.pipe(
+        Effect.map(
+          (rows) =>
+            new Map(rows.map((row) => [row.node_id, row.compacted_into])) as ReadonlyMap<
+              string,
+              string
+            >,
+        ),
+      ),
+    );
+
+  const listCompactedProducers = (
+    planId: string,
+    interfaces: ReadonlyArray<string>,
+  ): StoreResult<ReadonlyArray<PlanCompactedProducer>> =>
+    interfaces.length === 0
+      ? Effect.succeed([])
+      : query(
+          "Could not list compacted interface producers.",
+          sql<{
+            readonly node_id: string;
+            readonly title: string;
+            readonly produces_json: string;
+            readonly notes: string | null;
+          }>`SELECT n.node_id, n.title, n.produces_json, n.notes FROM fork_orch_plan_nodes n
+            WHERE n.plan_id = ${planId}
+              AND n.node_id IN (
+                SELECT l.producer_node_id FROM fork_orch_plan_landed_interfaces l
+                WHERE l.plan_id = ${planId}
+                  AND l.interface_name IN (SELECT value FROM json_each(${encodeJson(interfaces)}))
+              )
+            ORDER BY n.sort_key, n.node_id`.pipe(
+            Effect.map((rows) =>
+              rows.map((row) => ({
+                nodeId: row.node_id,
+                title: row.title,
+                produces: parseStringArray(row.produces_json),
+                notes: row.notes,
+              })),
+            ),
+          ),
+        );
+
+  const compactDone = (
+    planId: string,
+    input: PlanCompactInput = {},
+  ): StoreResult<PlanCompactResult> =>
+    guard(
+      "Could not compact the plan.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const plan = yield* readPlan(planId);
+          if (plan === null || plan.state !== "active") {
+            return yield* makeError(`Plan "${planId}" is not active.`);
+          }
+          const milestoneRows = yield* sql<PlanNodeDb>`SELECT * FROM fork_orch_plan_nodes
+            WHERE plan_id = ${planId} AND kind = 'milestone'`;
+          const existingMilestone =
+            milestoneRows[0] === undefined ? null : toNode(milestoneRows[0]);
+          const requested = input.nodeIds === undefined ? null : [...new Set(input.nodeIds)];
+          const requestedJson = requested === null ? null : encodeJson(requested);
+          const doneRows = yield* sql<{
+            readonly node_id: string;
+            readonly title: string;
+            readonly kind: PlanNodeKind;
+          }>`SELECT n.node_id, n.title, n.kind FROM fork_orch_plan_nodes n
+            WHERE n.plan_id = ${planId} AND n.compacted_into IS NULL
+              AND n.status = 'done' AND n.kind <> 'milestone'
+              AND (${requestedJson} IS NULL
+                OR n.node_id IN (SELECT value FROM json_each(${requestedJson})))
+            ORDER BY n.finished_at DESC, n.sort_key DESC, n.node_id DESC`;
+          const decisionIds = doneRows
+            .filter((row) => row.kind === "decision")
+            .map((row) => row.node_id);
+          const reopenableDecisions = yield* reopenableDecisionNodesSql(planId, decisionIds);
+          const candidates = doneRows.filter((row) => !reopenableDecisions.has(row.node_id));
+          const eligible = new Set(candidates.map((row) => row.node_id));
+          const invalidIds = (requested ?? []).filter((id) => !eligible.has(id));
+          if (invalidIds.length > 0 || candidates.length === 0) {
+            return {
+              milestone: existingMilestone,
+              compactedIds: [],
+              compactedCount: yield* readCompactedCountSql(planId),
+              planRevision: plan.revision,
+              ...(invalidIds.length > 0 ? { invalidIds: invalidIds.toSorted(compareUtf8) } : {}),
+            } satisfies PlanCompactResult;
+          }
+          const at = input.at ?? (yield* now);
+          let milestoneId = existingMilestone?.nodeId;
+          if (milestoneId === undefined) {
+            const taken = yield* sql<{ readonly node_id: string }>`SELECT node_id
+              FROM fork_orch_plan_nodes
+              WHERE plan_id = ${planId}
+                AND (node_id = 'compacted' OR node_id GLOB 'compacted-[0-9]*')`;
+            const takenIds = new Set(taken.map((row) => row.node_id));
+            let freeId = "compacted";
+            for (let suffix = 2; takenIds.has(freeId); suffix++) freeId = `compacted-${suffix}`;
+            const [first] = yield* sql<{ readonly sort_key: number }>`SELECT
+              coalesce(min(sort_key), 1) - 1 AS sort_key
+              FROM fork_orch_plan_nodes WHERE plan_id = ${planId}`;
+            yield* insertNodeSql(
+              planId,
+              { nodeId: freeId, title: COMPACTED_MILESTONE_TITLE, kind: "milestone" },
+              first?.sort_key ?? 0,
+              at,
+            );
+            yield* sql`UPDATE fork_orch_plan_nodes
+              SET status = 'done', done_via = 'direct', finished_at = ${at},
+                revision = revision + 1, updated_at = ${at}
+              WHERE plan_id = ${planId} AND node_id = ${freeId}`;
+            milestoneId = freeId;
+          }
+          const compacted = yield* sql<{ readonly node_id: string }>`UPDATE fork_orch_plan_nodes
+            SET compacted_into = ${milestoneId}
+            WHERE plan_id = ${planId} AND compacted_into IS NULL
+              AND status = 'done' AND kind <> 'milestone'
+              AND node_id IN (SELECT value FROM json_each(${encodeJson([...eligible])}))
+            RETURNING node_id`;
+          const compactedIdsJson = encodeJson(compacted.map((row) => row.node_id));
+          yield* sql`INSERT OR IGNORE INTO fork_orch_plan_landed_interfaces
+              (plan_id, interface_name, producer_node_id)
+            SELECT n.plan_id, p.value, n.node_id
+            FROM fork_orch_plan_nodes n, json_each(n.produces_json) p
+            WHERE n.plan_id = ${planId}
+              AND n.node_id IN (SELECT value FROM json_each(${compactedIdsJson}))`;
+          const [counted] = yield* sql<{
+            readonly revision: number;
+            readonly compacted_count: number;
+          }>`UPDATE fork_orch_plans
+            SET compacted_count = compacted_count + ${compacted.length},
+              revision = revision + 1, updated_at = ${at}
+            WHERE plan_id = ${planId} AND state = 'active'
+            RETURNING revision, compacted_count`;
+          const compactedCount = counted?.compacted_count ?? 0;
+          const latest = candidates
+            .slice(0, 5)
+            .map((row) => `${row.node_id} (${row.title})`)
+            .join(", ");
+          const more = candidates.length > 5 ? ", …" : "";
+          const trimmedNote = input.note?.trim() ?? "";
+          const notes = truncateCodeUnits(
+            trimmedNote.length > 0
+              ? trimmedNote
+              : `${compactedCount} done nodes compacted; latest: ${latest}${more}`,
+            PLAN_LIMITS.maxNodeNotesStored,
+          ).value;
+          const milestoneRow = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes
+            SET notes = ${notes}, revision = revision + 1, updated_at = ${at}
+            WHERE plan_id = ${planId} AND node_id = ${milestoneId}
+            RETURNING *`;
+          return {
+            milestone: milestoneRow[0] === undefined ? null : toNode(milestoneRow[0]),
+            compactedIds: compacted.map((row) => row.node_id).toSorted(compareUtf8),
+            compactedCount,
+            planRevision: counted?.revision ?? plan.revision,
+          } satisfies PlanCompactResult;
+        }),
+      ),
+    );
+
+  const landedProducersSql = (planId: string, interfaces: ReadonlyArray<string>) =>
+    interfaces.length === 0
+      ? Effect.succeed(new Map() as ReadonlyMap<string, ReadonlyArray<string>>)
+      : sql<{
+          readonly interface_name: string;
+          readonly producer_node_id: string;
+        }>`SELECT interface_name, producer_node_id FROM fork_orch_plan_landed_interfaces
+          WHERE plan_id = ${planId}
+            AND interface_name IN (SELECT value FROM json_each(${encodeJson(interfaces)}))
+          ORDER BY interface_name, producer_node_id`.pipe(
+          Effect.map((rows) => {
+            const landed = new Map<string, Array<string>>();
+            for (const row of rows) {
+              const producers = landed.get(row.interface_name) ?? [];
+              producers.push(row.producer_node_id);
+              landed.set(row.interface_name, producers);
+            }
+            return new Map(
+              [...landed.keys()]
+                .toSorted(compareUtf8)
+                .map((iface) => [iface, landed.get(iface)!.toSorted(compareUtf8)] as const),
+            ) as ReadonlyMap<string, ReadonlyArray<string>>;
+          }),
+        );
+
+  const listLandedProducers = (
+    planId: string,
+    interfaces: ReadonlyArray<string>,
+  ): StoreResult<ReadonlyMap<string, ReadonlyArray<string>>> =>
+    query(
+      "Could not list landed interface producers.",
+      landedProducersSql(planId, [...new Set(interfaces)]),
+    );
+
+  const recentLiveClosedFindingsSql = Effect.fn("PlanStore.recentLiveClosedFindings")(function* (
+    planId: string,
+    liveNodeIds: ReadonlyArray<string>,
+    limit: number,
+  ) {
+    const planRows = yield* sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings
+      WHERE plan_id = ${planId} AND node_id IS NULL AND status NOT IN ('open', 'assigned')
+      ORDER BY CAST(substr(finding_id, 2) AS INTEGER) DESC
+      LIMIT ${limit}`;
+    const combined: Array<PlanFindingDb> = [...planRows];
+    for (const nodeId of liveNodeIds) {
+      const nodeRows = yield* sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings
+        WHERE plan_id = ${planId} AND node_id = ${nodeId} AND status NOT IN ('open', 'assigned')
+        ORDER BY CAST(substr(finding_id, 2) AS INTEGER) DESC
+        LIMIT ${limit}`;
+      for (const row of nodeRows) combined.push(row);
+    }
+    return combined
+      .toSorted((a, b) => numericSuffix(b.finding_id) - numericSuffix(a.finding_id))
+      .slice(0, limit);
+  });
+
+  const loadSnapshotSql = Effect.fn("PlanStore.loadSnapshot")(function* (planRow: PlanDb) {
+    const plan = toPlan(planRow);
+    const planId = plan.planId;
+    const [nodeRows, edgeRows, openFindingRows, decisionRows, stampRows, endedRows] =
+      yield* Effect.all([
+        sql<PlanNodeDb>`SELECT * FROM fork_orch_plan_nodes
+          WHERE plan_id = ${planId} AND compacted_into IS NULL
+          ORDER BY sort_key, node_id`,
+        sql<PlanEdgeDb>`SELECT DISTINCT e.plan_id, e.node_id,
+            COALESCE(dep.compacted_into, e.depends_on) AS depends_on
+          FROM fork_orch_plan_nodes child
+          CROSS JOIN fork_orch_plan_edges e
+            ON e.plan_id = child.plan_id AND e.node_id = child.node_id
+          JOIN fork_orch_plan_nodes dep ON dep.plan_id = e.plan_id AND dep.node_id = e.depends_on
+          WHERE child.plan_id = ${planId} AND child.compacted_into IS NULL
+            AND e.node_id <> COALESCE(dep.compacted_into, e.depends_on)
+          ORDER BY e.node_id, depends_on`,
+        sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings
+          WHERE plan_id = ${planId} AND status IN ('open', 'assigned')
+          ORDER BY CAST(substr(finding_id, 2) AS INTEGER)`,
+        sql<PlanDecisionDb>`SELECT d.* FROM fork_orch_plan_decisions d
+          JOIN fork_orch_plan_nodes n ON n.plan_id = d.plan_id AND n.node_id = d.node_id
+          WHERE d.plan_id = ${planId} AND n.compacted_into IS NULL`,
+        sql<PlanStampDb>`SELECT s.* FROM fork_orch_plan_stamps s
+          JOIN fork_orch_plan_nodes n
+            ON n.plan_id = s.plan_id AND n.node_id = s.node_id AND n.stamp_id = s.stamp_id
+          WHERE s.plan_id = ${planId} AND n.compacted_into IS NULL`,
+        sql<{ readonly node_id: string }>`SELECT n.node_id FROM fork_orch_members m
+          JOIN fork_orch_plan_nodes n ON n.thread_id = m.thread_id
+          WHERE n.plan_id = ${planId} AND n.compacted_into IS NULL
+            AND m.ended_at IS NOT NULL AND m.ended_at >= n.claimed_at`,
+      ]);
+    const remaining = Math.max(0, PLAN_LIMITS.maxFindings - openFindingRows.length);
+    const closedFindingRows =
+      remaining === 0
+        ? []
+        : yield* recentLiveClosedFindingsSql(
+            planId,
+            nodeRows.map((row) => row.node_id),
+            remaining,
+          );
+    const nodes = nodeRows.map(toNode);
+    const referenced = new Set<string>();
+    for (const node of nodes) {
+      for (const iface of node.produces) referenced.add(iface);
+      for (const iface of node.consumes) referenced.add(iface);
+    }
+    const landedProducers =
+      planRow.compacted_count === 0
+        ? (new Map() as ReadonlyMap<string, ReadonlyArray<string>>)
+        : yield* landedProducersSql(planId, [...referenced]);
     return {
       plan,
-      nodes: nodeRows.map(toNode),
+      nodes,
       edges: edgeRows.map(toEdge),
-      findings: findingRows.map(toFinding),
+      findings: [...openFindingRows, ...closedFindingRows].map(toFinding),
       decisions: decisionRows.map(toDecision),
       stamps: stampRows.map(toStamp),
       endedNodeIds: new Set(endedRows.map((row) => row.node_id)),
+      compactedCount: planRow.compacted_count,
+      landedInterfaces: [...landedProducers.keys()],
+      landedProducers,
     } satisfies PlanSnapshot;
   });
 
   const getSnapshot = (planId: string): StoreResult<PlanSnapshot | null> =>
     query(
       "Could not read the plan snapshot.",
-      Effect.gen(function* () {
-        const plan = yield* readPlan(planId);
-        return plan === null ? null : yield* loadSnapshotSql(plan);
-      }),
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<PlanDb>`SELECT * FROM fork_orch_plans WHERE plan_id = ${planId}`;
+          return rows[0] === undefined ? null : yield* loadSnapshotSql(rows[0]);
+        }),
+      ),
     );
 
   const getActiveSnapshot = (rootThreadId: string): StoreResult<PlanSnapshot | null> =>
     query(
       "Could not read the active plan snapshot.",
-      Effect.gen(function* () {
-        const plan = yield* readActivePlan(rootThreadId);
-        return plan === null ? null : yield* loadSnapshotSql(plan);
-      }),
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<PlanDb>`SELECT * FROM fork_orch_plans
+            WHERE root_thread_id = ${rootThreadId} AND state = 'active'`;
+          return rows[0] === undefined ? null : yield* loadSnapshotSql(rows[0]);
+        }),
+      ),
     );
 
   const getPlanView = (rootThreadId: string): StoreResult<PlanView> =>
@@ -3656,6 +4570,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     addNode,
     updateNode,
     removeNode,
+    applyShape,
     transitionNodeToPending,
     transitionNodeStatus,
     claimNode,
@@ -3686,6 +4601,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     listOverlappingAttempts,
     closeAttempts,
     abandonDecisionOutbox,
+    setTitle,
+    listCompactedAliases,
+    listCompactedProducers,
+    listLandedProducers,
+    compactDone,
     getSnapshot,
     getActiveSnapshot,
     getPlanView,

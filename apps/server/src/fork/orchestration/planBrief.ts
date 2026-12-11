@@ -40,6 +40,7 @@ export interface PlanBriefNode {
   readonly spec?: string | null | undefined;
   readonly launchCount?: number | undefined;
   readonly sortKey?: number | undefined;
+  readonly exclusiveResource?: string | null | undefined;
 }
 
 export interface PlanBriefEdge {
@@ -66,6 +67,7 @@ export interface PlanBriefInput {
   readonly edges: ReadonlyArray<PlanBriefEdge>;
   readonly findings: ReadonlyArray<PlanBriefFinding>;
   readonly policy: Policy;
+  readonly compactedProducers?: ReadonlyArray<PlanBriefCompactedProducer> | undefined;
 }
 
 export interface PlanTreeNode {
@@ -79,6 +81,14 @@ export interface PlanTreeNode {
   readonly baseCommitSha?: string | null | undefined;
   readonly baseSource?: PlanBaseSource | null | undefined;
   readonly verifiedHeadSha?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
+  readonly reviewPending?: boolean | undefined;
+}
+
+export interface PlanTreeHoldInfo {
+  readonly heldBy: string;
+  readonly reason: "files" | "slot" | "resource";
+  readonly key?: string | undefined;
 }
 
 export interface PlanTreeDecision {
@@ -98,7 +108,27 @@ export interface PlanTreeInput {
   readonly readyNodeIds?: ReadonlyArray<string> | undefined;
   readonly findings?: ReadonlyArray<PlanBriefFinding> | undefined;
   readonly decisions?: ReadonlyArray<PlanTreeDecision> | undefined;
+  readonly heldBy?: ReadonlyMap<string, PlanTreeHoldInfo> | undefined;
+  readonly includeDone?: boolean | undefined;
 }
+
+export interface PlanBriefCompactedProducer {
+  readonly nodeId: string;
+  readonly title: string;
+  readonly produces: ReadonlyArray<string>;
+  readonly notes: string | null;
+}
+
+const formatHoldWait = (info: PlanTreeHoldInfo): string => {
+  switch (info.reason) {
+    case "resource":
+      return `waits on resource ${info.key} (held by ${info.heldBy})`;
+    case "slot":
+      return `waits on slot ${info.key} (held by ${info.heldBy})`;
+    case "files":
+      return `waits on files (held by ${info.heldBy})`;
+  }
+};
 
 const truncateCodeUnits = (text: string, maxChars: number): string => {
   if (text.length <= maxChars) return text;
@@ -191,6 +221,18 @@ export const renderPlanBrief = (input: PlanBriefInput): string => {
     list.sort((a, b) => compareUtf8(a.nodeId, b.nodeId));
   }
 
+  const compactedProducersByInterface = new Map<string, Array<PlanBriefCompactedProducer>>();
+  for (const producer of input.compactedProducers ?? []) {
+    for (const iface of producer.produces) {
+      const list = compactedProducersByInterface.get(iface) ?? [];
+      list.push(producer);
+      compactedProducersByInterface.set(iface, list);
+    }
+  }
+  for (const list of compactedProducersByInterface.values()) {
+    list.sort((a, b) => compareUtf8(a.nodeId, b.nodeId));
+  }
+
   const sections: Array<string> = [];
 
   const headerMeta = [
@@ -201,6 +243,18 @@ export const renderPlanBrief = (input: PlanBriefInput): string => {
     ...(target.allowEmpty ? ["allow_empty: true"] : []),
   ].join(" | ");
   sections.push(`## Plan Scope: ${target.nodeId} (${target.title})\n${headerMeta}`);
+
+  if (target.kind === "hotfix") {
+    sections.push(
+      "Hotfix: an urgent fix outside the reviewed plan; keep the change minimal and inside owned_files.",
+    );
+  }
+
+  if (target.exclusiveResource != null) {
+    sections.push(
+      `Exclusive resource: ${target.exclusiveResource}. No other node of this plan runs while you hold it; release it by finishing.`,
+    );
+  }
 
   if (input.workspace !== undefined) {
     const branch = input.workspace.branch == null ? "" : ` (branch \`${input.workspace.branch}\`)`;
@@ -236,7 +290,17 @@ export const renderPlanBrief = (input: PlanBriefInput): string => {
           consumedSorted.map((iface) => {
             const producers = producersByInterface.get(iface) ?? [];
             if (producers.length === 0) {
-              return `- \`${iface}\`: producer: (none)`;
+              const landed = compactedProducersByInterface.get(iface) ?? [];
+              if (landed.length === 0) return `- \`${iface}\`: producer: (none)`;
+              return `- \`${iface}\`: ${landed
+                .map((producer) => {
+                  const note =
+                    producer.notes != null && producer.notes.trim().length > 0
+                      ? `, notes: ${producer.notes.trim()}`
+                      : "";
+                  return `producer: ${producer.nodeId} (${producer.title}, landed, compacted${note})`;
+                })
+                .join("; ")}`;
             }
             const formatted = producers.map((producer) => {
               const parts = [`producer: ${producer.nodeId} (${producer.status})`];
@@ -346,9 +410,31 @@ export const renderPlanBrief = (input: PlanBriefInput): string => {
   return `${truncateCodeUnits(full, budget)}${suffix}`;
 };
 
+const REVIEW_EXEMPT_NODE_KINDS: ReadonlySet<PlanNodeKind> = new Set([
+  "review",
+  "decision",
+  "hotfix",
+  "milestone",
+]);
+
+const awaitsReview = (node: PlanTreeNode): boolean =>
+  node.reviewPending === true && node.status !== "done" && !REVIEW_EXEMPT_NODE_KINDS.has(node.kind);
+
 export const renderPlanTree = (input: PlanTreeInput): string => {
+  const includeDone = input.includeDone === true;
+  const milestoneId = input.nodes.find((node) => node.kind === "milestone")?.nodeId ?? null;
+  const hiddenDone = includeDone
+    ? 0
+    : input.nodes.filter((node) => node.status === "done" && node.kind !== "milestone").length;
+  const compacted = input.counts.compacted ?? 0;
+  const visibleNodes = includeDone
+    ? input.nodes
+    : input.nodes.filter((node) => node.status !== "done" && node.kind !== "milestone");
+  const pendingReview =
+    input.counts.pendingReview ?? input.nodes.filter((node) => awaitsReview(node)).length;
+
   const nodeById = new Map<string, PlanTreeNode>();
-  for (const node of input.nodes) {
+  for (const node of visibleNodes) {
     nodeById.set(node.nodeId, node);
   }
 
@@ -393,7 +479,7 @@ export const renderPlanTree = (input: PlanTreeInput): string => {
   const primaryChildren = new Map<string, Array<PlanTreeNode>>();
   const extraParentsByNode = new Map<string, ReadonlyArray<string>>();
 
-  const sortedNodes = [...input.nodes].toSorted(compareBySortKeyThenId);
+  const sortedNodes = [...visibleNodes].toSorted(compareBySortKeyThenId);
   for (const node of sortedNodes) {
     const parents = parentsByNode.get(node.nodeId) ?? [];
     if (parents.length === 0) {
@@ -415,8 +501,11 @@ export const renderPlanTree = (input: PlanTreeInput): string => {
 
   const formatNodeLabel = (node: PlanTreeNode, includeExtraParents: boolean): string => {
     const statusLabel =
-      node.status === "pending" && readySet.has(node.nodeId) ? "ready" : node.status;
+      node.status === "pending" && readySet.has(node.nodeId) && !awaitsReview(node)
+        ? "ready"
+        : node.status;
     const tags: Array<string> = [];
+    if (awaitsReview(node)) tags.push("review");
     const decision = decisionByNode.get(node.nodeId);
     if (decision !== undefined) {
       tags.push(`${decision.decisionId}:${decision.status}`);
@@ -434,8 +523,13 @@ export const renderPlanTree = (input: PlanTreeInput): string => {
         tags.push(`also:${extra.join(",")}`);
       }
     }
+    const hold = input.heldBy?.get(node.nodeId);
+    if (hold !== undefined) {
+      tags.push(formatHoldWait(hold));
+    }
     const tagSuffix = tags.length > 0 ? ` {${tags.join(", ")}}` : "";
-    return `${node.nodeId} (${node.kind}) [${statusLabel}] ${node.title}${tagSuffix}`;
+    const resourceLabel = node.exclusiveResource ? ` [${node.exclusiveResource}]` : "";
+    return `${node.nodeId} (${node.kind}) [${statusLabel}]${resourceLabel} ${node.title}${tagSuffix}`;
   };
 
   const c = input.counts;
@@ -448,8 +542,18 @@ export const renderPlanTree = (input: PlanTreeInput): string => {
 
   const headerLines: Array<string> = [
     `Plan: ${input.title} (${input.planId}${revSuffix})`,
-    `Fronts: running=${c.running} ready=${c.ready} blocked=${c.blocked} pending=${c.pending} done=${c.done} failed=${c.failed} | pendingDecisions=${c.pendingDecisions}${decisionExtra} | openFindings=${c.openFindings.total} (P0=${c.openFindings.p0}, unassigned=${c.openFindings.unassigned})${completeExtra}`,
+    `Fronts: running=${c.running} ready=${c.ready} blocked=${c.blocked} pending=${c.pending} done=${c.done} failed=${c.failed} | pendingDecisions=${c.pendingDecisions}${decisionExtra} | openFindings=${c.openFindings.total} (P0=${c.openFindings.p0}, unassigned=${c.openFindings.unassigned}) | pendingReview=${pendingReview}${completeExtra}`,
   ];
+  const compactedLabel = milestoneId === null ? "" : ` into ${milestoneId}`;
+  if (hiddenDone > 0 && compacted > 0) {
+    headerLines.push(
+      `✓ ${hiddenDone} done nodes hidden; ${compacted} compacted${compactedLabel} (includeDone:true lists live done nodes)`,
+    );
+  } else if (hiddenDone > 0) {
+    headerLines.push(`✓ ${hiddenDone} done nodes hidden (includeDone:true lists live done nodes)`);
+  } else if (compacted > 0) {
+    headerLines.push(`✓ ${compacted} compacted${compactedLabel}`);
+  }
 
   const bodyLines: Array<string> = [];
   const visited = new Set<string>();
@@ -523,7 +627,7 @@ export const renderPlanTree = (input: PlanTreeInput): string => {
     }
   }
 
-  if (sortedNodes.length === 0) {
+  if (input.nodes.length === 0) {
     bodyLines.push("(no nodes)");
   }
 

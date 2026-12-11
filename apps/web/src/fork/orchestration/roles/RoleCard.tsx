@@ -32,7 +32,7 @@ import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { Switch } from "~/components/ui/switch";
 import { cn } from "~/lib/utils";
 import type { ProviderInstanceEntry } from "~/providerInstances";
-import { cooldownFor } from "../usage/limits";
+import { blockingCooldowns } from "../usage/limits";
 import type {
   CooldownDuration,
   CooldownView,
@@ -73,11 +73,11 @@ export interface RoleCardActions {
   readonly remove: (role: RoleConfigView) => Promise<boolean>;
   readonly move: (role: RoleConfigView, direction: -1 | 1) => void;
   readonly cooldown: (entry: RoleChainEntry, duration: CooldownDuration) => void;
-  readonly clearCooldown: (entry: RoleChainEntry) => void;
+  readonly clearCooldown: (rows: ReadonlyArray<CooldownView>) => void;
   readonly saveGuidelines: (input: GuidelinesSaveInput) => Promise<GuidelinesSaveOutcome>;
 }
 
-interface CardProps {
+export interface RoleCardProps {
   readonly role: RoleConfigView;
   readonly roles: ReadonlyArray<RoleConfigView>;
   readonly scope: ChainScope;
@@ -93,6 +93,11 @@ interface CardProps {
   readonly canEdit: boolean;
   readonly canCool: boolean;
   readonly actions: RoleCardActions;
+}
+
+export interface RolePartBodyProps extends RoleCardProps {
+  readonly name: string;
+  readonly delegationFixed?: boolean;
 }
 
 function stableKeys(chain: ReadonlyArray<RoleChainEntry>) {
@@ -145,20 +150,19 @@ function EffortChip({
   const defaultEffort = defaultEffortOf(descriptor);
   const defaultText = defaultEffort === null ? "Default" : `Default · ${defaultEffort.label}`;
   const content =
-    effort === null ? (
+    effort !== null ? (
+      <EffortLevel descriptor={descriptor} value={effort.value} label={effort.label} />
+    ) : defaultEffort === null ? (
       defaultText
     ) : (
-      <EffortLevel descriptor={descriptor} value={effort.value} label={effort.label} />
+      <EffortLevel descriptor={descriptor} value={defaultEffort.value} label={defaultText} />
     );
   const marker = effort?.value ?? DEFAULT_EFFORT;
   if (onSelect === null) {
     return (
       <span
         data-umcode-effort={marker}
-        className={cn(
-          "inline-flex h-5 shrink-0 items-center gap-1.5 rounded-sm border px-1.5 text-2xs",
-          effort === null ? "border-transparent text-muted-foreground" : "text-foreground/80",
-        )}
+        className="inline-flex h-5 shrink-0 items-center gap-1.5 rounded-sm border px-1.5 text-2xs text-foreground/80"
       >
         {content}
       </span>
@@ -169,7 +173,7 @@ function EffortChip({
       <MenuTrigger
         data-umcode-effort={marker}
         aria-label={`Reasoning effort for ${rowLabel(index)} ${modelName}`}
-        render={<Button variant={effort === null ? "ghost-muted" : "outline"} size="micro" />}
+        render={<Button variant="outline" size="micro" />}
       >
         {content}
       </MenuTrigger>
@@ -260,7 +264,7 @@ function EntryIdentity({
 function RowMenu({
   entry,
   index,
-  cooling,
+  blocking,
   canEdit,
   canCool,
   onToggle,
@@ -269,7 +273,7 @@ function RowMenu({
 }: {
   readonly entry: RoleChainEntry;
   readonly index: number;
-  readonly cooling: boolean;
+  readonly blocking: ReadonlyArray<CooldownView>;
   readonly canEdit: boolean;
   readonly canCool: boolean;
   readonly onToggle: () => void;
@@ -305,9 +309,13 @@ function RowMenu({
             <MenuItem onClick={() => actions.cooldown(entry, "until_reset")}>
               Cool down until reset
             </MenuItem>
-            {cooling ? (
-              <MenuItem onClick={() => actions.clearCooldown(entry)}>Clear cooldown</MenuItem>
-            ) : null}
+            {blocking.length === 0 ? null : (
+              <MenuItem onClick={() => actions.clearCooldown(blocking)}>
+                {blocking.some((cooldown) => cooldown.model === "*")
+                  ? "Clear cooldown (all models)"
+                  : "Clear cooldown"}
+              </MenuItem>
+            )}
           </>
         ) : null}
       </MenuPopup>
@@ -317,10 +325,14 @@ function RowMenu({
 
 function LimitFields({
   role,
+  name,
+  delegationFixed,
   disabled,
   onSave,
 }: {
   readonly role: RoleConfigView;
+  readonly name: string;
+  readonly delegationFixed: boolean;
   readonly disabled: boolean;
   readonly onSave: (limits: RoleLimits) => Promise<boolean>;
 }) {
@@ -371,50 +383,53 @@ function LimitFields({
           onBlur={commit}
         />
       </label>
-      <div className="grid min-w-0 basis-full grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] items-start gap-x-4 gap-y-2 pt-1">
-        <label className="flex min-w-0 flex-col gap-0.5">
-          <span className="flex items-center gap-2">
-            <Switch
-              size="sm"
-              checked={role.canDelegate ?? false}
-              disabled={disabled || role.canDelegate === undefined}
-              aria-label={`Can delegate, ${role.label}`}
-              onCheckedChange={(canDelegate) => void onSave({ canDelegate })}
-            />
-            Can delegate
-          </span>
-          <span className="text-muted-foreground">
-            {role.canDelegate === undefined
-              ? "This server is too old to set this. Update it to change who can delegate."
-              : "Roles that can delegate may start their own subagents; others do the work themselves."}
-          </span>
-        </label>
-        <label className="flex min-w-0 flex-col gap-0.5">
-          <span className="flex items-center gap-2">
-            <Switch
-              size="sm"
-              checked={role.batchCompletions ?? false}
-              disabled={
-                disabled || role.batchCompletions === undefined || !(role.canDelegate ?? false)
-              }
-              aria-label={`Batch child completions, ${role.label}`}
-              onCheckedChange={(batchCompletions) => void onSave({ batchCompletions })}
-            />
-            Batch child completions
-          </span>
-          <span className="text-muted-foreground">
-            {role.batchCompletions === undefined
-              ? "This server is too old to set this. Update it to configure batched completions."
-              : "Holds child completions until all children launched in a turn finish, then wakes once."}
-          </span>
-        </label>
-      </div>
+      {delegationFixed ? null : (
+        <div className="grid min-w-0 basis-full grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] items-start gap-x-4 gap-y-2 pt-1">
+          <label className="flex min-w-0 flex-col gap-0.5">
+            <span className="flex items-center gap-2">
+              <Switch
+                size="sm"
+                checked={role.canDelegate ?? false}
+                disabled={disabled || role.canDelegate === undefined}
+                aria-label={`Can delegate, ${name}`}
+                onCheckedChange={(canDelegate) => void onSave({ canDelegate })}
+              />
+              Can delegate
+            </span>
+            <span className="text-muted-foreground">
+              {role.canDelegate === undefined
+                ? "This server is too old to set this. Update it to change who can delegate."
+                : "Roles that can delegate may start their own subagents; others do the work themselves."}
+            </span>
+          </label>
+          <label className="flex min-w-0 flex-col gap-0.5">
+            <span className="flex items-center gap-2">
+              <Switch
+                size="sm"
+                checked={role.batchCompletions ?? false}
+                disabled={
+                  disabled || role.batchCompletions === undefined || !(role.canDelegate ?? false)
+                }
+                aria-label={`Batch child completions, ${name}`}
+                onCheckedChange={(batchCompletions) => void onSave({ batchCompletions })}
+              />
+              Batch child completions
+            </span>
+            <span className="text-muted-foreground">
+              {role.batchCompletions === undefined
+                ? "This server is too old to set this. Update it to configure batched completions."
+                : "Holds child completions until all children launched in a turn finish, then wakes once."}
+            </span>
+          </label>
+        </div>
+      )}
     </div>
   );
 }
 
-export function RoleCard(props: CardProps) {
+export function RolePartBody(props: RolePartBodyProps) {
   const { role, roles, scope, route, cooldowns, now, providers, entries, actions } = props;
+  const { name, delegationFixed = false } = props;
   const view = chainView(role, scope);
   const baseRevision = scope === "global" ? role.revision : role.rootRevision;
   const [pending, setPending] = useState<{
@@ -422,7 +437,6 @@ export function RoleCard(props: CardProps) {
     readonly chain: ReadonlyArray<RoleChainEntry>;
   } | null>(null);
   const [drag, setDrag] = useState<{ readonly from: number; readonly over: number } | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const [limitsOpen, setLimitsOpen] = useState<boolean | null>(null);
   const [guidelinesOpen, setGuidelinesOpen] = useState(false);
   const listRef = useRef<HTMLOListElement>(null);
@@ -440,7 +454,6 @@ export function RoleCard(props: CardProps) {
   const nameOf = (instanceId: string) =>
     entries.find((entry) => entry.instanceId === instanceId)?.displayName ?? instanceId;
   const summary = routeSummary(route, nameOf);
-  const inherits = inheritsLabel(role, roles);
 
   const commit = async (edit: RoleEdit) => {
     const write = applyRoleEdit(role, scope, edit);
@@ -498,55 +511,7 @@ export function RoleCard(props: CardProps) {
   const guidelines = role.guidelines;
   const guidelinesCount = guidelines === undefined ? null : guidelinesBadge(guidelines);
   return (
-    <article
-      aria-label={role.label}
-      data-umcode-role={role.slug}
-      className="flex min-w-0 flex-col gap-2 overflow-x-hidden rounded-lg border bg-background p-3"
-    >
-      <header className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <RoleGlyph role={role} />
-        <h3 className="min-w-0 flex-1 truncate font-medium text-sm">{role.label}</h3>
-        {inherits === null ? null : (
-          <Badge size="sm" variant="outline">
-            {inherits}
-          </Badge>
-        )}
-        {role.maxConcurrent === null ? null : (
-          <Badge size="sm" variant="secondary">
-            max {role.maxConcurrent}
-          </Badge>
-        )}
-        {role.poolName === null ? null : (
-          <Badge size="sm" variant="secondary">
-            pool: {role.poolName}
-          </Badge>
-        )}
-        {role.canDelegate ? (
-          <Badge size="sm" variant="secondary">
-            delegates
-          </Badge>
-        ) : null}
-        {role.kind !== "core" && scope === "global" && props.canEdit ? (
-          <span className="inline-flex">
-            <Button
-              variant="ghost"
-              size="icon-micro"
-              aria-label={`Move ${role.label} up`}
-              onClick={() => actions.move(role, -1)}
-            >
-              <ArrowUpIcon aria-hidden />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-micro"
-              aria-label={`Move ${role.label} down`}
-              onClick={() => actions.move(role, 1)}
-            >
-              <ArrowDownIcon aria-hidden />
-            </Button>
-          </span>
-        ) : null}
-      </header>
+    <>
       {summary === null ? null : (
         <p
           data-umcode-route={summary.ok ? "ok" : "none"}
@@ -564,7 +529,7 @@ export function RoleCard(props: CardProps) {
             size="sm"
             checked={role.overridden}
             disabled={!props.canEdit}
-            aria-label={`Override for this root, ${role.label}`}
+            aria-label={`Override for this root, ${name}`}
             onCheckedChange={(on) => void actions.edit(role, { kind: "setOverride", on })}
           />
           Override for this root
@@ -587,8 +552,12 @@ export function RoleCard(props: CardProps) {
               (provider === undefined ||
                 !provider.models.some((model) => model.slug === entry.model));
             const state = entryState({ entry, route, cooldowns, now, missing });
-            const cooling =
-              cooldownFor(cooldowns, entry.providerInstanceId, entry.model, now) !== undefined;
+            const blocking = blockingCooldowns(
+              cooldowns,
+              entry.providerInstanceId,
+              entry.model,
+              now,
+            );
             return (
               <li
                 key={keys[index]}
@@ -638,7 +607,7 @@ export function RoleCard(props: CardProps) {
                 <RowMenu
                   entry={entry}
                   index={index}
-                  cooling={cooling}
+                  blocking={blocking}
                   canEdit={canEditChain}
                   canCool={props.canCool}
                   onToggle={() => void commit({ kind: "toggleEntry", entry, index })}
@@ -688,7 +657,7 @@ export function RoleCard(props: CardProps) {
             providers={providers}
             entries={entries}
             modelOptions={props.modelOptions}
-            label={role.label}
+            label={name}
             hasModels={hasModels}
             onAdd={(entry) => void commit({ kind: "addEntry", entry })}
           />
@@ -698,7 +667,7 @@ export function RoleCard(props: CardProps) {
             size="compact"
             variant="ghost-muted"
             aria-expanded={showLimits}
-            aria-label={`Limits for ${role.label}`}
+            aria-label={`Limits for ${name}`}
             onClick={() => setLimitsOpen(!showLimits)}
           >
             <SlidersHorizontalIcon aria-hidden />
@@ -715,7 +684,7 @@ export function RoleCard(props: CardProps) {
             variant="ghost-muted"
             className="min-w-0"
             aria-expanded={guidelinesOpen}
-            aria-label={`Guidelines for ${role.label}`}
+            aria-label={`Guidelines for ${name}`}
             onClick={() => setGuidelinesOpen((open) => !open)}
           >
             <ScrollTextIcon aria-hidden />
@@ -736,6 +705,8 @@ export function RoleCard(props: CardProps) {
         <LimitFields
           key={role.revision}
           role={role}
+          name={name}
+          delegationFixed={delegationFixed}
           disabled={!props.canEdit}
           onSave={(limits) => actions.edit(role, { kind: "setLimits", limits })}
         />
@@ -744,7 +715,7 @@ export function RoleCard(props: CardProps) {
         <GuidelinesPanel
           key={scope}
           slug={role.slug}
-          label={role.label}
+          label={name}
           threadId={props.threadId}
           scope={scope}
           canEdit={props.canEdit}
@@ -753,6 +724,64 @@ export function RoleCard(props: CardProps) {
           onSave={actions.saveGuidelines}
         />
       ) : null}
+    </>
+  );
+}
+export function RoleCard(props: RoleCardProps) {
+  const { role, roles, scope, actions } = props;
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const inherits = inheritsLabel(role, roles);
+  return (
+    <article
+      aria-label={role.label}
+      data-umcode-role={role.slug}
+      className="flex min-w-0 flex-col gap-2 overflow-x-hidden rounded-lg border bg-background p-3"
+    >
+      <header className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <RoleGlyph role={role} />
+        <h3 className="min-w-0 flex-1 truncate font-medium text-sm">{role.label}</h3>
+        {inherits === null ? null : (
+          <Badge size="sm" variant="outline">
+            {inherits}
+          </Badge>
+        )}
+        {role.maxConcurrent === null ? null : (
+          <Badge size="sm" variant="secondary">
+            max {role.maxConcurrent}
+          </Badge>
+        )}
+        {role.poolName === null ? null : (
+          <Badge size="sm" variant="secondary">
+            pool: {role.poolName}
+          </Badge>
+        )}
+        {role.canDelegate ? (
+          <Badge size="sm" variant="secondary">
+            delegates
+          </Badge>
+        ) : null}
+        {role.kind !== "core" && scope === "global" && props.canEdit ? (
+          <span className="inline-flex">
+            <Button
+              variant="ghost"
+              size="icon-micro"
+              aria-label={`Move ${role.label} up`}
+              onClick={() => actions.move(role, -1)}
+            >
+              <ArrowUpIcon aria-hidden />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-micro"
+              aria-label={`Move ${role.label} down`}
+              onClick={() => actions.move(role, 1)}
+            >
+              <ArrowDownIcon aria-hidden />
+            </Button>
+          </span>
+        ) : null}
+      </header>
+      <RolePartBody {...props} name={role.label} delegationFixed={role.ownedBy != null} />
       {role.kind === "custom" && scope === "global" && props.canEdit ? (
         confirmDelete ? (
           <div className="flex items-center gap-2 text-xs">

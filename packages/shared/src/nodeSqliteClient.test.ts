@@ -504,6 +504,20 @@ it.effect("serves another read while a read-only transaction is open", () =>
   ),
 );
 
+it.effect("tunes the reader connection's temp store and page cache", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      const rows = yield* sql<{ temp_store: number; cache_size: number }>`
+        SELECT
+          (SELECT temp_store FROM pragma_temp_store) AS temp_store,
+          (SELECT cache_size FROM pragma_cache_size) AS cache_size
+      `.pipe(SqliteClient.readOnly);
+      // SQLite defaults are temp_store = 0 (DEFAULT) and cache_size = -2000 (2 MB).
+      assert.deepEqual(rows[0], { temp_store: 2, cache_size: -32768 });
+    }),
+  ),
+);
+
 it.effect("gives a queued read the first reader that frees up", () =>
   withReaderClient((sql) =>
     Effect.gen(function* () {

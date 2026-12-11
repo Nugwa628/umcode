@@ -79,14 +79,94 @@ export function limitRecoveryCommand(
   };
 }
 
-// Events that can make a thread a candidate or change its command; streaming items cannot.
-const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
-  event.type.startsWith("thread.") ||
-  event.type === "run.created" ||
-  event.type === "run.updated" ||
-  event.type === "runtime-request.updated" ||
-  event.type.startsWith("provider-session.") ||
-  (event.type === "turn-item.updated" && event.payload.type === "error");
+type EventOf<Type extends OrchestrationV2DomainEvent["type"]> =
+  OrchestrationV2DomainEvent extends infer Event
+    ? Event extends { readonly type: infer EventType }
+      ? Type extends EventType
+        ? Event
+        : never
+      : never
+    : never;
+
+type LimitRecoveryTrigger<Type extends OrchestrationV2DomainEvent["type"]> =
+  | boolean
+  | ((event: EventOf<Type>) => boolean);
+
+// Exhaustive on purpose: a new event type fails typecheck until it is classified here.
+// Candidacy needs a failed latest run with a usage-limit error item, no settle/archive/delete,
+// no pending runtime request; the wake time needs an armed `limitRecovery` or `snoozedUntil`.
+export const limitRecoveryTriggers = {
+  "thread.created": false,
+  "thread.archived": true,
+  "thread.unarchived": true,
+  "thread.deleted": true,
+  "thread.settled": true,
+  "thread.unsettled": true,
+  "thread.snoozed": true,
+  "thread.unsnoozed": true,
+  // Pinning a settled thread unsettles it and clears its snooze.
+  "thread.pinned": true,
+  "thread.auto-settle-set": false,
+  "thread.unpinned": false,
+  "thread.pin-reordered": false,
+  "thread.active-reordered": false,
+  "thread.tags-updated": false,
+  "thread.tool-overrides-updated": false,
+  "thread.visited": false,
+  "thread.marked-unread": false,
+  // Clearing `limitRecovery` to null can make a thread a candidate again, so any metadata change counts.
+  "thread.metadata-updated": true,
+  "thread.pull-request-synced": false,
+  "thread.issue-synced": false,
+  "thread.runtime-mode-updated": false,
+  "thread.interaction-mode-updated": false,
+  "thread.model-selection-updated": false,
+  // The candidate query reads the session error of the thread's provider instance.
+  "thread.provider-switched": true,
+  "thread.guest-share-updated": false,
+  "thread.pull-request-link-updated": false,
+  "thread.visit-recorded": false,
+  "run.created": false,
+  // A run cancelled before it started drops out of the latest executed run, uncovering an earlier failure.
+  "run.updated": (event) =>
+    event.payload.status === "failed" ||
+    (event.payload.status === "cancelled" && event.payload.startedAt === null),
+  "run.background-work-cancelled": false,
+  "run.output-submitted": false,
+  "run-attempt.created": false,
+  "run-attempt.updated": false,
+  "node.updated": false,
+  "subagent.updated": false,
+  // The candidate query reads the session error, which can mask or reveal the usage-limit class.
+  "provider-session.attached": true,
+  "provider-session.updated": true,
+  "provider-session.detached": true,
+  "provider-thread.updated": false,
+  "provider-turn.updated": false,
+  "runtime-request.updated": true,
+  "message.updated": false,
+  "turn-item.updated": (event) => event.payload.type === "error",
+  "plan.updated": false,
+  "checkpoint-scope.created": false,
+  "checkpoint.captured": false,
+  "checkpoint.rollback-requested": false,
+  "context-handoff.updated": false,
+  "context-transfer.created": false,
+  "context-transfer.updated": false,
+} satisfies {
+  readonly [Type in OrchestrationV2DomainEvent["type"]]: LimitRecoveryTrigger<Type>;
+};
+
+export const affectsLimitRecovery = (event: OrchestrationV2DomainEvent): boolean => {
+  // The table is keyed by event type, so each predicate only ever sees its own event.
+  const trigger = limitRecoveryTriggers[event.type] as
+    | boolean
+    | ((event: OrchestrationV2DomainEvent) => boolean);
+  return typeof trigger === "boolean" ? trigger : trigger(event);
+};
+
+// Backstop for a missed trigger: invalidation is event-driven, so force a sweep at least this often.
+const FORCED_SWEEP_MS = 60_000;
 
 const makeSweep = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -94,6 +174,7 @@ const makeSweep = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
   const due = DueHint.make();
+  let lastScanMs = -Infinity;
   yield* forkParked(
     Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
       affectsLimitRecovery(event) ? due.invalidate : Effect.void,
@@ -103,7 +184,8 @@ const makeSweep = Effect.gen(function* () {
   return Effect.fn("UsageLimitRecoveryWorker.sweep", { attributes: routineSpan })(function* () {
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
-    if (yield* due.isIdle(nowMs)) return;
+    if (nowMs - lastScanMs < FORCED_SWEEP_MS && (yield* due.isIdle(nowMs))) return;
+    lastScanMs = nowMs;
     const readVersion = yield* due.version;
     const preferences = yield* settings.getSettings;
     const candidates = yield* projections.getLimitRecoveryCandidates({

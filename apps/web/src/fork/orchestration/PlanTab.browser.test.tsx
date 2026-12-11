@@ -9,6 +9,7 @@ import { act, render } from "../../../test/render";
 import { getClientSettings } from "~/hooks/useSettings";
 import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
 import { PlanTab } from "./PlanTab";
+import { serveFakeOps } from "./opsFakeStream";
 import {
   emptyPlanView,
   type DecisionView,
@@ -20,6 +21,7 @@ import {
 
 const ENVIRONMENT = "environment-plan" as EnvironmentId;
 const API = "/api/fork/orchestration";
+const HIDE_DONE_KEY = "umcode:orch:plan-hide-done";
 const ref = (threadId: string) => scopeThreadRef(ENVIRONMENT, threadId as ThreadId);
 
 const state = vi.hoisted(() => ({ operate: true, confirm: async (_message: string) => true }));
@@ -135,44 +137,50 @@ interface Stub {
   mutationResponse: { status: number; body: unknown };
   postHandler?: (posted: Posted) => Promise<{ status: number; body: unknown }>;
   planFetches: number;
-  opsEventConnections: number;
+  stream: ReturnType<typeof serveFakeOps>;
+  subscriptionsFor: (threadId: string) => number;
   posts: Array<Posted>;
   publishPlanChanged: () => Promise<void>;
 }
 
-const encoder = new TextEncoder();
 const originalFetch = globalThis.fetch;
 let installed = false;
 let wrapper: typeof fetch = originalFetch;
 let current: Stub | undefined;
-let controllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+// A store kept alive from an earlier test resubscribes its old thread; only this test's threads count as reads.
+const minted = new Set<string>();
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 function installStub(planView: PlanView = activePlan()): Stub & Disposable {
-  controllers = [];
   const stub: Stub = {
     planResponse: { status: 200, body: { version: 1, plan: planView } },
     mutationResponse: { status: 200, body: null },
     planFetches: 0,
-    opsEventConnections: 0,
+    stream: serveFakeOps({
+      sections: (root) => {
+        const reply =
+          stub.planHandler === undefined
+            ? stub.planResponse
+            : stub.planHandler(`/threads/${root}/ops`);
+        return reply.body as { plan: PlanView };
+      },
+      onSnapshot: (root, interests) => {
+        if (minted.has(root) && interests.has("plan")) stub.planFetches += 1;
+      },
+    }),
+    subscriptionsFor: (threadId) =>
+      stub.stream.inputs.filter((input) => input.roots.some((root) => root.threadId === threadId))
+        .length,
     posts: [],
     publishPlanChanged: async () => {
-      const frame = encoder.encode(
-        `data: ${JSON.stringify({ type: "changed", sections: ["plan"] })}\n\n`,
-      );
-      for (const controller of controllers) {
-        try {
-          controller.enqueue(frame);
-        } catch {
-          // Closed controller from an unmounted subscription.
-        }
-      }
+      stub.stream.refresh();
       await act(async () => undefined);
     },
   };
   localStorage.clear();
+  localStorage.setItem(HIDE_DONE_KEY, "false");
   state.operate = true;
   state.confirm = async () => true;
   useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
@@ -181,7 +189,8 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
     [Symbol.dispose]: () => {
       globalThis.fetch = originalFetch;
       current = undefined;
-      controllers = [];
+      stub.stream[Symbol.dispose]();
+      minted.clear();
     },
   });
   if (installed) {
@@ -196,44 +205,6 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
     const url = new URL(request.url);
     if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
     const path = url.pathname.slice(API.length);
-
-    if (/^\/threads\/[^/]+\/ops\/events$/.test(path)) {
-      active.opsEventConnections += 1;
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          start(started) {
-            controllers.push(started);
-          },
-        }),
-        { headers: { "content-type": "text/event-stream" } },
-      );
-    }
-
-    if (/^\/threads\/[^/]+\/ops$/.test(path)) {
-      const sections = url.searchParams.get("sections");
-      if (sections === "plan") {
-        active.planFetches += 1;
-        const reply =
-          active.planHandler === undefined ? active.planResponse : active.planHandler(path);
-        return json(reply.status, reply.body);
-      }
-      return json(200, {
-        version: 1,
-        mode: {
-          threadId: "root",
-          enabled: true,
-          revision: 1,
-          source: "owner",
-          maxDepth: 3,
-          maxActive: 16,
-          quietAfterMs: 540_000,
-          scriptsForLeads: true,
-          unassignedCanDelegate: false,
-        },
-        summary: { active: 0, activeScripts: 0 },
-        tree: [],
-      });
-    }
 
     if (request.method === "POST" && /^\/threads\/[^/]+\/plans\//.test(path)) {
       const text = await request.text();
@@ -256,7 +227,11 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
 }
 
 let seq = 0;
-const nextThread = (prefix: string) => `${prefix}-${++seq}`;
+const nextThread = (prefix: string) => {
+  const threadId = `${prefix}-${++seq}`;
+  minted.add(threadId);
+  return threadId;
+};
 
 const mountPlan = async (threadId: string) => {
   const rootRef = ref(threadId);
@@ -283,17 +258,14 @@ const typeInto = async (element: HTMLInputElement | HTMLTextAreaElement, value: 
 };
 
 describe("PlanTab states and lazy fetch", () => {
-  it("renders Unsupported on HTTP 400 in a single request without opening SSE or retrying", async () => {
+  it("renders Unsupported on an unsupported server in a single subscription without retrying", async () => {
     using stub = installStub();
-    stub.planResponse = {
-      status: 400,
-      body: { error: "bad_request", message: "Unknown section: plan" },
-    };
+    stub.stream.unsupported = true;
     const threadId = nextThread("old-server");
     await using _screen = await mountPlan(threadId);
     await expect.element(page.getByText("Plan DAG requires a newer server build.")).toBeVisible();
-    expect(stub.planFetches).toBe(1);
-    expect(stub.opsEventConnections).toBe(0);
+    expect(stub.planFetches).toBe(0);
+    expect(stub.subscriptionsFor(threadId)).toBe(1);
   });
 
   it("renders empty state explaining t3_orch_plan when plan is null", async () => {
@@ -538,14 +510,22 @@ describe("PlanTab pending and resolved decisions", () => {
     await act(() => d2Resolve.click());
     await expect.element(page.getByText("Malformed request payload.")).toBeVisible();
 
-    const fetchesBefore = stub.planFetches;
     stub.mutationResponse = {
       status: 404,
       body: { error: "not_found", message: "Missing." },
     };
     await act(() => d2Resolve.click());
     await expect.element(page.getByText("This decision no longer exists.")).toBeVisible();
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBefore);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: activePlan({ decisions: plan.decisions.filter((d) => d.decisionId !== "D2") }),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.poll(() => document.querySelector('[data-umcode-plan-decision="D2"]')).toBeNull();
+    await expect.element(page.getByText("Resolved decision")).toBeVisible();
 
     stub.mutationResponse = {
       status: 409,
@@ -753,7 +733,6 @@ describe("PlanTab pending and resolved decisions", () => {
       new Promise((resolve) => {
         finishBatch = resolve;
       });
-    const fetchesBefore = stub.planFetches;
     await userEvent.click(batchButton);
 
     await expect.element(page.getByRole("button", { name: "Submitting..." })).toBeVisible();
@@ -827,7 +806,19 @@ describe("PlanTab pending and resolved decisions", () => {
         ],
       },
     });
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBefore);
+    await stub.publishPlanChanged();
+    await expect
+      .poll(() =>
+        document.querySelector(
+          '[data-umcode-plan-decision="D1"][data-umcode-decision-status="resolved"]',
+        ),
+      )
+      .not.toBeNull();
+    expect(
+      document.querySelector(
+        '[data-umcode-plan-decision="D2"][data-umcode-decision-status="resolved"]',
+      ),
+    ).not.toBeNull();
     expect(document.querySelector("[data-umcode-plan-decisions-submit-batch]")).toBeNull();
   });
 
@@ -894,8 +885,7 @@ describe("PlanTab pending and resolved decisions", () => {
     await typeInto(d1Input, "Answer D1");
     await typeInto(d2Input, "Answer D2");
 
-    // 409 Stale shows feedback and triggers reload.
-    const fetchesBeforeStale = stub.planFetches;
+    // 409 Stale shows feedback; the newer plan arrives by push.
     stub.mutationResponse = {
       status: 409,
       body: { error: "stale", message: "Stale revision.", currentRevision: 2 },
@@ -903,10 +893,22 @@ describe("PlanTab pending and resolved decisions", () => {
     const submitBatchButton = page.getByRole("button", { name: "Submit 2 answers", exact: true });
     await userEvent.click(submitBatchButton);
     await expect.element(page.getByText("Decisions changed elsewhere; reloaded.")).toBeVisible();
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeStale);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: activePlan({
+          decisions: [
+            decision("D1", { question: "Batch err 1? (edited)", options: [] }),
+            decision("D2", { question: "Batch err 2?", options: [] }),
+          ],
+        }),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.element(page.getByText("Batch err 1? (edited)")).toBeVisible();
 
-    // 409 Conflict shows conflict message with affected nodes and triggers reload.
-    const fetchesBeforeConflict = stub.planFetches;
+    // 409 Conflict shows conflict message with affected nodes; the newer plan arrives by push.
     stub.mutationResponse = {
       status: 409,
       body: {
@@ -921,7 +923,20 @@ describe("PlanTab pending and resolved decisions", () => {
     expect(
       document.querySelector("[data-umcode-plan-decisions-batch-error]")?.textContent,
     ).toContain("lane-x");
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeConflict);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: activePlan({
+          decisions: [
+            decision("D1", { question: "Batch err 1? (edited)", options: [] }),
+            decision("D2", { question: "Batch err 2? (edited)", options: [] }),
+          ],
+        }),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.element(page.getByText("Batch err 2? (edited)")).toBeVisible();
 
     // 422 Invalid shows validation message and preserves drafts.
     stub.mutationResponse = {
@@ -1186,14 +1201,13 @@ describe("PlanTab pending and resolved decisions", () => {
     await expect.poll(() => singleReplies).toHaveLength(2);
     expect(resolveButtonFor("D1").disabled).toBe(true);
 
-    const fetchesBeforeStale = stub.planFetches;
     await act(async () => {
       singleReplies[0]!({
         status: 409,
         body: { error: "stale", message: "Stale rev 1.", currentRevision: 2 },
       });
     });
-    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBeforeStale);
+    await stub.publishPlanChanged();
     expect(resolveButtonFor("D1").disabled).toBe(true);
     expect(
       (
@@ -1233,6 +1247,7 @@ describe("PlanTab pending and resolved decisions", () => {
         },
       });
     });
+    await stub.publishPlanChanged();
     await expect
       .poll(() =>
         document.querySelector(
@@ -1388,6 +1403,20 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
       "Base unknown: supply an explicit baseRef",
     );
 
+    const orangeBadgeFor = (root: Element) =>
+      [...root.querySelectorAll<HTMLElement>('[data-slot="badge"]')].find(
+        (badge) => badge.textContent === "running",
+      );
+    const treeRunning = orangeBadgeFor(
+      document.querySelector('[data-umcode-plan-tree-row="lane-1"]')!,
+    );
+    const drawerRunning = orangeBadgeFor(
+      document.querySelector('[data-umcode-plan-drawer="lane-1"]')!,
+    );
+    for (const badge of [treeRunning, drawerRunning]) {
+      expect(badge?.style.getPropertyValue("--label")).toBe("var(--color-orange-500)");
+    }
+
     await clickNodeRow("lane-2");
     expect(document.querySelector("[data-umcode-drawer-base]")?.textContent).toBe(
       "Base pending: worktree still being prepared",
@@ -1416,6 +1445,20 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
     await expect.element(page.getByRole("img", { name: "Plan dependency graph" })).toBeVisible();
     await expect.element(page.getByText("Cycle detected; back-edges shown dashed.")).toBeVisible();
     expect(document.querySelectorAll('[data-umcode-plan-edge="back"]').length).toBeGreaterThan(0);
+    const graphChildren = [
+      ...document.querySelector('svg[aria-label="Plan dependency graph"]')!.children,
+    ];
+    const lastEdge = graphChildren.findLastIndex((el) => el.hasAttribute("data-umcode-plan-edge"));
+    const firstCard = graphChildren.findIndex((el) => el.hasAttribute("data-umcode-plan-dag-node"));
+    expect(lastEdge).toBeGreaterThan(-1);
+    expect(lastEdge).toBeLessThan(firstCard);
+    const cards = document.querySelectorAll("[data-umcode-plan-dag-node]");
+    for (const card of cards) {
+      const backing = card.querySelector("[data-umcode-plan-node-backing]");
+      expect(backing).not.toBeNull();
+      expect(getComputedStyle(backing!).fillOpacity).toBe("1");
+      expect(getComputedStyle(backing!).fill).toMatch(/^(?:rgb\(|oklch\((?![^)]*\/))/);
+    }
     expect(localStorage.getItem("umcode:orch:plan-view")).toContain("dag");
   });
 
@@ -1607,6 +1650,69 @@ describe("PlanTab DAG default and v10 plan surfaces", () => {
       "ready",
     );
     expect(localStorage.getItem("umcode:orch:plan-view")).toContain("tree");
+  });
+
+  it("does not tint a pending-review node as ready while its approved sibling is", async () => {
+    using _stub = installStub(
+      activePlan({
+        nodes: [
+          node("a", { status: "pending", sortKey: 1 }),
+          node("c", { status: "pending", reviewPending: true, sortKey: 2 }),
+        ],
+      }),
+    );
+    await using _screen = await mountPlan(nextThread("dag-review-pending-ready"));
+
+    const accent = (nodeId: string) =>
+      document
+        .querySelector(`[data-umcode-plan-dag-node="${nodeId}"] [data-umcode-plan-node-accent]`)
+        ?.getAttribute("data-umcode-plan-node-accent");
+    expect(accent("a")).toBe("ready");
+    expect(dagStatus("a")).toBe("ready");
+    expect(accent("c")).toBe("pending");
+    expect(dagStatus("c")).toBe("pending");
+  });
+
+  it("paints pending decision nodes and cards bright purple in the DAG, Tree, and decision list", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("d", { kind: "decision", status: "pending", sortKey: 1 }),
+        node("w", { status: "blocked", sortKey: 2 }),
+      ],
+      decisions: [decision("D1", { nodeId: "d" })],
+    });
+    using _stub = installStub(plan);
+    await using _screen = await mountPlan(nextThread("dag-decision-purple"));
+
+    await expect.element(page.getByRole("img", { name: "Plan dependency graph" })).toBeVisible();
+    const dagPart = (nodeId: string, part: string) =>
+      document
+        .querySelector(`[data-umcode-plan-dag-node="${nodeId}"] [${part}]`)
+        ?.getAttribute("class");
+    expect(dagPart("d", "data-umcode-plan-node-accent")).toContain("fill-purple-500");
+    expect(dagPart("d", "data-umcode-plan-node-status")).toContain("fill-purple-700");
+    expect(dagPart("w", "data-umcode-plan-node-accent")).toContain("fill-warning");
+
+    expect(
+      document
+        .querySelector('[data-umcode-plan-decision="D1"]')
+        ?.className.split(" ")
+        .includes("border-l-purple-500"),
+    ).toBe(true);
+    expect(
+      document
+        .querySelector('[data-umcode-plan-decision="D1"] [data-slot="badge"]')
+        ?.getAttribute("style"),
+    ).toContain("--color-purple-500");
+
+    await press("Tree");
+    await expect.element(page.getByRole("tree", { name: "Plan nodes" })).toBeVisible();
+    const purpleBadge = (rowKey: string) =>
+      document.querySelector(
+        `[data-umcode-plan-tree-row="${rowKey}"] [data-slot="badge"][style*="--color-purple-500"]`,
+      );
+    expect(purpleBadge("d")).not.toBeNull();
+    expect(purpleBadge("w")).toBeNull();
   });
 
   it("opens the Plan DAG fullscreen and renders selected node details inside the fullscreen aside", async () => {
@@ -2049,6 +2155,50 @@ describe("PlanTab DAG default and v10 plan surfaces", () => {
       "verified",
     );
   });
+
+  it("shows the exclusive resource chip, tooltip and badges and keeps a held node unready", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("holder", {
+          title: "Holder",
+          status: "running",
+          exclusiveResource: "gpu",
+          sortKey: 1,
+        }),
+        node("held", { title: "Held", status: "pending", exclusiveResource: "gpu", sortKey: 2 }),
+        node("free", { title: "Free", status: "pending", sortKey: 3 }),
+      ],
+      edges: [],
+    });
+    using _stub = installStub(plan);
+    await using _screen = await mountPlan(nextThread("exclusive-resource"));
+
+    expect(
+      document.querySelector(
+        '[data-umcode-plan-dag-node="held"] [data-umcode-plan-node-chip=resource]',
+      )?.textContent,
+    ).toBe("res gpu");
+    expect(
+      document.querySelector('[data-umcode-plan-dag-node="held"] title')?.textContent,
+    ).toContain("resource gpu");
+    expect(dagStatus("held")).toBe("pending");
+    expect(dagStatus("free")).toBe("ready");
+    expect(
+      document
+        .querySelector('[data-umcode-plan-dag-node="held"]')
+        ?.getAttribute("data-umcode-plan-dag-ready"),
+    ).toBeNull();
+
+    await clickDagNode("held");
+    const drawer = document.querySelector('[data-umcode-plan-drawer="held"]')!;
+    expect(drawer.querySelector("[data-umcode-drawer-resource]")?.textContent).toBe("resource gpu");
+
+    await press("Tree");
+    expect(
+      document.querySelector('[data-umcode-plan-tree-row="held"] [data-umcode-node-resource]')
+        ?.textContent,
+    ).toBe("resource gpu");
+  });
 });
 
 const reviewOf = (over: Partial<PlanReviewView> = {}): PlanReviewView => ({
@@ -2173,7 +2323,17 @@ describe("PlanTab review bar", () => {
     expect(confirms).toEqual([
       "Launch work nodes without a spec-reviewer approval? This covers structural revision 3 only.",
     ]);
-    await expect.poll(() => stub.planFetches).toBe(2);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: reviewedPlan(
+          reviewOf({ state: "owner_approved", reviewRevision: 3, reviewGeneration: 3 }),
+        ),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.element(page.getByText("Approved by owner", { exact: true })).toBeVisible();
   });
 
   it("does not post when the confirmation is declined", async () => {
@@ -2216,7 +2376,104 @@ describe("PlanTab review bar", () => {
         },
       ]);
     expect(asked).toBe(false);
-    await expect.poll(() => stub.planFetches).toBe(2);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: reviewedPlan(reviewOf({ reason: "revoked", reviewGeneration: 5 })),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect.element(page.getByText("Approval revoked.", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Unreviewed", { exact: true })).toBeVisible();
+  });
+
+  const deltaPlan = (
+    review: PlanReviewView,
+    pendingReview: number | undefined,
+    nodes: PlanView["nodes"],
+  ): PlanView => {
+    const base = reviewedPlan(review);
+    return {
+      ...base,
+      nodes,
+      counts: { ...base.counts, ...(pendingReview === undefined ? {} : { pendingReview }) },
+    };
+  };
+  const survivingNodes = [
+    node("a", { status: "pending", sortKey: 1 }),
+    node("c", { status: "pending", reviewPending: true, sortKey: 2 }),
+  ];
+
+  it.each([
+    ["changed", reviewOf({ state: "unreviewed", reason: "changed", reviewRevision: 2 })],
+    ["in review", reviewOf({ state: "in_review", reviewerThreadId: "thread:spec-1" })],
+    ["rejected", reviewOf({ state: "unreviewed", reason: "rejected", note: "Fix it" })],
+  ] as const)(
+    "offers Approve and Revoke while the delta is %s and approved lanes survive",
+    async (name, review) => {
+      using stub = installStub(deltaPlan({ ...review, reviewGeneration: 4 }, 1, survivingNodes));
+      stub.mutationResponse = {
+        status: 200,
+        body: {
+          version: 1,
+          planId: "plan_1",
+          planRevision: 2,
+          review: reviewOf({ reason: "revoked", reviewGeneration: 5 }),
+        },
+      };
+      const threadId = nextThread(`review-revoke-surviving-${name.replace(" ", "-")}`);
+      await using _screen = await mountReview(threadId);
+      await expect
+        .element(page.getByRole("button", { name: "Approve / Skip review" }))
+        .toBeVisible();
+      await press("Revoke approval");
+      await expect
+        .poll(() => stub.posts)
+        .toEqual([
+          {
+            path: `/threads/${threadId}/plans/plan_1/review`,
+            body: { action: "revoke", expectedStructuralRevision: 3, expectedReviewGeneration: 4 },
+          },
+        ]);
+    },
+  );
+
+  it("hides Revoke on never-approved plans and when every active lane awaits review", async () => {
+    const neverApproved = [
+      node("a", { status: "pending", reviewPending: true, sortKey: 1 }),
+      node("c", { status: "pending", reviewPending: true, sortKey: 2 }),
+    ];
+    const cases: ReadonlyArray<readonly [string, PlanReviewView]> = [
+      ["unreviewed", reviewOf({ state: "unreviewed" })],
+      ["changed", reviewOf({ state: "unreviewed", reason: "changed", reviewRevision: 2 })],
+      ["in-review", reviewOf({ state: "in_review", reviewerThreadId: "thread:spec-1" })],
+      ["rejected", reviewOf({ state: "unreviewed", reason: "rejected", note: "Fix it" })],
+    ];
+    for (const [name, review] of cases) {
+      using _stub = installStub(deltaPlan(review, 2, neverApproved));
+      await using _screen = await mountReview(nextThread(`review-no-revoke-${name}`));
+      await expect
+        .element(page.getByRole("button", { name: "Approve / Skip review" }))
+        .toBeVisible();
+      expect(page.getByRole("button", { name: "Revoke approval" }).elements()).toHaveLength(0);
+    }
+  });
+
+  it("hides Revoke on older-server payloads without delta-review counts", async () => {
+    const cases: ReadonlyArray<readonly [string, PlanReviewView]> = [
+      ["unreviewed", reviewOf({ state: "unreviewed" })],
+      ["changed", reviewOf({ state: "unreviewed", reason: "changed", reviewRevision: 2 })],
+      ["in-review", reviewOf({ state: "in_review", reviewerThreadId: "thread:spec-1" })],
+    ];
+    for (const [name, review] of cases) {
+      using _stub = installStub(
+        deltaPlan(review, undefined, [node("a", { status: "pending", sortKey: 1 })]),
+      );
+      await using _screen = await mountReview(nextThread(`review-no-revoke-legacy-${name}`));
+      await expect.element(page.getByText("rev 3", { exact: true })).toBeVisible();
+      expect(page.getByRole("button", { name: "Revoke approval" }).elements()).toHaveLength(0);
+    }
   });
 
   it("shows the stale message and refreshes", async () => {
@@ -2230,7 +2487,17 @@ describe("PlanTab review bar", () => {
     await expect
       .element(page.getByText("Plan changed; showing the latest review state."))
       .toBeVisible();
-    await expect.poll(() => stub.planFetches).toBe(2);
+    stub.planResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        plan: reviewedPlan(reviewOf({ state: "approved", reviewRevision: 3, reviewGeneration: 4 })),
+      },
+    };
+    await stub.publishPlanChanged();
+    await expect
+      .element(page.getByText("Approved by spec-reviewer", { exact: true }))
+      .toBeVisible();
   });
 
   it("hides the controls without operate access and the whole bar on older servers", async () => {
@@ -2245,5 +2512,153 @@ describe("PlanTab review bar", () => {
     await using _screen = await mountReview(nextThread("review-absent"));
     await expect.element(page.getByText("Implementation Plan")).toBeVisible();
     expect(document.querySelector(REVIEW_SELECTOR)).toBeNull();
+  });
+
+  it("shows the delta-review count and omits it when approved, zero or undefined", async () => {
+    const counted = (review: PlanReviewView, pendingReview?: number): PlanView => {
+      const base = reviewedPlan(review);
+      return {
+        ...base,
+        counts: { ...base.counts, ...(pendingReview === undefined ? {} : { pendingReview }) },
+      };
+    };
+    const cases: ReadonlyArray<readonly [PlanView, string | null]> = [
+      [counted(reviewOf({ state: "unreviewed" }), 3), "3 nodes pending review"],
+      [counted(reviewOf({ state: "unreviewed" }), 1), "1 node pending review"],
+      [counted(reviewOf({ state: "approved", reviewRevision: 3 }), 0), null],
+      [counted(reviewOf({ state: "approved", reviewRevision: 3 })), null],
+    ];
+    for (const [view, label] of cases) {
+      using _stub = installStub(view);
+      await using _screen = await mountReview(nextThread("review-delta"));
+      await expect.element(page.getByText("rev 3", { exact: true })).toBeVisible();
+      const text = document.querySelector("[data-umcode-plan-pending-review]")?.textContent ?? null;
+      expect(text).toBe(label);
+    }
+  });
+});
+
+describe("PlanTab hide done, hotfix, milestone and review chips", () => {
+  const HIDE_PLAN = () =>
+    activePlan({
+      nodes: [
+        node("d1", { status: "done", sortKey: 1 }),
+        node("d2", { status: "done", sortKey: 2 }),
+        node("ms", { kind: "milestone", status: "done", compactedCount: 7, sortKey: 3 }),
+        node("run", { status: "running", sortKey: 4 }),
+      ],
+      edges: [{ nodeId: "run", dependsOn: "d1" }],
+    });
+  const dagNodeIds = () =>
+    [...document.querySelectorAll("[data-umcode-plan-dag-node]")].map((el) =>
+      el.getAttribute("data-umcode-plan-dag-node"),
+    );
+
+  it("hides live done nodes by default, keeps the milestone, and expands from the rollup chip", async () => {
+    using _stub = installStub(HIDE_PLAN());
+    localStorage.removeItem(HIDE_DONE_KEY);
+    await using _screen = await mountPlan(nextThread("hide-done"));
+
+    await expect.element(page.getByText("✓ 2 done")).toBeVisible();
+    expect(dagNodeIds().toSorted()).toEqual(["ms", "run"]);
+    expect(
+      document.querySelector(
+        '[data-umcode-plan-dag-node="ms"] [data-umcode-plan-node-chip=compacted]',
+      )?.textContent,
+    ).toBe("✓ 7");
+
+    await press("Show 2 done nodes");
+    expect(dagNodeIds().toSorted()).toEqual(["d1", "d2", "ms", "run"]);
+    expect(document.querySelector("[data-umcode-plan-done-rollup]")).toBeNull();
+    expect(localStorage.getItem(HIDE_DONE_KEY)).toBe("false");
+
+    await press("Hide done");
+    expect(dagNodeIds().toSorted()).toEqual(["ms", "run"]);
+    expect(localStorage.getItem(HIDE_DONE_KEY)).toBe("true");
+  });
+
+  it("applies hide done to the Tree view and reads the stored preference", async () => {
+    using _stub = installStub(HIDE_PLAN());
+    localStorage.setItem(HIDE_DONE_KEY, "true");
+    await using _screen = await mountPlan(nextThread("hide-done-tree"));
+    await press("Tree");
+    await expect.element(page.getByRole("tree", { name: "Plan nodes" })).toBeVisible();
+    const rows = () =>
+      [...document.querySelectorAll("[data-umcode-plan-tree-row]")].map((el) =>
+        el.getAttribute("data-umcode-plan-tree-row"),
+      );
+    expect(rows().toSorted()).toEqual(["ms", "run"]);
+    expect(
+      document.querySelector('[data-umcode-plan-tree-row="ms"] [data-umcode-node-compacted]')
+        ?.textContent,
+    ).toContain("✓ 7");
+    await press("Hide done");
+    expect(rows().toSorted()).toEqual(["d1", "d2", "ms", "run"]);
+  });
+
+  it("shows a one-click summary when every node is done and hidden", async () => {
+    using _stub = installStub(
+      activePlan({
+        nodes: [node("d1", { status: "done" }), node("d2", { status: "done", sortKey: 2 })],
+      }),
+    );
+    localStorage.removeItem(HIDE_DONE_KEY);
+    await using _screen = await mountPlan(nextThread("all-done"));
+    await expect.element(page.getByText("All 2 nodes are done and hidden.")).toBeVisible();
+    expect(dagNodeIds()).toEqual([]);
+    await press("Show 2 done nodes");
+    expect(dagNodeIds().toSorted()).toEqual(["d1", "d2"]);
+  });
+
+  it("renders hotfix and milestone cards, the review chip and the drawer details", async () => {
+    using _stub = installStub(
+      activePlan({
+        nodes: [
+          node("hf", { kind: "hotfix", status: "pending", reviewPending: true, sortKey: 1 }),
+          node("ms", { kind: "milestone", status: "done", compactedCount: 4, sortKey: 2 }),
+        ],
+      }),
+    );
+    localStorage.removeItem(HIDE_DONE_KEY);
+    await using _screen = await mountPlan(nextThread("kinds"));
+
+    const card = (id: string) => document.querySelector(`[data-umcode-plan-dag-node="${id}"]`)!;
+    expect(card("hf").textContent).toContain("hotfix · hf");
+    expect(card("hf").querySelector("[data-umcode-plan-node-chip=review]")?.textContent).toBe(
+      "review",
+    );
+    expect(card("ms").textContent).toContain("milestone · ms");
+    expect(card("ms").querySelector("[data-umcode-plan-node-chip=compacted]")?.textContent).toBe(
+      "✓ 4",
+    );
+
+    await clickDagNode("hf");
+    expect(
+      document.querySelector('[data-umcode-plan-drawer="hf"] [data-umcode-drawer-review-pending]')
+        ?.textContent,
+    ).toBe("Pending review");
+    await clickDagNode("ms");
+    expect(
+      document.querySelector('[data-umcode-plan-drawer="ms"] [data-umcode-drawer-compacted]')
+        ?.textContent,
+    ).toContain("4 completed nodes compacted");
+  });
+
+  it("renders older-server views without the new optional fields", async () => {
+    using _stub = installStub(
+      activePlan({
+        nodes: [
+          node("ms", { kind: "milestone", status: "done", sortKey: 1 }),
+          node("hf", { kind: "hotfix", status: "running", sortKey: 2 }),
+        ],
+      }),
+    );
+    localStorage.removeItem(HIDE_DONE_KEY);
+    await using _screen = await mountPlan(nextThread("old-optional"));
+    expect(dagNodeIds().toSorted()).toEqual(["hf", "ms"]);
+    expect(document.querySelector("[data-umcode-plan-node-chip=compacted]")).toBeNull();
+    expect(document.querySelector("[data-umcode-plan-node-chip=review]")).toBeNull();
+    expect(document.querySelector("[data-umcode-plan-done-rollup]")).toBeNull();
+    expect(document.querySelector("[data-umcode-plan-pending-review]")).toBeNull();
   });
 });

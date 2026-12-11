@@ -2,7 +2,7 @@ import { copySnapshot as copySnapshotToClipboard } from "./copySnapshot";
 import { InlineAudioPreview } from "../files/InlineAudioPreview";
 import { filePreviewKind } from "@t3tools/shared/filePreview";
 import type { MarkdownExtensions } from "~/markdown/wordsHast";
-import { T, useGT, useMessages, Var } from "gt-react";
+import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { findRevealRef } from "./markdownFindContext";
 import {
   type EnvironmentId,
@@ -15,7 +15,21 @@ import {
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import { Link } from "@tanstack/react-router";
-import { useQuietThreadShell } from "../../state/entities";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import { unreadSteerInterruptible } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  useQuietThreadProjection,
+  useQuietThreadShell,
+  useServerConfigs,
+} from "../../state/entities";
+import { threadEnvironment } from "../../state/threads";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { Spinner } from "../ui/spinner";
+import { toastManager } from "../ui/toast";
 import { useEnvironment, useEnvironmentMachines } from "../../state/environments";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { useEnvironmentQuery } from "../../state/query";
@@ -49,6 +63,7 @@ import {
 } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
+import { parseUmcodeSystemNote } from "../../fork/orchestration/systemNote";
 import { FreshSessionRow, ModelSwitchRow } from "./V2LifecycleRow";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { AttachmentImage } from "../media/AttachmentImage";
@@ -369,6 +384,7 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
         <UserMessageIntentMarker
           intent={row.message.inputIntent}
           unread={row.projectedItem?.item.status === "pending"}
+          messageId={row.message.id}
         />
       ) : null}
       <div
@@ -543,8 +559,13 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
     (attachment) => !isImageAttachment(attachment) && !isFileAttachment(attachment),
   );
   const userMessage = resolveUserMessagePresentation(row.message);
-  // Messages from other agents fold to one line so the user's own messages stay easy to find.
-  const folded = userMessage.attribution === "agent";
+  const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
+  const systemNote =
+    userMessage.attribution === "t3code"
+      ? parseUmcodeSystemNote({ messageId: row.message.id, text: resolvedContext.text })
+      : null;
+  // Messages from other agents and Umcode orchestration notes fold to one line so the user's own messages stay easy to find.
+  const folded = userMessage.attribution === "agent" || systemNote !== null;
   const [expanded, setExpanded] = useState(false);
   const revealFoldRef = findRevealRef(() => setExpanded(true));
   const senderShell = useQuietThreadShell(folded ? senderRef : null);
@@ -556,7 +577,6 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   const canOpenSender =
     senderRef !== null &&
     (row.message.linkedSender === undefined || linkedSenderEnvironment !== null);
-  const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
   const annotationImages = new Map(
     resolvedContext.records.flatMap((candidate) => {
       const record = asKnownContextRecord(candidate);
@@ -677,6 +697,8 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           : [];
       })
     : [];
+  const foldLabel =
+    systemNote === null ? senderLabel : systemNote.watchdog ? "Umcode watchdog" : "Umcode";
   const copyRecords = mediaOnly ? mediaCopyRecords : resolvedContext.records;
   const contextClipboardFragment =
     copyRecords.length === 0
@@ -961,9 +983,9 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   return (
     <div
       className="group @container flex flex-col items-end gap-1"
-      data-user-message-attribution={folded ? "agent" : undefined}
+      data-user-message-attribution={systemNote ? "t3code" : folded ? "agent" : undefined}
     >
-      {userMessage.attribution === "t3code" ? (
+      {userMessage.attribution === "t3code" && !folded ? (
         <p
           className="me-1 text-2xs text-muted-foreground/70"
           data-user-message-attribution="t3code"
@@ -979,10 +1001,11 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       ) : null}
       {(row.message.inputIntent === "steer" ||
         row.message.inputIntent === "promoted_queued_to_steer") &&
-      !row.continuesSteer ? (
+      (!row.continuesSteer || row.projectedItem?.item.status === "pending") ? (
         <UserMessageIntentMarker
           intent={row.message.inputIntent}
           unread={row.projectedItem?.item.status === "pending"}
+          messageId={row.message.id}
         />
       ) : null}
       {mediaAboveText ? (
@@ -1012,7 +1035,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         {mediaAboveText ? null : (
           <MessageAuthorHeading>
             {folded
-              ? senderLabel
+              ? foldLabel
               : userMessage.guestName === undefined
                 ? gt({ context: "author of the user's own message" })`You`
                 : gt`${{ name: userMessage.guestName }} (guest)`}
@@ -1021,9 +1044,9 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         {folded ? (
           <FoldedMessageHeader
             icon={MessagesSquareIcon}
-            label={senderLabel}
-            fitLabel={!senderTitle}
-            summary={foldSummary}
+            label={foldLabel}
+            fitLabel={systemNote !== null || !senderTitle}
+            summary={systemNote === null ? foldSummary : systemNote.summary}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}
           />
@@ -1199,12 +1222,14 @@ const ACTIONS_REVEAL_CLASS_NAME =
 function UserMessageIntentMarker({
   intent,
   unread,
+  messageId,
 }: {
   readonly intent: "steer" | "promoted_queued_to_steer";
   readonly unread: boolean;
+  readonly messageId: MessageId;
 }) {
   const gt = useGT();
-  return (
+  const chip = (
     <SharedTooltipTrigger
       render={
         <div
@@ -1224,6 +1249,71 @@ function UserMessageIntentMarker({
       {unread
         ? gt`Steer · waiting to be read`
         : gt({ context: "noun, a message that steers the running turn" })`Steer`}
+    </SharedTooltipTrigger>
+  );
+  if (!unread) return chip;
+  return (
+    <div className="flex items-center justify-end gap-1">
+      {chip}
+      <UnreadSteerInterruptButton messageId={messageId} />
+    </div>
+  );
+}
+
+// Mounted only for unread steers, so settled rows never subscribe to the thread projection.
+function UnreadSteerInterruptButton({ messageId }: { readonly messageId: MessageId }) {
+  const ctx = use(TimelineRowCtx);
+  const gt = useGT();
+  const m = useMessages();
+  const threadRef = ctx.threadRef;
+  const environmentId = ctx.activeThreadEnvironmentId;
+  const projection = useQuietThreadProjection(threadRef)?.projection;
+  const supported =
+    useServerConfigs().get(environmentId)?.environment.capabilities.steerMessageRestart === true;
+  const restart = useAtomCommand(threadEnvironment.restartSteerMessage);
+  const [pending, setPending] = useState(false);
+  if (
+    threadRef === null ||
+    !supported ||
+    !ctx.canOperateThread ||
+    !unreadSteerInterruptible(projection, messageId)
+  ) {
+    return null;
+  }
+  const deliver = async () => {
+    setPending(true);
+    const result = await restart({
+      environmentId,
+      input: { threadId: threadRef.threadId, messageId },
+    });
+    setPending(false);
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      toastManager.add({
+        type: "error",
+        title: gt`Couldn't deliver this steer`,
+        description:
+          error instanceof Error
+            ? (thrownErrorMessage(error, m) ?? error.message)
+            : m(msg("An error occurred.")),
+      });
+    }
+  };
+  return (
+    <SharedTooltipTrigger
+      render={
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          disabled={pending}
+          onClick={() => void deliver()}
+        />
+      }
+      label={gt`Stop the current turn and deliver this message now as a new turn`}
+    >
+      {pending ? <Spinner size="sm" aria-hidden="true" /> : null}
+      {pending ? gt`Interrupting…` : gt`Interrupt & deliver`}
     </SharedTooltipTrigger>
   );
 }

@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- a synchronous hash pins shipped migration SQL in a plain test.
+import * as NodeCrypto from "node:crypto";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -9,10 +11,27 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { DEFAULT_ROLE_GUIDELINES } from "./roles/catalog.ts";
-import { buildPlanView, PLAN_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
+import {
+  GUIDELINES_V1,
+  GUIDELINES_V18,
+  GUIDELINES_V21,
+  GUIDELINES_V22,
+  GUIDELINES_V23,
+  V17_ROLES,
+} from "./roles/shippedDefaults.ts";
+import {
+  buildPlanView,
+  isNodeApproved,
+  PLAN_MIGRATION,
+  PLAN_SCALE_V24_MIGRATION,
+  PLAN_V2_MIGRATION,
+  REVIEW_EXEMPT_KINDS,
+} from "./planStore.ts";
 import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView } from "./planWire.ts";
 import {
   V10_DROP_STATEMENTS,
@@ -21,17 +40,25 @@ import {
   V14_TO_V13_STATEMENTS,
   V15_TO_V14_STATEMENTS,
   V17_TO_V16_STATEMENTS,
+  V18_TO_V17_STATEMENTS,
+  V21_TO_V20_STATEMENTS,
+  V22_TO_V21_STATEMENTS,
   V9_RESTORE_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { QUESTION_MIGRATION } from "./questionStore.ts";
 import {
+  FANOUT_PARTS_MIGRATION,
+  FANOUT_ROLES_MIGRATION,
   KNOWN_VERSION,
   layerFile,
   layerFromSql,
   layerMemory,
+  MIGRATIONS,
   OrchConflict,
   OrchStale,
   OrchStore,
+  MID_LARGE_LEAD_MIGRATION,
+  REVIEWER_REUSE_MIGRATION,
   OrchStoreError,
   type AChatBindingInput,
   type OutboxInput,
@@ -66,7 +93,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 17 and reopens it", () =>
+it.effect("migrates a fresh file to version 23 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -82,7 +109,7 @@ it.effect("migrates a fresh file to version 17 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(17);
+    expect(KNOWN_VERSION).toBe(24);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -348,6 +375,241 @@ it.effect("reserves up to the limit, replays a key and revives a released one", 
   ),
 );
 
+it.effect("holds an ad-hoc exclusive resource per tree until its reservation is released", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const gpu = { exclusiveResource: "gpu-0" };
+      const a = yield* store.reserve(reservation("a", gpu), 24);
+      expect(a).toMatchObject({ created: true, row: { exclusiveResource: "gpu-0" } });
+      expect(yield* store.reserve(reservation("a", gpu), 24)).toMatchObject({ created: false });
+      expect(yield* store.reserve(reservation("b", gpu), 24)).toEqual({
+        resourceHeld: { kind: "delegate", threadId: null },
+      });
+      expect(yield* store.getReservation("id-b")).toBeNull();
+      yield* store.bindReservation("id-a", { taskId: "t-a", childThreadId: "child-a" });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toEqual({
+        kind: "delegate",
+        threadId: "child-a",
+      });
+      expect(yield* store.resourceHolder("root", "gpu-0", "id-a")).toBeNull();
+      expect(
+        yield* store.reserve(reservation("c", { exclusiveResource: "db.main" }), 24),
+      ).toMatchObject({ created: true, row: { exclusiveResource: "db.main" } });
+      expect(
+        yield* store.reserve(reservation("d", { ...gpu, rootThreadId: "other-root" }), 24),
+      ).toMatchObject({ created: true });
+      expect(yield* store.reserve(reservation("e"), 24)).toMatchObject({
+        created: true,
+        row: { exclusiveResource: null },
+      });
+      yield* store.releaseByChild({ threadId: "child-a" }, "terminal");
+      expect(yield* store.resourceHolder("root", "gpu-0")).toBeNull();
+      expect(yield* store.reserve(reservation("b", gpu), 24)).toMatchObject({
+        created: true,
+        row: { id: "id-b", exclusiveResource: "gpu-0" },
+      });
+    }),
+  ),
+);
+
+it.effect("revives a released key under the exclusive resource it now asks for", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.reserve(reservation("a", { exclusiveResource: "gpu-0" }), 24);
+      yield* store.releaseReservation("id-a", "refused");
+      yield* store.reserve(reservation("b", { exclusiveResource: "gpu-1" }), 24);
+      expect(
+        yield* store.reserve(reservation("a", { exclusiveResource: "gpu-1" }), 24),
+      ).toMatchObject({ resourceHeld: { kind: "delegate" } });
+      expect(
+        yield* store.reserve(reservation("a", { exclusiveResource: "gpu-0" }), 24),
+      ).toMatchObject({ created: true, row: { id: "id-a", exclusiveResource: "gpu-0" } });
+      yield* store.releaseReservation("id-a", "refused");
+      expect(yield* store.reserve(reservation("a"), 24)).toMatchObject({
+        created: true,
+        row: { exclusiveResource: null },
+      });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toBeNull();
+    }),
+  ),
+);
+
+it.effect("rejects an exclusive resource outside the plan-node pattern", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const bad of ["GPU", "gpu 0", "", "x".repeat(49)]) {
+        const exit = yield* Effect.exit(
+          store.reserve(reservation(`bad-${bad.length}`, { exclusiveResource: bad }), 24),
+        );
+        expect(exit._tag).toBe("Failure");
+      }
+      expect(
+        yield* store.reserve(reservation("ok", { exclusiveResource: "a.b_c:d-9" }), 24),
+      ).toMatchObject({ created: true });
+    }),
+  ),
+);
+
+it.effect("treats a running node of the root's active plan as the resource holder", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_res",
+        rootThreadId: "root",
+        title: "Resource plan",
+        createdBy: "root",
+        nodes: [{ nodeId: "bench", title: "Bench", kind: "lane", exclusiveResource: "gpu-0" }],
+      });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toBeNull();
+      yield* store.plans.claimNode("plan_res", "bench", {
+        launchAttemptId: "la_bench",
+        dispatchCommandId: "cmd-bench",
+        clientRequestAlias: null,
+        claimRootHead: null,
+      });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toEqual({
+        kind: "node",
+        nodeId: "bench",
+        threadId: null,
+      });
+      yield* store.plans.bindNodeExecution("plan_res", "bench", {
+        launchAttemptId: "la_bench",
+        threadId: "bench-thread",
+        taskId: null,
+      });
+      expect(yield* store.reserve(reservation("a", { exclusiveResource: "gpu-0" }), 24)).toEqual({
+        resourceHeld: { kind: "node", nodeId: "bench", threadId: "bench-thread" },
+      });
+      expect(yield* store.resourceHolder("other-root", "gpu-0")).toBeNull();
+      expect(yield* store.resourceHolder("root", "gpu-1")).toBeNull();
+      yield* store.plans.transitionNodeStatus("plan_res", "bench", { status: "failed" });
+      expect(yield* store.resourceHolder("root", "gpu-0")).toBeNull();
+      expect(
+        yield* store.reserve(reservation("a", { exclusiveResource: "gpu-0" }), 24),
+      ).toMatchObject({ created: true });
+    }),
+  ),
+);
+
+it.effect("lets the index admit one live holder per tree resource beneath the reserve check", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO fork_orch_reservations (
+          id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
+          client_request_id, state, exclusive_resource, child_thread_id, created_at, updated_at
+        ) VALUES ('racer', 'root', 'root', 'local_delegate', 'racer', 'ns', 'racer', 'reserved',
+          'gpu-0', 'racer-thread', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`;
+    const exit = yield* Effect.exit(
+      sql`INSERT INTO fork_orch_reservations (
+            id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
+            client_request_id, state, exclusive_resource, created_at, updated_at
+          ) VALUES ('dup', 'root', 'root', 'local_delegate', 'dup', 'ns', 'dup', 'bound',
+            'gpu-0', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    );
+    expect(exit._tag).toBe("Failure");
+    expect(yield* store.reserve(reservation("b", { exclusiveResource: "gpu-0" }), 24)).toEqual({
+      resourceHeld: { kind: "delegate", threadId: "racer-thread" },
+    });
+  }).pipe(
+    Effect.provide(
+      Layer.provideMerge(layerFromSql(), NodeSqliteClient.layer({ filename: ":memory:" })),
+    ),
+  ),
+);
+
+const WORKER = { roleSlug: "mechanical-implementer", roleSource: "delegate_role" } as const;
+
+it.effect("admits owned worker reservations past the tree limit without spending its slots", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.reserve(reservation("a"), 2);
+      yield* store.reserve(reservation("b"), 2);
+      expect(yield* store.reserve(reservation("c"), 2)).toBe("full");
+      for (let index = 0; index < 10; index++) {
+        expect(yield* store.reserve(reservation(`w${index}`, WORKER), null)).toMatchObject({
+          created: true,
+        });
+      }
+      expect(yield* store.activeCount("root")).toBe(12);
+      expect(yield* store.activeCount("root", { treeCapped: true })).toBe(2);
+      expect(yield* store.reserve(reservation("c"), 2)).toBe("full");
+      yield* store.releaseReservation("id-a", "refused");
+      expect(yield* store.reserve(reservation("c"), 2)).toMatchObject({ created: true });
+    }),
+  ),
+);
+
+it.effect("keeps owned workers from taking tree slots from other roles", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (let index = 0; index < 10; index++) {
+        yield* store.reserve(reservation(`w${index}`, WORKER), null);
+      }
+      yield* store.bindReservation("id-w0", { taskId: "t", childThreadId: "wc" });
+      yield* store.upsertMember({
+        threadId: "wc",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "t",
+        roleSlug: "mechanical-implementer",
+        roleSource: "delegate_role",
+        source: "delegate",
+      });
+      for (const key of ["lead", "implementer", "reviewer"]) {
+        expect(
+          yield* store.reserve(reservation(key, { roleSlug: key, roleSource: "delegate_role" }), 3),
+        ).toMatchObject({ created: true });
+      }
+      expect(
+        yield* store.reserve(
+          reservation("extra", { roleSlug: "implementer", roleSource: "delegate_role" }),
+          3,
+        ),
+      ).toBe("full");
+      expect(yield* store.activeCount("root")).toBe(13);
+      expect(yield* store.activeCount("root", { treeCapped: true })).toBe(3);
+    }),
+  ),
+);
+
+it.effect("still enforces a role or pool cap on an owned worker that skips the tree limit", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const cap = { slugs: ["mechanical-implementer"], limit: 3 };
+      for (let index = 0; index < 3; index++) {
+        expect(yield* store.reserve(reservation(`w${index}`, WORKER), null, cap)).toMatchObject({
+          created: true,
+        });
+      }
+      expect(yield* store.reserve(reservation("w3", WORKER), null, cap)).toBe("role_full");
+      yield* store.releaseReservation("id-w0", "refused");
+      expect(yield* store.reserve(reservation("w3", WORKER), null, cap)).toMatchObject({
+        created: true,
+      });
+      const pool = { slugs: ["mechanical-implementer", "tester"], limit: 4 };
+      expect(
+        yield* store.reserve(
+          reservation("t0", { roleSlug: "tester", roleSource: "delegate_role" }),
+          null,
+          pool,
+        ),
+      ).toMatchObject({ created: true });
+      expect(yield* store.reserve(reservation("w4", WORKER), null, pool)).toBe("role_full");
+    }),
+  ),
+);
+
 it.effect("counts a bound reservation through its child, not twice", () =>
   inMemory(
     Effect.gen(function* () {
@@ -395,6 +657,38 @@ it.effect("expires only unbound remote leases", () =>
       expect(yield* store.expireLeases("2026-06-01T00:00:00.000Z")).toEqual(["root"]);
       expect((yield* store.getReservation("id-r1"))?.releaseReason).toBe("lease_expired");
       expect((yield* store.getReservation("id-r2"))?.state).toBe("bound");
+    }),
+  ),
+);
+
+it.effect("reads pending unpark notes of many threads in one query", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const unpark = (threadId: string, todoId: string) =>
+        store.enqueueOutbox({
+          commandId: `cmd-${threadId}-${todoId}`,
+          messageId: `msg-${threadId}-${todoId}`,
+          threadId,
+          kind: "unpark",
+          dedupeKey: `unpark:${threadId}:${todoId}:1`,
+          subjectId: todoId,
+          fromRevision: 1,
+          title: todoId,
+          text: "unpark",
+          createdBy: "user",
+        });
+      yield* unpark("a", "x");
+      yield* unpark("b", "y");
+      yield* unpark("c", "z");
+      yield* store.markOutbox("cmd-b-y", { _tag: "Sent", delivery: "queued" });
+      const rows = yield* store.todos.pendingUnparksForThreads(["a", "b", "c"]);
+      expect(rows.map((row) => [row.threadId, row.subjectId])).toEqual([
+        ["a", "x"],
+        ["c", "z"],
+      ]);
+      expect(yield* store.todos.pendingUnparksForThreads([])).toEqual([]);
+      expect(yield* store.todos.pendingUnparks("a")).toEqual([rows[0]]);
     }),
   ),
 );
@@ -1681,26 +1975,35 @@ const execRaw = (filename: string, ...statements: ReadonlyArray<string>) => {
   }
 };
 
-it.effect("seeds every default role guideline at global revision 1 on a fresh file", () =>
-  Effect.gen(function* () {
-    const filename = yield* tempFile;
-    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
-    const rows = guidelineRows(filename);
-    expect(rows.map((row) => row.scope_kind)).toEqual(Array(rows.length).fill("global"));
-    expect(rows.map((row) => [row.slug, row.text, row.revision])).toEqual(
-      Object.entries(DEFAULT_ROLE_GUIDELINES)
-        .toSorted(([a], [b]) => (a < b ? -1 : 1))
-        .map(([slug, text]) => [slug, text, 1]),
-    );
-    expect(rows).toHaveLength(9);
-    expect(rows.find((row) => row.slug === "reviewer")!.text).toContain("don't invent");
-    expect(rows.find((row) => row.slug === "lead")!.text).toContain("lane's worker");
-    const listed = yield* Effect.gen(function* () {
-      const store = yield* OrchStore;
-      return yield* store.listRoleGuidelines("root-1");
-    }).pipe(Effect.provide(layerFile(filename)));
-    expect(listed.map((row) => row.layer)).toEqual(Array(9).fill("global"));
-  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+const SEEDED_REVISION: Readonly<Record<string, number>> = {
+  lead: 4,
+  speccer: 4,
+  reviewer: 2,
+  "fanout-orchestrator": 3,
+};
+
+it.effect(
+  "seeds every default role guideline on a fresh file, at the revision its migrations reached",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+      const rows = guidelineRows(filename);
+      expect(rows.map((row) => row.scope_kind)).toEqual(Array(rows.length).fill("global"));
+      expect(rows.map((row) => [row.slug, row.text, row.revision])).toEqual(
+        Object.entries(DEFAULT_ROLE_GUIDELINES)
+          .toSorted(([a], [b]) => (a < b ? -1 : 1))
+          .map(([slug, text]) => [slug, text, SEEDED_REVISION[slug] ?? 1]),
+      );
+      expect(rows).toHaveLength(9);
+      expect(rows.find((row) => row.slug === "reviewer")!.text).toContain("don't invent");
+      expect(rows.find((row) => row.slug === "lead")!.text).toContain("lane's worker");
+      const listed = yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        return yield* store.listRoleGuidelines("root-1");
+      }).pipe(Effect.provide(layerFile(filename)));
+      expect(listed.map((row) => row.layer)).toEqual(Array(9).fill("global"));
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 it.effect("seeds only the missing defaults when upgrading a v11 file", () =>
@@ -1730,7 +2033,7 @@ it.effect("seeds only the missing defaults when upgrading a v11 file", () =>
       Object.entries(DEFAULT_ROLE_GUIDELINES)
         .filter(([slug]) => slug !== "tester" && slug !== "reviewer")
         .toSorted(([a], [b]) => (a < b ? -1 : 1))
-        .map(([slug, text]) => [slug, text, 1]),
+        .map(([slug, text]) => [slug, text, SEEDED_REVISION[slug] ?? 1]),
     );
     expect(seeded).toHaveLength(7);
     expect(
@@ -1744,10 +2047,10 @@ it.effect("keeps a cleared default cleared when the file is reopened or migratio
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
       const store = yield* OrchStore;
-      yield* store.putRoleGuideline(null, "lead", null, 1);
+      yield* store.putRoleGuideline(null, "lead", null, 4);
     }).pipe(Effect.provide(layerFile(filename)));
     const cleared = guidelineRows(filename);
-    expect(cleared.find((row) => row.slug === "lead")).toMatchObject({ text: "", revision: 2 });
+    expect(cleared.find((row) => row.slug === "lead")).toMatchObject({ text: "", revision: 5 });
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     expect(guidelineRows(filename)).toEqual(cleared);
     execRaw(filename, ...V17_TO_V16_STATEMENTS, ...V13_DROP_STATEMENTS, "PRAGMA user_version = 11");
@@ -2215,7 +2518,7 @@ it.effect(
 );
 
 it.effect(
-  "migrates v16 to v17, seeding fanout roles, sort keys, guidelines, and preserving a colliding custom role",
+  "migrates v16 to v18, seeding fanout roles, sort keys, guidelines, and preserving a colliding custom role",
   () =>
     Effect.gen(function* () {
       const freshFile = yield* tempFile;
@@ -2238,7 +2541,7 @@ it.effect(
         readRows<{ user_version: number }>(freshFile, "PRAGMA user_version")[0]?.user_version,
       ).toBe(KNOWN_VERSION);
       expect(migratedRoles.find((role) => role.slug === "fanout-orchestrator")).toMatchObject({
-        label: "Fan-out Orchestrator",
+        label: "Fan-out",
         kind: "preset",
         inheritsFrom: "speccer",
         upstreamRole: "general",
@@ -2246,20 +2549,22 @@ it.effect(
         tint: "rose",
         canDelegate: true,
         batchCompletions: true,
+        ownedBy: null,
         sortKey: 9,
-        revision: 1,
+        revision: 2,
       });
       expect(migratedRoles.find((role) => role.slug === "mechanical-implementer")).toMatchObject({
-        label: "Mechanical Implementer",
+        label: "Fan-out Worker",
         kind: "preset",
         inheritsFrom: "implementer",
         upstreamRole: "implementation",
         glyph: "wrench",
-        tint: "lime",
+        tint: "rose",
         canDelegate: false,
         batchCompletions: false,
+        ownedBy: "fanout-orchestrator",
         sortKey: 10,
-        revision: 1,
+        revision: 2,
       });
       expect(
         migratedRoles
@@ -2271,7 +2576,7 @@ it.effect(
         scope_kind: "global",
         slug: "fanout-orchestrator",
         text: DEFAULT_ROLE_GUIDELINES["fanout-orchestrator"],
-        revision: 1,
+        revision: 3,
       });
       expect(freshGuidelines.find((row) => row.slug === "mechanical-implementer")).toEqual({
         scope_kind: "global",
@@ -2318,9 +2623,12 @@ it.effect(
         revision: 3,
       });
       expect(collidedRoles.find((role) => role.slug === "mechanical-implementer")).toMatchObject({
+        label: "Mechanical Implementer",
+        tint: "lime",
         kind: "preset",
         canDelegate: false,
         batchCompletions: false,
+        ownedBy: null,
         sortKey: 9,
         revision: 1,
       });
@@ -2333,4 +2641,904 @@ it.effect(
         revision: 2,
       });
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+
+const roleDbRows = (filename: string) =>
+  readRows<{
+    slug: string;
+    label: string;
+    kind: string;
+    tint: string;
+    chain_json: string;
+    can_delegate: number;
+    batch_completions: number;
+    owned_by: string | null;
+    revision: number;
+  }>(
+    filename,
+    "SELECT slug, label, kind, tint, chain_json, can_delegate, batch_completions, owned_by, revision FROM fork_orch_roles ORDER BY slug",
+  );
+
+const allGuidelineRows = (filename: string) =>
+  readRows<{
+    scope_kind: string;
+    root_thread_id: string;
+    slug: string;
+    text: string;
+    revision: number;
+  }>(
+    filename,
+    "SELECT scope_kind, root_thread_id, slug, text, revision FROM fork_orch_role_guidelines ORDER BY scope_kind, root_thread_id, slug",
+  );
+
+it("keeps the SQL of shipped migrations 12 and 17 byte-identical", () => {
+  const v12Slugs = ["*", "implementer", "tester", "speccer", "reviewer", "lead", "researcher"];
+  expect(
+    sha256(
+      JSON.stringify(Object.entries(GUIDELINES_V1).filter(([slug]) => v12Slugs.includes(slug))),
+    ),
+  ).toBe("d633941e1c2e22aa152e91f0824df9a233b63d01c729dad8af5f1039cf2a2d98");
+  expect(sha256(JSON.stringify(V17_ROLES))).toBe(
+    "b9ad13e97c3ed649fc3735b5db966882ff931d7bcd9c4d0f1e48ba6b16da84ac",
+  );
+  expect(sha256(FANOUT_ROLES_MIGRATION.join("\n;\n"))).toBe(
+    "826f81d786e55288b35dac506516731074e13203c2b5df9215945ad2a486455e",
+  );
+});
+
+it("keeps every v18 guideline under the provider and SQLite byte limits", () => {
+  for (const [slug, text] of Object.entries(GUIDELINES_V18)) {
+    expect(Buffer.byteLength(text, "utf8"), slug).toBeLessThan(4000);
+    expect(text.startsWith(GUIDELINES_V1[slug as keyof typeof GUIDELINES_V1]), slug).toBe(
+      slug !== "fanout-orchestrator",
+    );
+  }
+  expect(FANOUT_PARTS_MIGRATION.join("\n")).toContain("AND text = ");
+});
+
+it("keeps every v21 guideline under the byte limit and replaces only untouched previous defaults", () => {
+  for (const [slug, text] of Object.entries(GUIDELINES_V21)) {
+    expect(Buffer.byteLength(text, "utf8"), slug).toBeLessThan(4000);
+  }
+  expect(REVIEWER_REUSE_MIGRATION).toHaveLength(3);
+  for (const statement of REVIEWER_REUSE_MIGRATION) expect(statement).toContain("AND text = ");
+});
+
+it.effect("upgrades untouched v20 reviewer guidelines and keeps owner edits and root rows", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    execRaw(
+      filename,
+      ...V21_TO_V20_STATEMENTS,
+      `UPDATE fork_orch_role_guidelines SET text = 'my speccer rules', revision = 7 WHERE slug = 'speccer'`,
+      `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+        VALUES ('root', 'root-1', 'reviewer', '${GUIDELINES_V1.reviewer.replaceAll("'", "''")}', 3, 'kept')`,
+    );
+    const before = allGuidelineRows(filename);
+    expect(before.find((row) => row.scope_kind === "global" && row.slug === "lead")).toMatchObject({
+      text: GUIDELINES_V18.lead,
+      revision: 2,
+    });
+    expect(
+      before.find((row) => row.scope_kind === "global" && row.slug === "reviewer"),
+    ).toMatchObject({ text: GUIDELINES_V1.reviewer, revision: 1 });
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(20);
+
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const after = allGuidelineRows(filename);
+    const global = (slug: string) =>
+      after.find((row) => row.scope_kind === "global" && row.slug === slug);
+    expect(global("lead")).toMatchObject({ text: GUIDELINES_V22.lead, revision: 4 });
+    expect(global("reviewer")).toMatchObject({ text: GUIDELINES_V21.reviewer, revision: 2 });
+    expect(global("speccer")).toMatchObject({ text: "my speccer rules", revision: 7 });
+    expect(after.filter((row) => row.scope_kind === "root")).toEqual(
+      before.filter((row) => row.scope_kind === "root"),
+    );
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(KNOWN_VERSION);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it("keeps every v22 guideline under the byte limit and replaces only untouched v21 defaults", () => {
+  for (const [slug, text] of Object.entries(GUIDELINES_V22)) {
+    expect(Buffer.byteLength(text, "utf8"), slug).toBeLessThan(4000);
+  }
+  expect(MID_LARGE_LEAD_MIGRATION).toHaveLength(2);
+  for (const statement of MID_LARGE_LEAD_MIGRATION) expect(statement).toContain("AND text = ");
+});
+
+it.effect("upgrades untouched v21 lead guidelines and keeps owner edits and root rows", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    execRaw(
+      filename,
+      ...V22_TO_V21_STATEMENTS,
+      `UPDATE fork_orch_role_guidelines SET text = 'my speccer rules', revision = 9 WHERE slug = 'speccer'`,
+      `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+        VALUES ('root', 'root-1', 'lead', '${GUIDELINES_V21.lead.replaceAll("'", "''")}', 3, 'kept')`,
+    );
+    const before = allGuidelineRows(filename);
+    expect(before.find((row) => row.scope_kind === "global" && row.slug === "lead")).toMatchObject({
+      text: GUIDELINES_V21.lead,
+      revision: 3,
+    });
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(21);
+
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const after = allGuidelineRows(filename);
+    const global = (slug: string) =>
+      after.find((row) => row.scope_kind === "global" && row.slug === slug);
+    expect(global("lead")).toMatchObject({ text: GUIDELINES_V22.lead, revision: 4 });
+    expect(global("speccer")).toMatchObject({ text: "my speccer rules", revision: 9 });
+    expect(global("reviewer")).toMatchObject({ text: GUIDELINES_V21.reviewer, revision: 2 });
+    expect(after.filter((row) => row.scope_kind === "root")).toEqual(
+      before.filter((row) => row.scope_kind === "root"),
+    );
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(KNOWN_VERSION);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it("keeps the v23 fanout guideline under the byte limit and replaces only the untouched v18 default", () => {
+  expect(Buffer.byteLength(GUIDELINES_V23["fanout-orchestrator"], "utf8")).toBeLessThan(4000);
+  expect(GUIDELINES_V23["fanout-orchestrator"]).not.toBe(GUIDELINES_V18["fanout-orchestrator"]);
+});
+
+it.effect(
+  "upgrades the untouched v18 fanout guideline at v23 and keeps owner edits and root rows",
+  () =>
+    Effect.gen(function* () {
+      const untouchedFile = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(untouchedFile)));
+      execRaw(
+        untouchedFile,
+        ...V22_TO_V21_STATEMENTS,
+        `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+          VALUES ('root', 'root-1', 'fanout-orchestrator', '${GUIDELINES_V18["fanout-orchestrator"].replaceAll("'", "''")}', 3, 'kept')`,
+      );
+      const before = allGuidelineRows(untouchedFile);
+      const globalBefore = before.find(
+        (row) => row.scope_kind === "global" && row.slug === "fanout-orchestrator",
+      );
+      expect(globalBefore).toMatchObject({
+        text: GUIDELINES_V18["fanout-orchestrator"],
+        revision: 2,
+      });
+
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(untouchedFile)));
+      const after = allGuidelineRows(untouchedFile);
+      expect(
+        after.find((row) => row.scope_kind === "global" && row.slug === "fanout-orchestrator"),
+      ).toMatchObject({
+        text: GUIDELINES_V23["fanout-orchestrator"],
+        revision: globalBefore!.revision + 1,
+      });
+      expect(after.filter((row) => row.scope_kind === "root")).toEqual(
+        before.filter((row) => row.scope_kind === "root"),
+      );
+      expect(
+        readRows<{ user_version: number }>(untouchedFile, "PRAGMA user_version")[0]?.user_version,
+      ).toBe(KNOWN_VERSION);
+
+      const editedFile = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(editedFile)));
+      execRaw(
+        editedFile,
+        ...V22_TO_V21_STATEMENTS,
+        `UPDATE fork_orch_role_guidelines SET text = 'my fanout rules', revision = 9
+          WHERE scope_kind = 'global' AND slug = 'fanout-orchestrator'`,
+      );
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(editedFile)));
+      expect(
+        allGuidelineRows(editedFile).find(
+          (row) => row.scope_kind === "global" && row.slug === "fanout-orchestrator",
+        ),
+      ).toMatchObject({ text: "my fanout rules", revision: 9 });
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("migrates a fresh file to v18 with the worker part, labels, flags and guidelines", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const roles = roleDbRows(filename);
+    expect(roles.find((row) => row.slug === "fanout-orchestrator")).toMatchObject({
+      label: "Fan-out",
+      tint: "rose",
+      can_delegate: 1,
+      batch_completions: 1,
+      owned_by: null,
+      revision: 2,
+    });
+    expect(roles.find((row) => row.slug === "mechanical-implementer")).toMatchObject({
+      label: "Fan-out Worker",
+      tint: "rose",
+      can_delegate: 0,
+      batch_completions: 0,
+      owned_by: "fanout-orchestrator",
+      revision: 2,
+    });
+    expect(roles.filter((row) => row.owned_by !== null).map((row) => row.slug)).toEqual([
+      "mechanical-implementer",
+    ]);
+    const guidelines = guidelineRows(filename);
+    expect(guidelines.find((row) => row.slug === "fanout-orchestrator")).toMatchObject({
+      text: GUIDELINES_V23["fanout-orchestrator"],
+      revision: 3,
+    });
+    for (const slug of ["lead", "speccer"] as const) {
+      expect(guidelines.find((row) => row.slug === slug)).toMatchObject({
+        text: GUIDELINES_V22[slug],
+        revision: 4,
+      });
+    }
+    expect(guidelines.find((row) => row.slug === "mechanical-implementer")).toMatchObject({
+      text: GUIDELINES_V1["mechanical-implementer"],
+      revision: 1,
+    });
+    const listed = yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      return yield* store.listRoles();
+    }).pipe(Effect.provide(layerFile(filename)));
+    expect(listed.find((role) => role.slug === "mechanical-implementer")?.ownedBy).toBe(
+      "fanout-orchestrator",
+    );
+    expect(listed.find((role) => role.slug === "lead")?.ownedBy).toBeNull();
+    const db = new NodeSqlite.DatabaseSync(filename);
+    try {
+      expect(() =>
+        db.exec("UPDATE fork_orch_roles SET owned_by = 'no-such-role' WHERE slug = 'tester'"),
+      ).toThrow("FOREIGN KEY constraint failed");
+    } finally {
+      db.close();
+    }
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "upgrades untouched v17 defaults and keeps owner edits, root guidelines, chains and cooldowns",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+      const chain = JSON.stringify([
+        {
+          providerInstanceId: "codex",
+          model: "gpt-5",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      ]);
+      execRaw(
+        filename,
+        ...V18_TO_V17_STATEMENTS,
+        `UPDATE fork_orch_role_guidelines SET text = 'my speccer rules', revision = 5 WHERE slug = 'speccer'`,
+        `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+          VALUES ('root', 'root-1', 'lead', '${GUIDELINES_V1.lead.replaceAll("'", "''")}', 3, 'kept')`,
+        `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+          VALUES ('root', 'root-1', 'fanout-orchestrator', 'root fanout rules', 4, 'kept')`,
+        `UPDATE fork_orch_roles SET chain_json = '${chain}', revision = 7 WHERE slug = 'mechanical-implementer'`,
+        `UPDATE fork_orch_roles SET chain_json = '${chain}' WHERE slug = 'fanout-orchestrator'`,
+        `INSERT INTO fork_orch_cooldowns (provider_instance_id, model, reason, source_thread_id, detail, started_at, until_at)
+          VALUES ('codex', 'gpt-5', 'owner', NULL, 'kept', '2026-12-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`,
+      );
+      expect(
+        readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+      ).toBe(17);
+      const before = allGuidelineRows(filename);
+      expect(
+        before.find((row) => row.slug === "lead" && row.scope_kind === "global"),
+      ).toMatchObject({
+        text: GUIDELINES_V1.lead,
+        revision: 1,
+      });
+
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+      expect(
+        readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+      ).toBe(KNOWN_VERSION);
+      const after = allGuidelineRows(filename);
+      const global = (slug: string) =>
+        after.find((row) => row.scope_kind === "global" && row.slug === slug);
+      expect(global("lead")).toMatchObject({ text: GUIDELINES_V22.lead, revision: 4 });
+      expect(global("fanout-orchestrator")).toMatchObject({
+        text: GUIDELINES_V23["fanout-orchestrator"],
+        revision: 3,
+      });
+      expect(global("speccer")).toMatchObject({ text: "my speccer rules", revision: 5 });
+      expect(after.filter((row) => row.scope_kind === "root")).toEqual(
+        before.filter((row) => row.scope_kind === "root"),
+      );
+      expect(after.filter((row) => row.scope_kind === "root")).toHaveLength(2);
+      expect(
+        after.filter(
+          (row) =>
+            row.scope_kind === "global" &&
+            !["lead", "speccer", "fanout-orchestrator", "reviewer"].includes(row.slug),
+        ),
+      ).toEqual(
+        before.filter(
+          (row) =>
+            row.scope_kind === "global" &&
+            !["lead", "speccer", "fanout-orchestrator", "reviewer"].includes(row.slug),
+        ),
+      );
+      const roles = roleDbRows(filename);
+      expect(roles.find((row) => row.slug === "mechanical-implementer")).toMatchObject({
+        chain_json: chain,
+        owned_by: "fanout-orchestrator",
+        label: "Fan-out Worker",
+        revision: 8,
+      });
+      expect(roles.find((row) => row.slug === "fanout-orchestrator")).toMatchObject({
+        chain_json: chain,
+        label: "Fan-out",
+        revision: 2,
+      });
+      expect(
+        readRows<{ model: string; detail: string }>(
+          filename,
+          "SELECT model, detail FROM fork_orch_cooldowns",
+        ),
+      ).toEqual([{ model: "gpt-5", detail: "kept" }]);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("leaves custom roles that clash with the fan-out slugs untouched", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    execRaw(
+      filename,
+      ...V17_TO_V16_STATEMENTS,
+      `INSERT INTO fork_orch_roles (slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json, can_delegate, sort_key, revision, updated_at)
+        VALUES ('mechanical-implementer', 'My Mech', 'custom', 'bot', 'cyan', NULL, 'general', '[]', 1, 8, 3, 'kept')`,
+    );
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const roles = roleDbRows(filename);
+    expect(roles.find((row) => row.slug === "mechanical-implementer")).toMatchObject({
+      label: "My Mech",
+      kind: "custom",
+      tint: "cyan",
+      can_delegate: 1,
+      batch_completions: 0,
+      owned_by: null,
+      revision: 3,
+    });
+    expect(roles.find((row) => row.slug === "fanout-orchestrator")).toMatchObject({
+      label: "Fan-out",
+      kind: "preset",
+      can_delegate: 1,
+      batch_completions: 1,
+      revision: 2,
+    });
+    expect(roles.filter((row) => row.owned_by !== null)).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+const planDetails = (filename: string, statement: string) => {
+  const db = new NodeSqlite.DatabaseSync(filename);
+  try {
+    const params = Array.from({ length: statement.split("?").length - 1 }, () => "root");
+    return db
+      .prepare(`EXPLAIN QUERY PLAN ${statement}`)
+      .all(...params)
+      .map((row) => String(row.detail));
+  } finally {
+    db.close();
+  }
+};
+
+const preparedWhile = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const spy = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare");
+    try {
+      yield* effect;
+      return spy.mock.calls.map(([statement]) => String(statement));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+const member = (
+  threadId: string,
+  over: Partial<Parameters<OrchStore["Service"]["upsertMember"]>[0]> = {},
+) => ({
+  threadId,
+  rootThreadId: "root",
+  parentThreadId: "root",
+  depth: 1,
+  kind: "subagent" as const,
+  source: "delegate" as const,
+  ...over,
+});
+
+it.effect("keeps ended members in membersOfEnabledRoots but not in the live candidates", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.putMode("off", { enabled: false, source: "owner" }, null);
+      yield* store.upsertMember(member("live"));
+      yield* store.upsertMember(member("ended"));
+      yield* store.upsertMember(member("deleted"));
+      yield* store.upsertMember(
+        member("elsewhere", { rootThreadId: "off", parentThreadId: "off" }),
+      );
+      yield* store.markEnded("ended", "2026-12-01T00:00:00.000Z");
+      yield* store.softDeleteMember("deleted", "2026-12-01T00:00:00.000Z");
+      const ids = (rows: ReadonlyArray<{ readonly threadId: string }>) =>
+        rows.map((row) => row.threadId).toSorted();
+      expect(ids(yield* store.membersOfEnabledRoots())).toEqual(["ended", "live"]);
+      expect(ids(yield* store.liveCandidateMembersOfEnabledRoots())).toEqual(["live"]);
+    }),
+  ),
+);
+
+it.effect("reads many meta keys at once and leaves missing keys out", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.setMeta("a", "1");
+      yield* store.setMeta("b", "2");
+      const found = yield* store.metaMany(["a", "missing", "b", "a"]);
+      expect([...found]).toEqual([
+        ["a", "1"],
+        ["b", "2"],
+      ]);
+      expect((yield* store.metaMany([])).size).toBe(0);
+      const many = Array.from({ length: 5_000 }, (_, index) => `k${index}`);
+      yield* store.setMeta("k4999", "last");
+      expect([...(yield* store.metaMany(many))]).toEqual([["k4999", "last"]]);
+    }),
+  ),
+);
+
+it.effect("returns exactly the keys under a prefix, at the range boundaries", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const keys = [
+        "cascad",
+        "cascade9",
+        "cascade:",
+        "cascade:a",
+        "cascade:\u{10FFFF}",
+        "cascade;",
+        "cascadf",
+        "z\u{10FFFF}",
+        "z\u{10FFFF}x",
+        "{",
+        "a\u{1F600}",
+        "a\u{1F600}x",
+        "a\u{1F601}",
+        "a\uFFFF",
+      ];
+      for (const key of keys) yield* store.setMeta(key, key.length.toString());
+      const under = (prefix: string) =>
+        store.metaWithPrefix(prefix).pipe(Effect.map((rows) => rows.map((row) => row.key)));
+      expect(yield* under("cascade:")).toEqual(["cascade:", "cascade:a", "cascade:\u{10FFFF}"]);
+      expect(yield* under("z\u{10FFFF}")).toEqual(["z\u{10FFFF}", "z\u{10FFFF}x"]);
+      expect(yield* under("a\u{1F600}")).toEqual(["a\u{1F600}", "a\u{1F600}x"]);
+      expect(yield* under("none:")).toEqual([]);
+      expect(yield* under("")).toEqual(expect.arrayContaining(keys));
+    }),
+  ),
+);
+
+it.effect("plans metaWithPrefix and countActive as index searches", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    const statements = yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      return yield* preparedWhile(
+        Effect.gen(function* () {
+          yield* store.metaWithPrefix("cascade:");
+          yield* store.activeCount("root", { treeCapped: true });
+        }),
+      );
+    }).pipe(Effect.provide(layerFile(filename)));
+    const find = (needle: string) => statements.find((statement) => statement.includes(needle))!;
+    const prefixPlan = planDetails(filename, find("FROM fork_orch_meta"));
+    expect(prefixPlan.join("\n")).toMatch(/SEARCH fork_orch_meta USING .*key>\? AND key<\?/);
+    expect(prefixPlan.some((detail) => detail.startsWith("SCAN"))).toBe(false);
+    const countPlan = planDetails(filename, find("AS n")).join("\n");
+    expect(countPlan).toContain("fork_orch_reservations_live");
+    expect(countPlan).not.toMatch(/SCAN r\b/);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("lists parents of live or recently ended children, bubbled markers notwithstanding", () =>
+  inMemory(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-12-09T12:00:00.000Z"));
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.putMode("off", { enabled: false, source: "owner" }, null);
+      const child = (
+        threadId: string,
+        parent: string,
+        endedAt: string | null,
+        over: Partial<Parameters<OrchStore["Service"]["upsertMember"]>[0]> = {},
+      ) =>
+        Effect.gen(function* () {
+          yield* store.upsertMember(
+            member(threadId, { parentThreadId: parent, taskId: `task-${threadId}`, ...over }),
+          );
+          if (endedAt !== null) yield* store.markEnded(threadId, endedAt);
+        });
+      const recent = "2026-12-09T11:00:00.000Z";
+      yield* child("c-live", "p-live", null);
+      yield* child("c-new", "p-new", recent);
+      // The member row's task already bubbled, but a later task on the reused child may not have.
+      yield* child("c-reused", "p-reused", recent);
+      yield* store.setMeta("bubbled:c-reused:task-c-reused", recent);
+      yield* child("c-old", "p-old", "2026-12-01T00:00:00.000Z");
+      yield* child("c-gone", "p-gone", recent);
+      yield* store.softDeleteMember("c-gone", recent);
+      yield* child("w-done", "p-wdone", recent, {
+        kind: "script_worker",
+        taskId: null,
+        scriptRunId: "run",
+        callName: "call",
+        attempt: 2,
+      });
+      yield* store.setMeta("bubbled:run:call~a2", recent);
+      yield* child("c-off", "p-off", null, { rootThreadId: "off" });
+      expect((yield* store.bubbleCandidateParents()).toSorted()).toEqual([
+        "p-live",
+        "p-new",
+        "p-reused",
+        "p-wdone",
+      ]);
+    }),
+  ),
+);
+
+it.effect("prunes only routes whose reservation row is gone", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      const claim = (origin: string, reservationId: string) => ({
+        originCommandId: origin,
+        rootThreadId: "root",
+        activeAttempt: 0,
+        activeClientRequestId: origin,
+        activeCommandId: origin,
+        activeReservationId: reservationId,
+        targetJson: "null",
+        routeJson: "{}",
+      });
+      yield* store.reserve(reservation("live"), null);
+      yield* store.reserve(reservation("released"), null);
+      yield* store.releaseReservation("id-released", "terminal");
+      yield* store.claimRoute(claim("o-live", "id-live"), null);
+      yield* store.claimRoute(claim("o-released", "id-released"), null);
+      yield* store.claimRoute(claim("o-missing", "id-missing"), null);
+      expect(yield* store.pruneOrphanRoutes()).toBe(1);
+      expect(yield* store.getRoute("o-missing")).toBeNull();
+      expect(yield* store.getRoute("o-live")).not.toBeNull();
+      expect(yield* store.getRoute("o-released")).not.toBeNull();
+      expect(yield* store.pruneOrphanRoutes()).toBe(0);
+    }).pipe(Effect.provide(layerFile(filename)));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "preserves an existing task_id and ended_at on fallback or preserveExistingTask upserts",
+  () =>
+    inMemory(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const base = {
+          threadId: "c1",
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent" as const,
+        };
+        yield* store.upsertMember({ ...base, taskId: null, source: "delegate" });
+        yield* store.markEnded("c1", "2026-01-01T00:00:00.000Z");
+        const backfilled = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "fallback",
+        });
+        expect(backfilled.taskId).toBe("task-1");
+        expect(backfilled.endedAt).toBe("2026-01-01T00:00:00.000Z");
+
+        const advanced = yield* store.upsertMember({
+          ...base,
+          taskId: "task-2",
+          source: "follower",
+        });
+        expect(advanced.taskId).toBe("task-2");
+        expect(advanced.endedAt).toBeNull();
+
+        const afterFallbackRunning = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "fallback",
+        });
+        expect(afterFallbackRunning.taskId).toBe("task-2");
+        expect(afterFallbackRunning.endedAt).toBeNull();
+
+        const afterPreserveRunning = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "follower",
+          preserveExistingTask: true,
+        });
+        expect(afterPreserveRunning.taskId).toBe("task-2");
+        expect(afterPreserveRunning.endedAt).toBeNull();
+
+        yield* store.markEnded("c1", "2026-01-02T00:00:00.000Z");
+        const afterFallbackEnded = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "fallback",
+        });
+        expect(afterFallbackEnded.taskId).toBe("task-2");
+        expect(afterFallbackEnded.endedAt).toBe("2026-01-02T00:00:00.000Z");
+
+        const afterPreserveEnded = yield* store.upsertMember({
+          ...base,
+          taskId: "task-1",
+          source: "boot",
+          preserveExistingTask: true,
+        });
+        expect(afterPreserveEnded.taskId).toBe("task-2");
+        expect(afterPreserveEnded.endedAt).toBe("2026-01-02T00:00:00.000Z");
+
+        yield* store.upsertMember({ ...base, taskId: "task-3", source: "follower" });
+        expect(
+          yield* store.markEnded("c1", "2026-01-03T00:00:00.000Z", { expectedTaskId: "task-2" }),
+        ).toBe(false);
+        expect((yield* store.getMember("c1"))?.endedAt).toBeNull();
+        expect(
+          yield* store.markEnded("c1", "2026-01-03T00:00:00.000Z", { expectedTaskId: "task-3" }),
+        ).toBe(true);
+        expect((yield* store.getMember("c1"))?.endedAt).toBe("2026-01-03T00:00:00.000Z");
+      }),
+    ),
+);
+
+interface SchemaObject {
+  readonly type: string;
+  readonly name: string;
+  readonly tbl_name: string;
+  readonly sql: string | null;
+}
+
+const schemaObjects = (db: NodeSqlite.DatabaseSync): ReadonlyArray<SchemaObject> =>
+  db
+    .prepare(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('trigger', 'index') ORDER BY name",
+    )
+    .all() as unknown as ReadonlyArray<SchemaObject>;
+
+const V24_NEW_OBJECTS = [
+  "fork_orch_plan_findings_active",
+  "fork_orch_plan_findings_closed_node",
+  "fork_orch_plan_nodes_live",
+  "fork_orch_plan_nodes_milestone",
+  "fork_orch_plan_nodes_tn19",
+  "fork_orch_plan_nodes_tn20",
+  "fork_orch_plan_nodes_tn21",
+  "sqlite_autoindex_fork_orch_plan_landed_interfaces_1",
+];
+
+const openV23Fixture = (filename: string): NodeSqlite.DatabaseSync => {
+  const db = new NodeSqlite.DatabaseSync(filename);
+  db.exec("PRAGMA foreign_keys = OFF");
+  for (const [version, statements] of MIGRATIONS) {
+    if (version > 23) break;
+    for (const statement of statements) db.exec(statement);
+  }
+  db.exec("PRAGMA user_version = 23");
+  db.exec("PRAGMA foreign_keys = ON");
+  db.exec("PRAGMA recursive_triggers = ON");
+  const plan = (planId: string, review: string) =>
+    db.exec(
+      `INSERT INTO fork_orch_plans (plan_id, root_thread_id, title, state, revision, created_by, created_at, updated_at${review === "" ? "" : ", review_state, review_revision"})
+        VALUES ('${planId}', 'root-${planId}', 'Plan', 'active', 1, 'root', 'x', 'x'${review === "" ? "" : `, '${review}', 1`})`,
+    );
+  const node = (planId: string, nodeId: string, kind: string, sortKey: number) =>
+    db.exec(
+      `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at)
+        VALUES ('${planId}', '${nodeId}', 'Node', '${kind}', 'pending', ${sortKey}, 1, 'x', 'x')`,
+    );
+  plan("plan_ok", "owner_approved");
+  plan("plan_new", "");
+  for (const planId of ["plan_ok", "plan_new"]) {
+    node(planId, "lane", "lane", 0);
+    node(planId, "build", "build", 1);
+    node(planId, "review", "review", 2);
+    node(planId, "gate", "decision", 3);
+    db.exec(
+      `UPDATE fork_orch_plan_nodes SET status = 'done', done_via = 'direct' WHERE plan_id = '${planId}' AND node_id = 'build'`,
+    );
+  }
+  return db;
+};
+
+it.effect(
+  "migrates v23 to v24 keeping every trigger and index, adding only the scale objects and backfilling review_pending",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      const db = openV23Fixture(filename);
+      try {
+        const before = schemaObjects(db);
+        expect(before.map((o) => o.name)).toEqual(
+          expect.arrayContaining([
+            "fork_orch_plan_nodes_tn8",
+            "fork_orch_plan_nodes_tn18_ins",
+            "fork_orch_plan_nodes_running_resource",
+            "fork_orch_plan_stamps_ts2",
+            "fork_orch_reservations_live_resource",
+          ]),
+        );
+        db.exec("PRAGMA foreign_keys = OFF");
+        for (const statement of PLAN_SCALE_V24_MIGRATION) db.exec(statement);
+        db.exec("PRAGMA user_version = 24");
+        db.exec("PRAGMA foreign_keys = ON");
+        const after = schemaObjects(db);
+        const newNames = new Set(V24_NEW_OBJECTS);
+        expect(after.filter((o) => !newNames.has(o.name))).toEqual(before);
+        expect(
+          after
+            .filter((o) => newNames.has(o.name))
+            .map((o) => o.name)
+            .toSorted(),
+        ).toEqual(V24_NEW_OBJECTS);
+        expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(
+          db
+            .prepare("SELECT plan_id, compacted_count FROM fork_orch_plans ORDER BY plan_id")
+            .all()
+            .map((row) => ({ ...row })),
+        ).toEqual([
+          { plan_id: "plan_new", compacted_count: 0 },
+          { plan_id: "plan_ok", compacted_count: 0 },
+        ]);
+        expect(
+          db
+            .prepare("PRAGMA table_info(fork_orch_plan_landed_interfaces)")
+            .all()
+            .map((row) => [row.name, row.pk]),
+        ).toEqual([
+          ["plan_id", 1],
+          ["interface_name", 2],
+          ["producer_node_id", 3],
+        ]);
+        expect(
+          db
+            .prepare(
+              "SELECT plan_id, node_id, review_pending, compacted_into FROM fork_orch_plan_nodes ORDER BY plan_id, sort_key",
+            )
+            .all()
+            .map((row) => ({ ...row })),
+        ).toEqual([
+          { plan_id: "plan_new", node_id: "lane", review_pending: 1, compacted_into: null },
+          { plan_id: "plan_new", node_id: "build", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_new", node_id: "review", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_new", node_id: "gate", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_ok", node_id: "lane", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_ok", node_id: "build", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_ok", node_id: "review", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_ok", node_id: "gate", review_pending: 0, compacted_into: null },
+        ]);
+      } finally {
+        db.close();
+      }
+
+      const snapshot = yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        return (yield* store.plans.getSnapshot("plan_new"))!;
+      }).pipe(Effect.provide(layerFile(filename)));
+      const lane = snapshot.nodes.find((n) => n.nodeId === "lane")!;
+      expect(lane).toMatchObject({ reviewPending: true, compactedInto: null });
+      expect(isNodeApproved(lane)).toBe(false);
+      expect(isNodeApproved({ ...lane, kind: "hotfix" })).toBe(true);
+      expect([...REVIEW_EXEMPT_KINDS].toSorted()).toEqual([
+        "decision",
+        "hotfix",
+        "milestone",
+        "review",
+      ]);
+      expect(snapshot.compactedCount).toBe(0);
+      expect(snapshot.landedInterfaces).toEqual([]);
+      expect(snapshot.landedProducers).toEqual(new Map());
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("enforces the v24 milestone and compaction invariants", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    openV23Fixture(filename).close();
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const db = new NodeSqlite.DatabaseSync(filename);
+    try {
+      db.exec("PRAGMA foreign_keys = ON");
+      db.exec("PRAGMA recursive_triggers = ON");
+      const insert = (nodeId: string, kind: string, extra = "") =>
+        db.exec(
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at${extra === "" ? "" : ", owned_json"})
+            VALUES ('plan_new', '${nodeId}', 'Node', '${kind}', 'pending', 9, 1, 'x', 'x'${extra === "" ? "" : `, '${extra}'`})`,
+        );
+      const compact = (nodeId: string, into: string) =>
+        db.exec(
+          `UPDATE fork_orch_plan_nodes SET compacted_into = '${into}' WHERE plan_id = 'plan_new' AND node_id = '${nodeId}'`,
+        );
+
+      expect(() => insert("ms-owned", "milestone", '["a.ts"]')).toThrow(/CHECK constraint/);
+      insert("ms", "milestone");
+      db.exec(
+        "UPDATE fork_orch_plan_nodes SET status = 'done', done_via = 'direct' WHERE plan_id = 'plan_new' AND node_id = 'ms'",
+      );
+      expect(() => insert("ms-two", "milestone")).toThrow(/UNIQUE constraint/);
+      expect(() => compact("build", "review")).toThrow(/T-N19/);
+      expect(() => compact("build", "missing")).toThrow(/T-N19/);
+      compact("build", "ms");
+      expect(() => compact("build", "ms")).toThrow(/T-N19/);
+      expect(() =>
+        db.exec(
+          "UPDATE fork_orch_plan_nodes SET compacted_into = NULL WHERE plan_id = 'plan_new' AND node_id = 'build'",
+        ),
+      ).toThrow(/T-N19/);
+      expect(() =>
+        db.exec(
+          "UPDATE fork_orch_plan_nodes SET status = 'pending' WHERE plan_id = 'plan_new' AND node_id = 'build'",
+        ),
+      ).toThrow(/CHECK constraint/);
+      expect(() => compact("lane", "ms")).toThrow(/CHECK constraint/);
+      for (const status of ["pending", "failed", "blocked"]) {
+        expect(() =>
+          db.exec(
+            `UPDATE fork_orch_plan_nodes SET status = '${status}' WHERE plan_id = 'plan_new' AND node_id = 'ms'`,
+          ),
+        ).toThrow(/T-N21 cannot reopen completed milestone/);
+      }
+      db.exec(
+        "UPDATE fork_orch_plan_nodes SET notes = 'still done' WHERE plan_id = 'plan_new' AND node_id = 'ms'",
+      );
+      expect(() =>
+        db.exec(
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at, compacted_into)
+            VALUES ('plan_new', 'pre', 'Node', 'lane', 'pending', 9, 1, 'x', 'x', 'ms')`,
+        ),
+      ).toThrow(/T-N20/);
+      db.exec(
+        "UPDATE fork_orch_plan_nodes SET review_pending = 0 WHERE plan_id = 'plan_new' AND node_id IN ('lane', 'build')",
+      );
+      insert("fix", "hotfix", '["a.ts"]');
+      expect(
+        db
+          .prepare(
+            "SELECT node_id, review_pending, compacted_into FROM fork_orch_plan_nodes WHERE plan_id = 'plan_new' AND node_id IN ('lane', 'build', 'fix') ORDER BY node_id",
+          )
+          .all()
+          .map((row) => ({ ...row })),
+      ).toEqual([
+        { node_id: "build", review_pending: 0, compacted_into: "ms" },
+        { node_id: "fix", review_pending: 0, compacted_into: null },
+        { node_id: "lane", review_pending: 0, compacted_into: null },
+      ]);
+    } finally {
+      db.close();
+    }
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

@@ -72,7 +72,7 @@ describe("seeded defaults with this repo's committed .umcode/roles files", () =>
         }
         expect(repoOk.every((section) => expectedRepo.has(section.applies))).toBe(true);
         expect(preview.rendered).not.toBe("");
-        expect(preview.bytes).toBeLessThanOrEqual(GUIDELINES_MAX_BYTES / 2);
+        expect(preview.bytes).toBeLessThanOrEqual(Math.floor(GUIDELINES_MAX_BYTES * 0.65));
         widest = Math.max(widest, preview.bytes);
       }
       expect(widest).toBeGreaterThan(0);

@@ -380,6 +380,8 @@ export const OrchestrationV2TurnCapabilities = Schema.Struct({
   activeSteeringAcceptsAttachments: Schema.optional(Schema.Boolean),
   // Only where a steer leaves a running automatic compaction intact; otherwise clients queue.
   activeSteeringDuringCompaction: Schema.optional(Schema.Boolean),
+  // Delivers a steer now by cutting the current step natively, without killing the turn's work.
+  supportsUrgentSteer: Schema.optional(Schema.Boolean),
   supportsSteeringByInterruptRestart: Schema.Boolean,
   supportsQueuedMessages: Schema.Boolean,
   terminalStatusQuality: Schema.Literals(["strong", "weak", "none"]),
@@ -3783,6 +3785,8 @@ export const OrchestrationV2Command = Schema.Union([
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
+    /** The message resumes work its thread owes a parent; a subagent child gets a parent-tracked follow-up. */
+    continuesDelegatedWork: Schema.optional(Schema.Literal(true)),
     delegatedCompletion: Schema.optional(
       Schema.Struct({
         parentRunId: RunId,
@@ -3854,6 +3858,12 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     queuedRunId: RunId,
     targetRunId: RunId,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("steer-message.restart"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    messageId: MessageId,
   }),
   Schema.Struct({
     type: Schema.Literal("queue.resume"),
@@ -4199,6 +4209,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     providerTurnId: ProviderTurnId,
     /** Replaces the Stop's own reason on the result, as Force stop does. */
     reason: Schema.optional(Schema.String),
+    /** A queued restart, not a Stop: background work the provider still runs survives. */
+    restart: Schema.optional(Schema.Boolean),
     subagent: Schema.optional(
       Schema.Struct({
         id: NodeId,

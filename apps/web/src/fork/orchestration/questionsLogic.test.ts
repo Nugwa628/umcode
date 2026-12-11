@@ -90,11 +90,14 @@ describe("needsOwnerInput", () => {
 
   it("falls back to the old reading when an older server omits pendingRequestKind", () => {
     const { pendingRequestKind: _kind, ...rest } = node("old", 3, { pendingQuestion: true });
-    expect(needsOwnerInput(rest)).toBe(true);
-    expect(needsOwnerInput({ ...rest, pendingQuestion: false, status: "input" })).toBe(true);
-    expect(needsOwnerInput({ ...rest, pendingQuestion: false })).toBe(false);
-    expect(isParentBoundInput(rest)).toBe(false);
-    expect(isWaitingOnParent(rest)).toBe(false);
+    const olderServerNode = rest as TreeNode;
+    expect(needsOwnerInput(olderServerNode)).toBe(true);
+    expect(needsOwnerInput({ ...olderServerNode, pendingQuestion: false, status: "input" })).toBe(
+      true,
+    );
+    expect(needsOwnerInput({ ...olderServerNode, pendingQuestion: false })).toBe(false);
+    expect(isParentBoundInput(olderServerNode)).toBe(false);
+    expect(isWaitingOnParent(olderServerNode)).toBe(false);
   });
 
   it("flags still raise attention on a parent-bound node", () => {

@@ -9,6 +9,7 @@ import { assert, it, vi } from "@effect/vitest";
 import {
   CheckpointId,
   CommandId,
+  ContextTransferId,
   EventId,
   isOrchestrationV2WorkActive,
   MessageId,
@@ -8433,6 +8434,472 @@ it.layer(layerContinuationWorkerTest)("batched child completion delivery", (it) 
         assert.include(batchWake.text, "Batch one held");
         assert.include(batchWake.text, "Batch two releases batch");
         assert.lengthOf(yield* ctx.delegatedWakeMessages, 3);
+      }),
+  );
+});
+
+// The original task settled from the follow-up's run, so that run's one result transfer exists
+// while the follow-up task stays open.
+const seedReportedFollowup = (
+  key: string,
+  options: {
+    readonly followupDelivery?: "disposed";
+    readonly batchSibling?: boolean;
+    readonly laterRun?: "running" | "queued" | "replacement";
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const parentThreadId = ThreadId.make(`thread:${key}-parent`);
+    const projectId = ProjectId.make(`project:${key}`);
+    const parentRunId = RunId.make(`run:${key}-parent`);
+    const rootNodeId = NodeId.make(`node:${key}-root`);
+    const originalTaskId = NodeId.make(`node:${key}-original`);
+    const followupTaskId = NodeId.make(`node:${key}-followup`);
+    const siblingTaskId = NodeId.make(`node:${key}-sibling`);
+    const childThreadId = ThreadId.make(`thread:${key}-child`);
+    const reportedRunId = RunId.make(`run:${key}-child:2`);
+    const batch = options.batchSibling === true;
+    yield* seedParentWithTerminalTask({
+      threadId: parentThreadId,
+      projectId,
+      runId: parentRunId,
+      rootNodeId,
+      taskId: originalTaskId,
+      deliveryState: "acknowledged",
+      completionWake: "always",
+      parentRunStatus: "completed",
+      now,
+    });
+    const original = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+      (task) => task.id === originalTaskId,
+    )!;
+    const { completionDelivery: _acknowledged, ...undelivered } = original;
+    const taskEvent = (payload: typeof original) => ({
+      id: EventId.make(`event:${payload.id}:seed`),
+      type: "subagent.updated" as const,
+      threadId: parentThreadId,
+      runId: parentRunId,
+      nodeId: payload.id,
+      driver,
+      providerInstanceId: modelSelection.instanceId,
+      occurredAt: now,
+      payload,
+    });
+    const childRun = (ordinal: number, status: OrchestrationV2Run["status"], followup = true) => {
+      const run = runEvent({
+        threadId: childThreadId,
+        runId: RunId.make(`run:${key}-child:${ordinal}`),
+        ordinal,
+        status,
+        now,
+      });
+      return followup
+        ? { ...run, payload: { ...run.payload, delegatedTaskId: followupTaskId } }
+        : run;
+    };
+    yield* sink.write({
+      commandId: CommandId.make(`command:${key}-seed`),
+      events: [
+        {
+          id: EventId.make(`event:${key}-child-thread`),
+          type: "thread.created",
+          threadId: childThreadId,
+          occurredAt: now,
+          payload: {
+            createdBy: "agent",
+            creationSource: "server",
+            id: childThreadId,
+            projectId,
+            title: key,
+            providerInstanceId: modelSelection.instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              parentThreadId,
+              relationshipToParent: "subagent",
+              rootThreadId: parentThreadId,
+            },
+            forkedFrom: { type: "node", nodeId: originalTaskId },
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        },
+        taskEvent({
+          ...original,
+          childThreadId,
+          ...(batch ? { completionBatch: true as const } : {}),
+        }),
+        taskEvent({
+          ...undelivered,
+          id: followupTaskId,
+          childThreadId,
+          prompt: "Reply with exactly PONG.",
+          status: "running",
+          result: null,
+          completedAt: null,
+          ...(options.followupDelivery === undefined
+            ? {}
+            : {
+                completionDelivery: { state: options.followupDelivery, observedByRunId: null },
+              }),
+          ...(batch ? { completionBatch: true as const } : {}),
+        }),
+        ...(batch
+          ? [
+              taskEvent({
+                ...undelivered,
+                id: siblingTaskId,
+                prompt: "Sibling waiting on the batch.",
+                result: "sibling finished",
+                completionBatch: true,
+                completionDelivery: { state: "pending", observedByRunId: null },
+              }),
+            ]
+          : []),
+        {
+          id: EventId.make(`event:${key}-followup-node`),
+          type: "node.updated",
+          threadId: parentThreadId,
+          runId: parentRunId,
+          nodeId: followupTaskId,
+          occurredAt: now,
+          payload: {
+            id: followupTaskId,
+            threadId: parentThreadId,
+            runId: parentRunId,
+            parentNodeId: rootNodeId,
+            rootNodeId,
+            kind: "subagent",
+            status: "running",
+            countsForRun: false,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+        subagentTurnItemEvent({
+          threadId: parentThreadId,
+          runId: parentRunId,
+          taskId: followupTaskId,
+          childThreadId,
+          status: "running",
+          now,
+        }),
+        childRun(1, "completed", false),
+        childRun(2, "completed"),
+        {
+          id: EventId.make(`event:${key}-answer`),
+          type: "message.updated",
+          threadId: childThreadId,
+          runId: reportedRunId,
+          occurredAt: now,
+          payload: {
+            id: MessageId.make(`message:${key}-answer`),
+            threadId: childThreadId,
+            runId: reportedRunId,
+            nodeId: null,
+            role: "assistant",
+            text: "PONG",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "server",
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make(`event:${key}-reported`),
+          type: "context-transfer.created",
+          threadId: parentThreadId,
+          runId: parentRunId,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: now,
+          payload: {
+            id: ContextTransferId.make(`transfer:${key}-reported`),
+            type: "subagent_result",
+            sourceThreadId: childThreadId,
+            targetThreadId: parentThreadId,
+            sourcePoint: { threadId: childThreadId, runId: reportedRunId },
+            basePoint: null,
+            sourceProviderInstanceId: modelSelection.instanceId,
+            targetProviderInstanceId: modelSelection.instanceId,
+            targetRunId: parentRunId,
+            status: "consumed",
+            resolution: null,
+            createdBy: "system",
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+            consumedAt: now,
+          },
+        },
+        // A queued run stays queued only behind another run, here one the follow-up does not own.
+        ...(options.laterRun === "running" ? [childRun(3, "running")] : []),
+        ...(options.laterRun === "replacement" ? [childRun(3, "running", false)] : []),
+        ...(options.laterRun === "queued"
+          ? [childRun(3, "running", false), childRun(4, "queued")]
+          : []),
+      ],
+    });
+
+    const view = Effect.gen(function* () {
+      const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+      const child = yield* orchestrator.getThreadProjection(childThreadId);
+      return {
+        parent,
+        followup: parent.subagents.find((task) => task.id === followupTaskId)!,
+        sibling: parent.subagents.find((task) => task.id === siblingTaskId),
+        followupNode: parent.nodes.find((node) => node.id === followupTaskId),
+        followupItem: parent.turnItems.find(
+          (item) => item.type === "subagent" && item.subagentId === followupTaskId,
+        ),
+        delivery: parent.runs.find((run) => run.id === parentRunId)?.delegatedCompletion?.delivery,
+        wakes: parent.messages.filter((message) => message.delegatedCompletion !== undefined),
+        wakeRuns: parent.runs.filter((run) => run.id !== parentRunId),
+        laterRun: child.runs.find(
+          (run) => run.delegatedTaskId === followupTaskId && run.ordinal > 2,
+        ),
+        resultTransfers: child.contextTransfers.filter(
+          (transfer) => transfer.type === "subagent_result",
+        ),
+      };
+    });
+    return {
+      orchestrator,
+      sink,
+      parentThreadId,
+      childThreadId,
+      followupTaskId,
+      siblingTaskId,
+      view,
+    };
+  });
+
+it.layer(layerTest)("an open follow-up whose run was already reported", (it) => {
+  it.effect("settles without a second result transfer or a parent wake", () =>
+    Effect.gen(function* () {
+      const seeded = yield* seedReportedFollowup("reported-followup");
+      yield* seeded.orchestrator.recoverDelegatedTasks;
+
+      const { followup, followupNode, followupItem, delivery, wakes, wakeRuns, resultTransfers } =
+        yield* seeded.view;
+      assert.equal(followup.status, "completed");
+      assert.equal(followup.result, "PONG");
+      assert.isNotNull(followup.completedAt);
+      assert.deepEqual(followup.completionDelivery, { state: "disposed", observedByRunId: null });
+      assert.equal(followupNode?.status, "completed");
+      assert.isNotNull(followupNode?.completedAt);
+      assert.equal(followupItem?.status, "completed");
+      assert.equal(followupItem?.type === "subagent" ? followupItem.result : undefined, "PONG");
+      assert.lengthOf(resultTransfers, 1);
+      assert.isNull(delivery ?? null);
+      assert.lengthOf(wakes, 0);
+      assert.lengthOf(wakeRuns, 0);
+    }),
+  );
+
+  it.effect("recovers a disposed zombie once, then recovery is a no-op", () =>
+    Effect.gen(function* () {
+      const seeded = yield* seedReportedFollowup("reported-zombie", {
+        followupDelivery: "disposed",
+      });
+      yield* seeded.orchestrator.recoverDelegatedTasks;
+
+      const settled = yield* seeded.view;
+      assert.equal(settled.followup.status, "completed");
+      assert.equal(settled.followup.result, "PONG");
+      assert.deepEqual(settled.followup.completionDelivery, {
+        state: "disposed",
+        observedByRunId: null,
+      });
+      assert.lengthOf(settled.resultTransfers, 1);
+      assert.lengthOf(settled.wakes, 0);
+
+      const afterFirst = yield* seeded.sink.latestSequence();
+      yield* seeded.orchestrator.recoverDelegatedTasks;
+      assert.equal(yield* seeded.sink.latestSequence(), afterFirst);
+      assert.deepEqual((yield* seeded.view).followup, settled.followup);
+    }),
+  );
+
+  it.effect("releases a held batch sibling without delivering the settled follow-up", () =>
+    Effect.gen(function* () {
+      const seeded = yield* seedReportedFollowup("reported-batch", { batchSibling: true });
+      assert.equal((yield* seeded.view).sibling?.completionDelivery?.state, "pending");
+      yield* seeded.orchestrator.recoverDelegatedTasks;
+
+      const { followup, sibling, delivery, resultTransfers } = yield* seeded.view;
+      assert.equal(followup.status, "completed");
+      assert.equal(followup.completionDelivery?.state, "disposed");
+      assert.equal(sibling?.completionDelivery?.state, "claimed");
+      assert.deepEqual(delivery?.taskIds, [seeded.siblingTaskId]);
+      assert.lengthOf(resultTransfers, 1);
+    }),
+  );
+
+  it.effect.each(["running", "queued"] as const)(
+    "keeps a follow-up open while its later run is %s",
+    (laterRun) =>
+      Effect.gen(function* () {
+        const seeded = yield* seedReportedFollowup(`reported-live-${laterRun}`, { laterRun });
+        yield* seeded.orchestrator.recoverDelegatedTasks;
+
+        const view = yield* seeded.view;
+        const { followup, followupNode, resultTransfers, wakes } = view;
+        assert.equal(view.laterRun?.status, laterRun);
+        assert.isNull(followup.result);
+        assert.isNull(followup.completedAt);
+        assert.equal(followup.status, laterRun === "queued" ? "pending" : "running");
+        assert.equal(followupNode?.status, followup.status);
+        assert.isNull(followupNode?.completedAt);
+        assert.lengthOf(resultTransfers, 1);
+        assert.lengthOf(wakes, 0);
+      }),
+  );
+
+  it.effect(
+    "requireLive refuses stopping a stale running follow-up whose own run settled when a replacement run is active",
+    () =>
+      Effect.gen(function* () {
+        const seeded = yield* seedReportedFollowup("reported-replacement-stop", {
+          laterRun: "replacement",
+        });
+        const error = yield* seeded.orchestrator
+          .cancelDelegatedTask({
+            parentThreadId: seeded.parentThreadId,
+            taskId: seeded.followupTaskId,
+            requireLive: true,
+            command: {
+              type: "thread.stop",
+              commandId: CommandId.make("command:stale-require-live-stop"),
+              threadId: seeded.childThreadId,
+              stopDelegatedTasks: false,
+              reason: "delayed cascade",
+            },
+            stopDescendants: () => Effect.void,
+          })
+          .pipe(Effect.flip);
+        assert.equal(error._tag, "OrchestratorDispatchError");
+
+        const child = yield* seeded.orchestrator.getThreadProjection(seeded.childThreadId);
+        assert.equal(child.runs.find((run) => run.ordinal === 3)?.status, "running");
+        assert.lengthOf(
+          child.turnItems.filter((item) => item.type === "run_interrupt_request"),
+          0,
+        );
+      }),
+  );
+
+  it.effect(
+    "cancelDelegatedTask keeps cancelledRunId when stopDescendants settles the task's last awaited child",
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* realDelegatedChild("stop-last-awaited-child");
+        const originalRun = (yield* ctx.child).runs[0]!;
+        yield* ctx.endRun(originalRun, "completed", "ORIGINAL_DONE");
+
+        yield* ctx.userMessage(ctx.childThreadId, "follow-up-with-grandchild", "start_immediately");
+        const followup = (yield* ctx.parent).subagents.find((task) => task.id !== ctx.original.id)!;
+        const followupRun = (yield* ctx.child).runs.find(
+          (run) => run.delegatedTaskId === followup.id,
+        )!;
+        const grandchildTaskId = NodeId.make("node:stop-last-awaited-grandchild");
+        const grandchildSubagent = {
+          ...followup,
+          id: grandchildTaskId,
+          threadId: ctx.childThreadId,
+          runId: followupRun.id,
+          parentNodeId: followupRun.rootNodeId!,
+          providerThreadId: null,
+          childThreadId: ThreadId.make("thread:stop-last-awaited-grandchild"),
+          title: "grandchild",
+          prompt: "work",
+          status: "running" as const,
+          result: null,
+          completionWake: "always" as const,
+          completionDelivery: { state: "pending" as const, observedByRunId: null },
+          startedAt: ctx.now,
+          completedAt: null,
+          updatedAt: ctx.now,
+        };
+        yield* ctx.sink.write({
+          events: [
+            {
+              id: EventId.make("event:stop-last-awaited:grandchild-open"),
+              type: "subagent.updated",
+              threadId: ctx.childThreadId,
+              runId: followupRun.id,
+              nodeId: grandchildTaskId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: ctx.now,
+              payload: grandchildSubagent,
+            },
+          ],
+        });
+        yield* ctx.endRun(followupRun, "completed", "WAITING_ON_GRANDCHILD");
+        assert.equal(
+          (yield* ctx.parent).subagents.find((task) => task.id === followup.id)?.status,
+          "running",
+        );
+
+        yield* ctx.orchestrator.cancelDelegatedTask({
+          parentThreadId: ctx.parentThreadId,
+          taskId: followup.id,
+          requireLive: true,
+          command: {
+            type: "thread.stop",
+            commandId: CommandId.make("command:stop-last-awaited-child"),
+            threadId: ctx.childThreadId,
+            stopDelegatedTasks: false,
+            reason: "stop parent",
+          },
+          stopDescendants: () =>
+            ctx.sink.write({
+              events: [
+                {
+                  id: EventId.make("event:stop-last-awaited:grandchild-closed"),
+                  type: "subagent.updated",
+                  threadId: ctx.childThreadId,
+                  runId: followupRun.id,
+                  nodeId: grandchildTaskId,
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  occurredAt: ctx.now,
+                  payload: {
+                    ...grandchildSubagent,
+                    status: "interrupted",
+                    result: "stopped",
+                    completionDelivery: { state: "disposed", observedByRunId: null },
+                    completedAt: ctx.now,
+                    updatedAt: ctx.now,
+                  },
+                },
+              ],
+            }),
+        });
+
+        const settled = (yield* ctx.parent).subagents.find((task) => task.id === followup.id)!;
+        assert.equal(settled.status, "interrupted");
+        assert.equal(settled.cancelledRunId, followupRun.id);
+        assert.deepEqual(settled.completionDelivery, { state: "disposed", observedByRunId: null });
       }),
   );
 });

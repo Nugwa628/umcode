@@ -18,12 +18,13 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../../../serverSettings.ts";
+import { delegateRequestKey } from "../admission.ts";
 import { delegationRefusal, liveDelegation } from "../agentPolicy.ts";
 import { delegateRouted } from "../delegate.ts";
 import { requireMember } from "../gate.ts";
 import { MEMBER_TASK_LIMIT } from "../instructions.ts";
 import { launchPlanNode, type PlanError } from "../plan.ts";
-import { PlanId, PlanNodeId, PlanThreadId } from "../planWire.ts";
+import { PlanExclusiveResource, PlanId, PlanNodeId, PlanThreadId } from "../planWire.ts";
 import {
   normalizeReason,
   normalizeSubject,
@@ -47,6 +48,7 @@ import { defaultRoleGuideline } from "./catalog.ts";
 import { roleGuidelinesPreview } from "./guidelines.ts";
 import { computeRootRoles, rootLaunchOf } from "./live.ts";
 import { effortOptionValue } from "./modelMatch.ts";
+import { partLaunchRefusal, visibleTo } from "./parts.ts";
 import {
   loadRoles,
   RoleInvalid,
@@ -69,6 +71,7 @@ const OrchRolesResult = Schema.Struct({
       label: Schema.String,
       kind: Schema.Literals(["core", "preset", "custom"]),
       base: Schema.NullOr(Schema.String),
+      ownedBy: Schema.optionalKey(Schema.String),
       upstreamRole: Schema.Literals(UPSTREAM_ROLES),
       chain: Schema.Array(
         Schema.Struct({
@@ -140,7 +143,7 @@ const OrchDelegateInput = Schema.Struct({
       Schema.isPattern(/^[A-Za-z0-9#._:/ -]+$/),
     ).annotate({
       description:
-        "Reviewer roles: what is reviewed, such as pr-123 or lane:auth. A running or finished reviewer of the same subject is reused with t3_orch_send; a new subject starts a new reviewer.",
+        "Reviewer roles: what is reviewed, such as pr-123 or lane:auth. Give the same subject only for a related follow-up review: its reviewer is reused with t3_orch_send, at most 3 reviews in all (1 + 2 re-checks), then a new reviewer starts. A new subject, or none, starts a new reviewer.",
     }),
   ),
   freshReview: Schema.optional(
@@ -154,10 +157,16 @@ const OrchDelegateInput = Schema.Struct({
       description: "Why a second reviewer is wanted; required with freshReview.",
     }),
   ),
+  exclusiveResource: Schema.optional(
+    PlanExclusiveResource.annotate({
+      description:
+        'Ad-hoc only (cannot combine with planNodeId): at most one live delegate or running plan node in this tree may hold this resource at a time (e.g. "cargo-build").',
+    }),
+  ),
   reviewerThreadId: Schema.optional(
     PlanThreadId.annotate({
       description:
-        "With planNodeId on a review node: send the node to this existing reviewer thread of the tree instead of a new one. Without it, a node with a reviewSlot reuses the slot's last reviewer. Rejected while another running node holds the thread or slot.",
+        "With planNodeId on a review node: send the node to this existing reviewer thread of the tree instead of a new one. Without it, a node with a reviewSlot reuses the slot's last reviewer. A reviewer is reused for related reviews only, at most 3 reviews in all; after that the node starts a fresh one. Rejected while another running node holds the thread, slot, or exclusiveResource.",
     }),
   ),
 });
@@ -298,7 +307,7 @@ const OrchRolesTool = Tool.make("t3_orch_roles", {
 
 const OrchDelegateTool = Tool.make("t3_orch_delegate", {
   description:
-    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`. Role guidelines are attached to the task for you; don't restate them. `planNodeId` launches a ready plan node in the plan's workspace (own worktree, or the shared checkout) with its brief.",
+    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`. Role guidelines are attached to the task for you; don't restate them. `planNodeId` launches a ready plan node in the plan's workspace (own worktree, or the shared checkout) with its brief. A node with exclusiveResource waits while another running node of the plan holds the same resource. An ad-hoc delegate may pass exclusiveResource too, in the same resource namespace as plan nodes.",
   parameters: OrchDelegateInput,
   success: OrchDelegateResult,
   failure: OrchestratorMcpFailure,
@@ -383,13 +392,14 @@ const handleRoles = Effect.fn("orchestration.roles")(function* () {
   const computed = yield* computeRootRoles(root);
   return {
     rootThreadId: ThreadId.make(root),
-    roles: computed.roles.map((role) => {
+    roles: computed.roles.filter(visibleTo(caller.membership.roleSlug)).map((role) => {
       const route = computed.routes[role.slug];
       return {
         slug: role.slug,
         label: role.label,
         kind: role.kind,
         base: role.inheritsFrom,
+        ...(role.ownedBy === null ? {} : { ownedBy: role.ownedBy }),
         upstreamRole: role.upstreamRole,
         chain: role.effectiveChain.map(({ entry }) => ({
           providerInstanceId: entry.providerInstanceId,
@@ -475,12 +485,40 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
   const caller = yield* requireMember(scope, "t3_orch_delegate");
   const service = yield* OrchestratorMcpService.OrchestratorMcpService;
   const roles = yield* loadRoles();
+  const callerRoleSlug = caller.membership.roleSlug;
   const role = roles.find((candidate) => candidate.slug === input.role);
   if (role === undefined) {
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
-      message: `Unknown role ${input.role}. Roles: ${roles.map((candidate) => candidate.slug).join(", ")}.`,
+      message: `Unknown role ${input.role}. Roles: ${roles
+        .filter(visibleTo(callerRoleSlug))
+        .map((candidate) => candidate.slug)
+        .join(", ")}.`,
     });
+  }
+  const store = yield* OrchStore;
+  const originKey =
+    input.clientRequestId !== undefined && input.planNodeId === undefined
+      ? delegateRequestKey(scope.requestNamespace, input.clientRequestId, false)
+      : null;
+  const recorded =
+    originKey === null
+      ? false
+      : (yield* store.getRoute(originKey)) !== null ||
+        (yield* store.reservationByKey("local_delegate", originKey)) !== null;
+  const mode = recorded ? null : yield* store.getMode(caller.membership.rootThreadId);
+  const refusal =
+    mode === null
+      ? null
+      : partLaunchRefusal({
+          callerRoleSlug,
+          target: role,
+          roles,
+          childDepth: caller.membership.depth + 1,
+          maxDepth: mode.maxDepth,
+        });
+  if (refusal !== null) {
+    return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: refusal });
   }
   const {
     role: _slug,
@@ -492,8 +530,16 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
     freshReview,
     reason: rawReason,
     reviewerThreadId,
+    exclusiveResource,
     ...rest
   } = input;
+  if (exclusiveResource !== undefined && planNodeId !== undefined) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message:
+        "exclusiveResource cannot be combined with planNodeId; declare exclusiveResource on the plan node instead.",
+    });
+  }
   if (reviewerThreadId !== undefined) {
     if (planNodeId === undefined) {
       return yield* new OrchestratorMcpFailure({
@@ -607,7 +653,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
     scope,
     { ...rest, ...(upstreamRole === undefined ? {} : { role: upstreamRole }) },
     (next) => service.delegateTask(scope, next),
-    { roleSlug: role.slug, excludeModels, review: reviewOf(subject, false) },
+    { roleSlug: role.slug, excludeModels, review: reviewOf(subject, false), exclusiveResource },
   );
   return formatDelegated(delegated);
 }, Effect.mapError(asFailure));
@@ -690,9 +736,10 @@ const handleGuidelines = Effect.fn("orchestration.guidelines")(function* (
     return {
       action: "list",
       rootThreadId,
-      entries: ["*", ...roles.map((role) => role.slug)].map((slug) =>
-        guidelineListEntry(index, slug),
-      ),
+      entries: [
+        "*",
+        ...roles.filter(visibleTo(caller.membership.roleSlug)).map((role) => role.slug),
+      ].map((slug) => guidelineListEntry(index, slug)),
     } satisfies OrchGuidelinesResult;
   }
   const { slug } = input;

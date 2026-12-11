@@ -802,6 +802,63 @@ describe("review slots and cross-node reviewer reuse", () => {
     }).pipe(Effect.provide(env(world)));
   });
 
+  const usedUp = (world: ReturnType<typeof slotWorld>, uses: number) => {
+    for (let ordinal = 1; ordinal <= uses; ordinal++) {
+      world.run(REV, { id: `run-${ordinal}`, ordinal, status: "completed" });
+    }
+    return world;
+  };
+
+  it.effect("keeps reusing the slot reviewer through its third review", () => {
+    resetPlanRuntimeForTests();
+    const world = usedUp(slotWorld(), 2);
+    return Effect.gen(function* () {
+      const { store, planId } = yield* slotPlan(slotNodes);
+      const seen: Array<Launch> = [];
+      yield* launchNode("rv-a", recorder(seen));
+      yield* finish(store, planId, "rv-a");
+      yield* launchNode("rv-b", recorder(seen, FRESH, "task-fresh"));
+      expect(seen[1]!.reuse).toEqual({ threadId: REV, round: 1 });
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("starts a fresh slot reviewer once the previous one ran three reviews", () => {
+    resetPlanRuntimeForTests();
+    const world = usedUp(slotWorld(), 3);
+    return Effect.gen(function* () {
+      const { store, planId } = yield* slotPlan(slotNodes);
+      const seen: Array<Launch> = [];
+      yield* launchNode("rv-a", recorder(seen));
+      yield* finish(store, planId, "rv-a");
+      yield* launchNode("rv-b", recorder(seen, FRESH, "task-fresh"));
+      expect(seen[1]!.reuse).toBeUndefined();
+      expect(seen[1]!.note).toContain("it has reached the 3-review limit");
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("rejects adopting an explicit reviewerThreadId that ran three reviews", () => {
+    resetPlanRuntimeForTests();
+    const world = usedUp(slotWorld(), 3);
+    return Effect.gen(function* () {
+      yield* slotPlan(
+        [
+          { nodeId: "rv-a", title: "Review A", kind: "review" },
+          { nodeId: "rv-b", title: "Review B", kind: "review" },
+        ],
+        false,
+      );
+      const seen: Array<Launch> = [];
+      const failure = yield* Effect.flip(
+        launchNode("rv-b", recorder(seen, FRESH, "task-fresh"), {
+          reviewerThreadId: REV,
+          reviewer: { roleSlug: "reviewer" },
+        }),
+      );
+      expect(failure.message).toContain("it has reached the 3-review limit");
+      expect(seen).toHaveLength(0);
+    }).pipe(Effect.provide(env(world)));
+  });
+
   it.effect("picks the most recently finished other node of the slot", () => {
     resetPlanRuntimeForTests();
     const world = slotWorld();
@@ -837,7 +894,9 @@ describe("review slots and cross-node reviewer reuse", () => {
         const failure = yield* Effect.flip(
           launchNode("rv-b", recorder(seen, FRESH, "task-fresh"), over),
         );
-        expect(failure.message).toContain("slot rev-a is busy on node rv-a");
+        expect(failure.message).toContain(
+          'Node "rv-b" waits on review slot "rev-a" held by running node "rv-a"',
+        );
         expect(failure.message).toContain(REV);
       }
       expect(seen).toHaveLength(1);

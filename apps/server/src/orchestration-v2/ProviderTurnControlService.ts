@@ -62,6 +62,8 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerSessionId: ProviderSessionId;
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
+    /** A queued restart: the adapter keeps settled work and its runtime. */
+    readonly restart?: boolean;
   }) => Effect.Effect<
     void | ProviderAdapter.ProviderAdapterV2SubagentOutcome,
     ProviderTurnControlError
@@ -73,6 +75,15 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerTurnId: ProviderTurnId;
     readonly messageId: MessageId;
     readonly modelSelection?: ModelSelection;
+    readonly urgent?: boolean;
+  }) => Effect.Effect<void, ProviderTurnControlError>;
+  /** Best effort: a no-op once the turn ended, the session went away, or the agent read the message. */
+  readonly urgeSteer: (input: {
+    readonly threadId: ThreadId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly providerTurnId: ProviderTurnId;
+    readonly messageId: MessageId;
   }) => Effect.Effect<void, ProviderTurnControlError>;
   /** Best effort: a turn that ended or moved sessions picks the selection up when it next starts. */
   readonly applyModelSelection: (input: {
@@ -314,7 +325,7 @@ export const layer: Layer.Layer<
             .interruptTurn({
               providerThread: loaded.providerThread,
               providerTurnId: loaded.providerTurn.id,
-              requestRuntimeRestart: true,
+              ...(input.restart === true ? {} : { requestRuntimeRestart: true }),
             })
             .pipe(
               Effect.catchTags({
@@ -461,6 +472,7 @@ export const layer: Layer.Layer<
               ...(input.modelSelection === undefined
                 ? {}
                 : { modelSelection: input.modelSelection }),
+              ...(input.urgent === true ? { urgent: true } : {}),
               appContext,
               message: {
                 messageId: message.id,
@@ -513,6 +525,41 @@ export const layer: Layer.Layer<
                 }),
               ),
             );
+        },
+        (effect, input) =>
+          effect.pipe(
+            Effect.mapError((cause) =>
+              isProviderTurnControlError(cause)
+                ? cause
+                : new ProviderTurnControlError({
+                    threadId: input.threadId,
+                    operation: "steer",
+                    providerTurnId: input.providerTurnId,
+                    cause,
+                  }),
+            ),
+          ),
+      ),
+      urgeSteer: Effect.fn("ProviderTurnControlService.urgeSteer")(
+        function* (input) {
+          const { providerThread, providerTurn } = yield* projections.getProviderControlContext(
+            input.threadId,
+            input,
+          );
+          if (
+            providerThread?.providerSessionId !== input.providerSessionId ||
+            providerTurn?.providerThreadId !== providerThread.id ||
+            providerTurn.status !== "running"
+          ) {
+            return;
+          }
+          const session = yield* sessions.get(input.providerSessionId);
+          if (Option.isNone(session) || session.value.urgeSteer === undefined) return;
+          yield* session.value.urgeSteer({
+            providerThread,
+            providerTurnId: providerTurn.id,
+            messageId: input.messageId,
+          });
         },
         (effect, input) =>
           effect.pipe(

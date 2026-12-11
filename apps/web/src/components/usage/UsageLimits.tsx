@@ -39,6 +39,7 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { UsageCooldowns } from "../../fork/orchestration/usage/UsageCooldowns";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 import { formatResetsIn, resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
 import { PROVIDER_PRESENTATION } from "./usageProviders";
@@ -414,5 +415,10 @@ export function UsageLimitsSection({
       ];
     }),
   );
-  return <UsageLimitsPooled presentations={selected} now={now} />;
+  return (
+    <div className="flex flex-col gap-8">
+      <UsageCooldowns selectedEnvironmentIds={selectedEnvironmentIds} />
+      <UsageLimitsPooled presentations={selected} now={now} />
+    </div>
+  );
 }

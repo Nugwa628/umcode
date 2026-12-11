@@ -5,15 +5,30 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as Stream from "effect/Stream";
+
+import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
+import { handlersLayer, OrchToolkit } from "./mcp.ts";
 import { handleStoredEvent } from "./membership.ts";
+import { member, Phase3World, scopeFor } from "./phase3.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 import type { TodoRow } from "./todoStore.ts";
-import { buildTree } from "./tree.ts";
+import { activeWithAncestors, buildTree, compactTreeLine, orderDepthFirst } from "./tree.ts";
 import { noteTreeEvent, resetTreeCacheForTests } from "./treeCache.ts";
-import { TREE_NODE_LIMIT } from "./wire.ts";
+import { TREE_NODE_LIMIT, type TreeNode } from "./wire.ts";
 
 const env = (fake: FakeWorld) => Layer.mergeAll(layerWithRoots(["root"]), fake.layer);
+
+const idleRunWorld = () => {
+  const fake = new FakeWorld();
+  const origShellOf = fake.shellOf.bind(fake);
+  fake.shellOf = (id) => {
+    const shell = origShellOf(id) as Record<string, unknown> | null;
+    return (shell === null ? null : { ...shell, activeRunId: null }) as never;
+  };
+  return fake;
+};
 
 const todoRow = (over: Pick<TodoRow, "threadId" | "id" | "title"> & Partial<TodoRow>): TodoRow => ({
   status: "pending",
@@ -39,7 +54,7 @@ const todoRow = (over: Pick<TodoRow, "threadId" | "id" | "title"> & Partial<Todo
 });
 
 it.effect("returns the subtree with role identity, status and token objects only", () => {
-  const fake = new FakeWorld();
+  const fake = idleRunWorld();
   fake.add("root");
   fake.child("root", "lead", "task-lead");
   fake.child("lead", "leaf", "task-leaf");
@@ -290,7 +305,7 @@ it.effect("keeps a finished member in the tree from its stored row", () => {
 });
 
 it.effect("shows an open blocking question as waiting and counts what a parent must answer", () => {
-  const fake = new FakeWorld();
+  const fake = idleRunWorld();
   fake.add("root");
   fake.child("root", "lead", "task-lead");
   fake.child("lead", "leaf", "task-leaf");
@@ -336,6 +351,12 @@ it.effect("shows an open blocking question as waiting and counts what a parent m
       openQuestion: null,
     });
     fake.threads.get("lead")!.tasks[0]!.status = "completed";
+    noteTreeEvent({
+      type: "subagent.updated",
+      threadId: "lead",
+      occurredAt: DateTime.makeUnsafe(0),
+      payload: { id: "task-leaf", status: "completed" },
+    } as never);
     yield* store.questions.cancelAsked(["leaf"], "test", "all");
     yield* seed("q-block", true);
     yield* store.markEnded("leaf", "2026-01-01T00:00:00.000Z");
@@ -411,7 +432,7 @@ it.effect("a bloat flag carries its tokens and items and ignores malformed numbe
       expect.objectContaining({
         kind: "worker_bloat",
         tokens: 260_000,
-        sinceMs: expect.any(Number),
+        sinceAt: expect.any(Number),
       }),
     ]);
     expect(flags?.[0]).not.toHaveProperty("items");
@@ -607,6 +628,51 @@ it.effect("caches card facts until the thread's next event", () => {
     const third = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
     expect(third.nodes.find((node) => node.threadId === "lead")?.title).toBe("Renamed lead");
     expect(leadReads).toBe(2);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("caches subagent statuses until the owner's subagent.updated", () => {
+  const fake = idleRunWorld();
+  fake.add("root");
+  fake.child("root", "lead", "task-lead");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "lead",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-lead",
+      source: "delegate",
+    });
+    const subagentReads = () =>
+      fake.calls.filter((call) => call === "getThreadRecords:root:subagents").length;
+    const statusOf = (tree: {
+      readonly nodes: ReadonlyArray<{ threadId: string; status: string }>;
+    }) => tree.nodes.find((node) => node.threadId === "lead")?.status;
+
+    expect(
+      statusOf(yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" })),
+    ).toBe("working");
+    expect(subagentReads()).toBe(1);
+
+    fake.threads.get("root")!.tasks[0]!.status = "completed";
+    expect(
+      statusOf(yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" })),
+    ).toBe("working");
+    expect(subagentReads()).toBe(1);
+
+    noteTreeEvent({
+      type: "subagent.updated",
+      threadId: ThreadId.make("root"),
+      occurredAt: DateTime.makeUnsafe(0),
+      payload: { id: "task-lead", status: "completed" },
+    } as never);
+    expect(
+      statusOf(yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" })),
+    ).toBe("completed");
+    expect(subagentReads()).toBe(2);
   }).pipe(Effect.provide(env(fake)));
 });
 
@@ -1655,4 +1721,941 @@ it.effect(
       expect(fake.calls.some((call) => call.startsWith("getThreadRecords:root:plans"))).toBe(false);
     }).pipe(Effect.provide(env(fake)));
   },
+);
+
+it.effect(
+  "reports working or input for a child with an active run even when its recorded task is completed",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    fake.child("root", "kid", "task-kid");
+    fake.threads.get("root")!.tasks[0]!.status = "completed";
+    let kidActiveRunId: string | null = "run-2";
+    let kidStatus = "running";
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "kid"
+          ? { ...shell, activeRunId: kidActiveRunId, status: kidStatus }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "kid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-kid",
+        source: "delegate",
+      });
+      yield* store.markEnded("kid", "2026-01-01T00:00:00.000Z");
+
+      const running = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(running.nodes.find((n) => n.threadId === "kid")?.status).toBe("working");
+
+      fake.pendingRequests.set("kid", "approval");
+      noteTreeEvent({
+        threadId: ThreadId.make("kid"),
+        type: "run.updated",
+        payload: {},
+      } as never);
+      const needsInput = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(needsInput.nodes.find((n) => n.threadId === "kid")?.status).toBe("input");
+
+      fake.pendingRequests.delete("kid");
+      kidActiveRunId = null;
+      kidStatus = "idle";
+      noteTreeEvent({
+        threadId: ThreadId.make("kid"),
+        type: "run.updated",
+        payload: {},
+      } as never);
+      const settled = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(settled.nodes.find((n) => n.threadId === "kid")?.status).toBe("completed");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "keeps an older ended child with a live follow-up run across >1,000 SQL and 200-node truncation",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "old-working", "task-old-working");
+    fake.child("root", "old-waiting", "task-old-waiting");
+    for (const task of fake.threads.get("root")!.tasks) task.status = "completed";
+    const total = 1_050;
+    for (let index = 0; index < total; index++) {
+      fake.child("root", `m${index}`, `task-m${index}`);
+      fake.threads.get("root")!.tasks.at(-1)!.status = "completed";
+    }
+    fake.liveRunThreads.add("old-working");
+    fake.liveRunThreads.add("old-waiting");
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      if (shell === null) return null as never;
+      if (id === "old-working") {
+        return {
+          ...shell,
+          activeRunId: "run-2",
+          status: "running",
+          activityRunStatus: "running",
+        } as never;
+      }
+      if (id === "old-waiting") {
+        return {
+          ...shell,
+          activeRunId: null,
+          status: "idle",
+          activityRunStatus: "waiting",
+        } as never;
+      }
+      return shell as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const id of ["old-working", "old-waiting"]) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId: `task-${id}`,
+          source: "delegate",
+        });
+        yield* store.markEnded(id, "2026-01-01T00:00:00.000Z");
+      }
+      yield* TestClock.adjust("1 second");
+      for (let index = 0; index < total; index++) {
+        yield* store.upsertMember({
+          threadId: `m${index}`,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId: `task-m${index}`,
+          source: "delegate",
+        });
+        yield* store.markEnded(`m${index}`, "2026-01-01T00:01:00.000Z");
+      }
+      const tree = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+      expect(tree.truncated).toBe(true);
+      expect(tree.nodes).toHaveLength(TREE_NODE_LIMIT);
+      expect(tree.nodes.find((n) => n.threadId === "old-working")?.status).toBe("working");
+      expect(tree.nodes.find((n) => n.threadId === "old-waiting")?.status).toBe("waiting");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "reports waiting and input for an ended child with activityRunStatus waiting and activeRunId null",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "kid", "task-kid");
+    fake.threads.get("root")!.tasks[0]!.status = "completed";
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "kid"
+          ? { ...shell, activeRunId: null, status: "idle", activityRunStatus: "waiting" }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "kid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-kid",
+        source: "delegate",
+      });
+      yield* store.markEnded("kid", "2026-01-01T00:00:00.000Z");
+
+      const waiting = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(waiting.nodes.find((n) => n.threadId === "kid")?.status).toBe("waiting");
+
+      fake.pendingRequests.set("kid", "user_input");
+      noteTreeEvent({
+        threadId: ThreadId.make("kid"),
+        type: "runtime-request.updated",
+        payload: {},
+      } as never);
+      const needsInput = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(needsInput.nodes.find((n) => n.threadId === "kid")?.status).toBe("input");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "distinguishes a lingering cancelling run from a newer follow-up run on cancelled and interrupted tasks",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "c-cancel", "task-cancel");
+    fake.child("root", "c-int", "task-int");
+    fake.threads.get("root")!.tasks[0]!.status = "cancelled";
+    fake.threads.get("root")!.tasks[1]!.status = "interrupted";
+    let startedAt = DateTime.makeUnsafe("2026-01-01T00:04:00.000Z");
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && (id === "c-cancel" || id === "c-int")
+          ? {
+              ...shell,
+              activeRunId: "run-1",
+              status: "running",
+              activityRunStatus: "running",
+              activityRunStartedAt: startedAt,
+            }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const [id, taskId] of [
+        ["c-cancel", "task-cancel"],
+        ["c-int", "task-int"],
+      ] as const) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId,
+          source: "delegate",
+        });
+        yield* store.markEnded(id, "2026-01-01T00:05:00.000Z");
+      }
+      fake.pendingRequests.set("c-cancel", "approval");
+
+      const lingering = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(lingering.nodes.find((n) => n.threadId === "c-cancel")?.status).toBe("cancelled");
+      expect(lingering.nodes.find((n) => n.threadId === "c-int")?.status).toBe("interrupted");
+
+      startedAt = DateTime.makeUnsafe("2026-01-01T00:06:00.000Z");
+      for (const id of ["c-cancel", "c-int"]) {
+        noteTreeEvent({ threadId: ThreadId.make(id), type: "run.updated", payload: {} } as never);
+      }
+      const resumed = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(resumed.nodes.find((n) => n.threadId === "c-cancel")?.status).toBe("input");
+      expect(resumed.nodes.find((n) => n.threadId === "c-int")?.status).toBe("working");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "keeps cancelled and interrupted task status before follower writes endedAt even with lingering activeRunId or request",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "c-cancel", "task-cancel");
+    fake.child("root", "c-int", "task-int");
+    fake.threads.get("root")!.tasks[0]!.status = "cancelled";
+    fake.threads.get("root")!.tasks[1]!.status = "interrupted";
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && (id === "c-cancel" || id === "c-int")
+          ? {
+              ...shell,
+              activeRunId: "run-1",
+              status: "running",
+              activityRunStatus: "running",
+              activityRunStartedAt: DateTime.makeUnsafe("2026-01-01T00:04:00.000Z"),
+            }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const [id, taskId] of [
+        ["c-cancel", "task-cancel"],
+        ["c-int", "task-int"],
+      ] as const) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId,
+          source: "delegate",
+        });
+      }
+      fake.pendingRequests.set("c-cancel", "approval");
+
+      const tree = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(tree.nodes.find((n) => n.threadId === "c-cancel")?.status).toBe("cancelled");
+      expect(tree.nodes.find((n) => n.threadId === "c-int")?.status).toBe("interrupted");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "resolves working or input while keeping openQuestion when a blocking question coexists with a live follow-up",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "kid", "task-kid");
+    fake.threads.get("root")!.tasks[0]!.status = "completed";
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "kid"
+          ? { ...shell, activeRunId: "run-2", status: "running", activityRunStatus: "running" }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "kid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-kid",
+        source: "delegate",
+      });
+      yield* store.markEnded("kid", "2026-01-01T00:00:00.000Z");
+      yield* store.questions.ask({
+        questionId: "q-block",
+        rootThreadId: "root",
+        askerThreadId: "kid",
+        askerDepth: 1,
+        targetThreadId: "root",
+        question: "Need decision",
+        context: null,
+        options: [],
+        blocking: true,
+        requestNamespace: "provider:kid",
+        clientRequestId: undefined,
+        noteText: "note",
+      });
+
+      const working = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(working.nodes.find((n) => n.threadId === "kid")).toMatchObject({
+        status: "working",
+        openQuestion: { questionId: "q-block", toThreadId: "root", blocking: true },
+      });
+
+      fake.pendingRequests.set("kid", "approval");
+      noteTreeEvent({
+        threadId: ThreadId.make("kid"),
+        type: "runtime-request.updated",
+        payload: {},
+      } as never);
+      const needsInput = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+      });
+      expect(needsInput.nodes.find((n) => n.threadId === "kid")).toMatchObject({
+        status: "input",
+        openQuestion: { questionId: "q-block", toThreadId: "root", blocking: true },
+      });
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "renders a healed zombie as completed while fresh, resumed and disposed-delivery tasks stay working",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "healed", "zombie");
+    fake.child("root", "fresh", "task-fresh");
+    fake.child("root", "resumed", "task-resumed");
+    fake.child("root", "disposed", "task-disposed");
+    const tasks = fake.threads.get("root")!.tasks;
+    tasks.push({ id: "t3", childThreadId: "healed", status: "completed" });
+    tasks.find((task) => task.id === "task-resumed")!.status = "completed";
+    tasks.find((task) => task.id === "task-disposed")!.disposed = true;
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "resumed"
+          ? {
+              ...shell,
+              activeRunId: "run-2",
+              status: "running",
+              activityRunStatus: "running",
+              activityRunStartedAt: DateTime.makeUnsafe("2026-01-01T00:06:00.000Z"),
+            }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const [id, taskId] of [
+        ["healed", "zombie"],
+        ["fresh", "task-fresh"],
+        ["resumed", "task-resumed"],
+        ["disposed", "task-disposed"],
+      ] as const) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId,
+          source: "follower",
+        });
+      }
+      yield* store.markEnded("resumed", "2026-01-01T00:05:00.000Z");
+      const statusesOf = (tree: {
+        readonly nodes: ReadonlyArray<{ readonly threadId: string; readonly status: string }>;
+      }) => new Map(tree.nodes.map((node) => [node.threadId, node.status] as const));
+      const before = statusesOf(
+        yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" }),
+      );
+      expect(before.get("healed")).toBe("working");
+
+      tasks.find((task) => task.id === "zombie")!.status = "interrupted";
+      yield* handleStoredEvent({
+        sequence: 20,
+        commandId: null,
+        event: {
+          type: "subagent.updated",
+          threadId: "root",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:07:00.000Z"),
+          payload: {
+            id: "zombie",
+            threadId: "root",
+            childThreadId: "healed",
+            origin: "app_owned",
+            status: "interrupted",
+          },
+        },
+      } as never);
+      expect(yield* store.getMember("healed")).toMatchObject({ taskId: "t3" });
+
+      const after = statusesOf(
+        yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" }),
+      );
+      expect(after.get("healed")).toBe("completed");
+      expect(after.get("fresh")).toBe("working");
+      expect(after.get("resumed")).toBe("working");
+      expect(after.get("disposed")).toBe("working");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "terminal handoff to an interrupted sibling keeps a direct run resumed after its completedAt working",
+  () => {
+    const fake = idleRunWorld();
+    fake.add("root");
+    fake.child("root", "healed", "zombie");
+    const tasks = fake.threads.get("root")!.tasks;
+    tasks.push({
+      id: "t3",
+      childThreadId: "healed",
+      status: "interrupted",
+      completedAt: "2026-01-01T00:05:00.000Z",
+    });
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "healed"
+          ? {
+              ...shell,
+              activeRunId: "run-resumed",
+              status: "running",
+              activityRunStatus: "running",
+              activityRunStartedAt: DateTime.makeUnsafe("2026-01-01T00:06:00.000Z"),
+            }
+          : shell
+      ) as never;
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "healed",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "zombie",
+        source: "follower",
+      });
+      tasks[0]!.status = "completed";
+      yield* handleStoredEvent({
+        sequence: 20,
+        commandId: null,
+        event: {
+          type: "subagent.updated",
+          threadId: "root",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:07:00.000Z"),
+          payload: {
+            id: "zombie",
+            threadId: "root",
+            childThreadId: "healed",
+            origin: "app_owned",
+            status: "completed",
+          },
+        },
+      } as never);
+      expect(yield* store.getMember("healed")).toMatchObject({
+        taskId: "t3",
+        endedAt: "2026-01-01T00:05:00.000Z",
+      });
+      const tree = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+      expect(tree.nodes.find((node) => node.threadId === "healed")?.status).toBe("working");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+const treeNode = (over: Partial<TreeNode> & Pick<TreeNode, "threadId">): TreeNode => ({
+  taskId: null,
+  parentThreadId: null,
+  depth: 0,
+  kind: "subagent",
+  title: over.threadId,
+  link: `<t3-thread://${over.threadId}>`,
+  status: "completed",
+  providerInstanceId: "codex",
+  model: null,
+  effort: null,
+  tokens: { total: 0, unknown: false },
+  role: null,
+  failedOver: false,
+  todo: null,
+  flags: [],
+  activeBackground: 0,
+  pendingQuestion: false,
+  pendingRequestKind: null,
+  openQuestion: null,
+  questionsToAnswer: 0,
+  startedAt: null,
+  endedAt: null,
+  ...over,
+});
+
+const ids = (nodes: ReadonlyArray<TreeNode>) => nodes.map((node) => node.threadId as string);
+
+it("keeps active nodes, their ancestors and the scope node in tree order", () => {
+  const nodes = [
+    treeNode({ threadId: "root" as never, status: "idle" }),
+    treeNode({ threadId: "a" as never, parentThreadId: "root" as never, depth: 1 }),
+    treeNode({ threadId: "a1" as never, parentThreadId: "a" as never, depth: 2 }),
+    treeNode({
+      threadId: "a2" as never,
+      parentThreadId: "a" as never,
+      depth: 2,
+      status: "input",
+    }),
+    treeNode({ threadId: "b" as never, parentThreadId: "root" as never, depth: 1 }),
+    treeNode({
+      threadId: "b1" as never,
+      parentThreadId: "b" as never,
+      depth: 2,
+      activeBackground: 2,
+    }),
+    treeNode({ threadId: "c" as never, parentThreadId: "root" as never, depth: 1 }),
+    treeNode({ threadId: "c1" as never, parentThreadId: "c" as never, depth: 2, status: "failed" }),
+    treeNode({ threadId: "d" as never, parentThreadId: "root" as never, depth: 1, status: "idle" }),
+  ];
+  expect(ids(activeWithAncestors(nodes, "root"))).toEqual(["root", "a", "a2", "b", "b1"]);
+  for (const status of ["starting", "working", "waiting", "input"] as const) {
+    const live = [
+      treeNode({ threadId: "root" as never }),
+      treeNode({ threadId: "x" as never, parentThreadId: "root" as never, depth: 1, status }),
+      treeNode({ threadId: "y" as never, parentThreadId: "root" as never, depth: 1 }),
+    ];
+    expect(ids(activeWithAncestors(live, "root"))).toEqual(["root", "x"]);
+  }
+  expect(ids(activeWithAncestors(nodes.slice(1), "c"))).toEqual(["a", "a2", "b", "b1", "c"]);
+});
+
+it("keeps only the scope node when nothing is active", () => {
+  const nodes = [
+    treeNode({ threadId: "s" as never, depth: 1 }),
+    treeNode({ threadId: "k" as never, parentThreadId: "s" as never, depth: 2 }),
+  ];
+  expect(ids(activeWithAncestors(nodes, "s"))).toEqual(["s"]);
+});
+
+it("formats compact lines with indent, role, tokens and markers", () => {
+  const base = treeNode({
+    threadId: "n" as never,
+    depth: 3,
+    status: "working",
+    title: "Fix it",
+    link: "<t3-thread://n>",
+    role: { slug: "implementer", label: "Implementer", glyph: "code", tint: "blue" } as never,
+    tokens: { total: 12_345, unknown: false },
+  });
+  expect(compactTreeLine(base, 1)).toBe(
+    "    [working] Fix it (implementer · 12.3k tok) <t3-thread://n>",
+  );
+  expect(compactTreeLine(base, 3)).toBe(
+    "[working] Fix it (implementer · 12.3k tok) <t3-thread://n>",
+  );
+  expect(compactTreeLine(base, 9).startsWith("[working]")).toBe(true);
+  expect(
+    compactTreeLine({ ...base, role: null, tokens: { total: 450, unknown: false } }, 3),
+  ).toContain("(agent · 450 tok)");
+  expect(compactTreeLine({ ...base, tokens: { total: 1_250_000, unknown: false } }, 3)).toContain(
+    "1.3M tok",
+  );
+  expect(compactTreeLine({ ...base, tokens: { total: 0, unknown: true } }, 3)).toContain(
+    "(implementer · ?)",
+  );
+  expect(compactTreeLine({ ...base, activeBackground: 2, pendingQuestion: true }, 3)).toBe(
+    "[working] Fix it (implementer · 12.3k tok · bg 2 · asks) <t3-thread://n>",
+  );
+});
+
+it("caps long titles at 80 characters and flattens whitespace", () => {
+  const line = compactTreeLine(
+    treeNode({ threadId: "n" as never, title: `${"x".repeat(100)}\nnext\tline` }),
+    0,
+  );
+  const title = line.slice("[completed] ".length, line.indexOf(" (agent"));
+  expect([...title]).toHaveLength(80);
+  expect(title.endsWith("…")).toBe(true);
+  expect(compactTreeLine(treeNode({ threadId: "n" as never, title: "a\n b\t\tc" }), 0)).toContain(
+    "[completed] a b c (",
+  );
+});
+
+const dfNode = (threadId: string, parentThreadId: string | null, depth: number) =>
+  treeNode({ threadId: threadId as never, parentThreadId: parentThreadId as never, depth });
+
+const dfIds = (entries: ReadonlyArray<{ readonly node: TreeNode; readonly depth: number }>) =>
+  entries.map((entry) => entry.node.threadId);
+
+it("orders breadth-first siblings depth-first so each child follows its parent", () => {
+  const bfs = [
+    dfNode("root", null, 0),
+    dfNode("a", "root", 1),
+    dfNode("b", "root", 1),
+    dfNode("a1", "a", 2),
+    dfNode("b1", "b", 2),
+  ];
+  expect(dfIds(orderDepthFirst(bfs))).toEqual(["root", "a", "a1", "b", "b1"]);
+  expect(orderDepthFirst(bfs).map((entry) => entry.depth)).toEqual([0, 1, 2, 1, 2]);
+});
+
+it("orders multi-level nesting in preorder and keeps sibling order", () => {
+  const bfs = [
+    dfNode("root", null, 0),
+    dfNode("a", "root", 1),
+    dfNode("b", "root", 1),
+    dfNode("a1", "a", 2),
+    dfNode("a2", "a", 2),
+    dfNode("b1", "b", 2),
+    dfNode("a1x", "a1", 3),
+    dfNode("a2x", "a2", 3),
+    dfNode("a1y", "a1", 3),
+  ];
+  expect(dfIds(orderDepthFirst(bfs))).toEqual([
+    "root",
+    "a",
+    "a1",
+    "a1x",
+    "a1y",
+    "a2",
+    "a2x",
+    "b",
+    "b1",
+  ]);
+});
+
+it("treats nodes whose parent is outside the list as displayed roots at depth 0", () => {
+  const scoped = [
+    dfNode("root", null, 0),
+    dfNode("b", "root", 1),
+    dfNode("orphan", "missing-parent", 2),
+    dfNode("orphan-child", "orphan", 3),
+  ];
+  const ordered = orderDepthFirst(scoped);
+  expect(dfIds(ordered)).toEqual(["root", "b", "orphan", "orphan-child"]);
+  expect(ordered.map((entry) => entry.depth)).toEqual([0, 1, 0, 1]);
+  expect(orderDepthFirst([])).toEqual([]);
+});
+
+it("never loops or drops nodes on cycles and duplicates", () => {
+  const cyclic = [dfNode("x", "y", 1), dfNode("y", "x", 1), dfNode("z", "z", 1)];
+  expect(dfIds(orderDepthFirst(cyclic)).toSorted()).toEqual(["x", "y", "z"]);
+  const dup = [dfNode("r", null, 0), dfNode("r", null, 0), dfNode("c", "r", 1)];
+  expect(dfIds(orderDepthFirst(dup))).toEqual(["r", "c"]);
+});
+
+const ROOT = "thread:tree-root";
+const LIVE = "thread:tree-live";
+const LIVE_LEAF = "thread:tree-live-leaf";
+const DONE_LEAF = "thread:tree-done-leaf";
+const DONE = "thread:tree-done";
+const DEAD = "thread:tree-dead";
+const DEAD_LEAF = "thread:tree-dead-leaf";
+
+const treeWorld = () =>
+  new Phase3World()
+    .working(ROOT)
+    .working(LIVE)
+    .working(LIVE_LEAF)
+    .idle(DONE_LEAF)
+    .idle(DONE)
+    .idle(DEAD)
+    .idle(DEAD_LEAF)
+    .task(ROOT, { id: "task-live", childThreadId: LIVE, status: "running" })
+    .task(ROOT, { id: "task-done", childThreadId: DONE, status: "completed" })
+    .task(ROOT, { id: "task-dead", childThreadId: DEAD, status: "completed" })
+    .task(LIVE, { id: "task-live-leaf", childThreadId: LIVE_LEAF, status: "running" })
+    .task(LIVE, { id: "task-done-leaf", childThreadId: DONE_LEAF, status: "completed" })
+    .task(DEAD, { id: "task-dead-leaf", childThreadId: DEAD_LEAF, status: "completed" });
+
+const callTree = (params: Record<string, unknown>, world: Phase3World = treeWorld()) =>
+  Effect.gen(function* () {
+    yield* member(LIVE, ROOT, ROOT, { taskId: "task-live" });
+    yield* member(LIVE_LEAF, LIVE, ROOT, { taskId: "task-live-leaf" });
+    yield* member(DONE_LEAF, LIVE, ROOT, { taskId: "task-done-leaf" });
+    yield* member(DONE, ROOT, ROOT, { taskId: "task-done" });
+    yield* member(DEAD, ROOT, ROOT, { taskId: "task-dead" });
+    yield* member(DEAD_LEAF, DEAD, ROOT, { taskId: "task-dead-leaf" });
+    const toolkit = yield* OrchToolkit;
+    const parts = yield* toolkit
+      .handle("t3_orch_tree", params as never)
+      .pipe(Stream.unwrap, Stream.runCollect);
+    return parts.at(-1)!.result as Record<string, any>;
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(handlersLayer).pipe(
+        Layer.provideMerge(Layer.mergeAll(scopeFor(ROOT), world.layer, layerWithRoots([ROOT]))),
+      ),
+    ),
+  );
+
+it.effect("returns full nodes and no lines by default", () =>
+  Effect.gen(function* () {
+    const result = yield* callTree({});
+    expect(result.lines).toBeUndefined();
+    expect(result.nodes.map((node: TreeNode) => node.depth)).toEqual([0, 1, 1, 1, 2, 2, 2]);
+    expect(result.nodes.map((node: TreeNode) => node.threadId).toSorted()).toEqual(
+      [ROOT, LIVE, DONE, DEAD, LIVE_LEAF, DONE_LEAF, DEAD_LEAF].toSorted(),
+    );
+    expect(result.nodes[0]).toHaveProperty("tokens");
+    expect(result.nodes[0]).toHaveProperty("flags");
+    const explicit = yield* callTree({ compact: false, activeOnly: false });
+    expect(explicit).toEqual(result);
+  }),
+);
+
+it.effect("activeOnly keeps live nodes with their ancestors and drops finished subtrees", () =>
+  Effect.gen(function* () {
+    const result = yield* callTree({ activeOnly: true });
+    expect(result.lines).toBeUndefined();
+    expect(result.nodes.map((node: TreeNode) => [node.threadId, node.status])).toEqual([
+      [ROOT, "working"],
+      [LIVE, "working"],
+      [LIVE_LEAF, "working"],
+    ]);
+  }),
+);
+
+it.effect("compact returns indented lines and omits nodes", () =>
+  Effect.gen(function* () {
+    const full = yield* callTree({});
+    const result = yield* callTree({ compact: true });
+    expect(result.nodes).toBeUndefined();
+    expect(result.lines).toEqual(
+      orderDepthFirst<TreeNode>(full.nodes).map(({ node, depth }) =>
+        compactTreeLine(node, 0, depth),
+      ),
+    );
+    expect(result.lines).toHaveLength(full.nodes.length);
+    expect(result.lines.map((line: string) => line.match(/^ */)![0].length).toSorted()).toEqual([
+      0, 2, 2, 2, 4, 4, 4,
+    ]);
+    expect(result.lines[0]).toMatch(/^\[working\] /);
+    expect(result.lines.every((line: string) => line.includes("(agent · "))).toBe(true);
+  }),
+);
+
+it.effect("compact with activeOnly returns only the live path", () =>
+  Effect.gen(function* () {
+    const result = yield* callTree({ compact: true, activeOnly: true });
+    expect(result.nodes).toBeUndefined();
+    expect(result.lines).toHaveLength(3);
+    expect(result.lines.map((line: string) => line.match(/^ */)![0].length)).toEqual([0, 2, 4]);
+  }),
+);
+
+it.effect("compact with activeOnly collapses to the scope line when nothing below is active", () =>
+  Effect.gen(function* () {
+    const world = treeWorld().idle(ROOT).idle(LIVE).idle(LIVE_LEAF);
+    const result = yield* callTree({ compact: true, activeOnly: true, threadId: DEAD }, world);
+    expect(result.nodes).toBeUndefined();
+    expect(result.lines).toHaveLength(1);
+    expect(result.lines[0]).toMatch(/^\[\w+\] /);
+  }),
+);
+
+const BR_ROOT = "thread:br-root";
+const BR_A = "thread:br-a";
+const BR_A1 = "thread:br-a1";
+const BR_B = "thread:br-b";
+const BR_B1 = "thread:br-b1";
+
+const branchedWorld = () =>
+  new Phase3World()
+    .working(BR_ROOT)
+    .working(BR_A)
+    .working(BR_A1)
+    .idle(BR_B)
+    .working(BR_B1)
+    .task(BR_ROOT, { id: "task-br-a", childThreadId: BR_A, status: "running" })
+    .task(BR_ROOT, { id: "task-br-b", childThreadId: BR_B, status: "completed" })
+    .task(BR_A, { id: "task-br-a1", childThreadId: BR_A1, status: "running" })
+    .task(BR_B, { id: "task-br-b1", childThreadId: BR_B1, status: "running" });
+
+const callBranchedTree = (params: Record<string, unknown>) =>
+  Effect.gen(function* () {
+    yield* member(BR_A, BR_ROOT, BR_ROOT, { taskId: "task-br-a" });
+    yield* member(BR_B, BR_ROOT, BR_ROOT, { taskId: "task-br-b" });
+    yield* member(BR_A1, BR_A, BR_ROOT, { taskId: "task-br-a1" });
+    yield* member(BR_B1, BR_B, BR_ROOT, { taskId: "task-br-b1" });
+    const toolkit = yield* OrchToolkit;
+    const parts = yield* toolkit
+      .handle("t3_orch_tree", params as never)
+      .pipe(Stream.unwrap, Stream.runCollect);
+    return parts.at(-1)!.result as Record<string, any>;
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(handlersLayer).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(scopeFor(BR_ROOT), branchedWorld().layer, layerWithRoots([BR_ROOT])),
+        ),
+      ),
+    ),
+  );
+
+const linesFor = (nodes: ReadonlyArray<TreeNode>, order: ReadonlyArray<string>) =>
+  order.map((id) =>
+    compactTreeLine(
+      nodes.find((node) => node.threadId === id)!,
+      0,
+    ),
+  );
+
+it.effect("compact lists each populated branch depth-first with children under their parent", () =>
+  Effect.gen(function* () {
+    const full = yield* callBranchedTree({});
+    const result = yield* callBranchedTree({ compact: true });
+    expect(result.nodes).toBeUndefined();
+    expect(result.lines).toEqual(linesFor(full.nodes, [BR_ROOT, BR_A, BR_A1, BR_B, BR_B1]));
+    expect(result.lines.map((line: string) => line.match(/^ */)![0].length)).toEqual([
+      0, 2, 4, 2, 4,
+    ]);
+  }),
+);
+
+it.effect("compact with activeOnly keeps depth-first parentage", () =>
+  Effect.gen(function* () {
+    const full = yield* callBranchedTree({});
+    const result = yield* callBranchedTree({ compact: true, activeOnly: true });
+    expect(result.lines).toEqual(linesFor(full.nodes, [BR_ROOT, BR_A, BR_A1, BR_B, BR_B1]));
+    expect(result.lines.map((line: string) => line.match(/^ */)![0].length)).toEqual([
+      0, 2, 4, 2, 4,
+    ]);
+  }),
+);
+
+it.effect(
+  "compact with activeOnly renders a child of an unreadable parent at depth 0 instead of under an unrelated sibling",
+  () =>
+    Effect.gen(function* () {
+      const ORPHAN_GRAND = "thread:br-a2";
+      yield* member(BR_A, BR_ROOT, BR_ROOT, { taskId: "task-br-a" });
+      yield* member(BR_B, BR_ROOT, BR_ROOT, { taskId: "task-br-b" });
+      yield* member(BR_A1, BR_A, BR_ROOT, { taskId: "task-br-a1" });
+      yield* member(ORPHAN_GRAND, BR_A1, BR_ROOT, { taskId: "task-br-a2" });
+      const toolkit = yield* OrchToolkit;
+      const parts = yield* toolkit
+        .handle("t3_orch_tree", { compact: true, activeOnly: true } as never)
+        .pipe(Stream.unwrap, Stream.runCollect);
+      const result = parts.at(-1)!.result as { lines: ReadonlyArray<string> };
+      expect(result.lines.map((line) => line.match(/^ */)![0].length)).toEqual([0, 2, 0, 2]);
+      expect(result.lines[0]).toContain(BR_ROOT);
+      expect(result.lines[1]).toContain(BR_B);
+      expect(result.lines[2]).toContain(BR_A1);
+      expect(result.lines[3]).toContain(ORPHAN_GRAND);
+    }).pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(handlersLayer).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              scopeFor(BR_ROOT),
+              new Phase3World()
+                .working(BR_ROOT)
+                .working(BR_A1)
+                .working("thread:br-a2")
+                .working(BR_B)
+                .task(BR_ROOT, { id: "task-br-a", childThreadId: BR_A, status: "running" })
+                .task(BR_ROOT, { id: "task-br-b", childThreadId: BR_B, status: "running" })
+                .task(BR_A, { id: "task-br-a1", childThreadId: BR_A1, status: "running" })
+                .task(BR_A1, { id: "task-br-a2", childThreadId: "thread:br-a2", status: "running" })
+                .layer,
+              layerWithRoots([BR_ROOT]),
+            ),
+          ),
+        ),
+      ),
+    ),
 );

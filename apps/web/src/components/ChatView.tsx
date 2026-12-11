@@ -118,6 +118,7 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   getUserQueuedThreadRuns,
+  threadCanRestart,
   threadCanSteer,
   threadSupportsProviderHandoff,
 } from "@t3tools/client-runtime/state/thread-workflows";
@@ -258,7 +259,8 @@ import {
   useClientSettingsHydrated,
   useEnvironmentSettings,
 } from "../hooks/useSettings";
-import { useNowMinute } from "../hooks/useNowMinute";
+import { useNowAfter } from "../hooks/useDeadline";
+import { useNowAfterAny } from "../hooks/useNowAfterAny";
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { useWorktreeRepositoryChoices } from "../hooks/useWorktreeRepositoryChoices";
@@ -392,6 +394,7 @@ import {
   deriveLatestContextWindowSnapshot,
   hasDismissedResumeCompaction,
   latestProviderTurnTokenUsage,
+  resumeCompactionOfferAtMs,
   shouldOfferResumeCompaction,
 } from "@t3tools/client-runtime/state/context-window";
 import {
@@ -448,6 +451,14 @@ import {
 } from "./ChatView.logic";
 
 const EMPTY_PROVIDERS: ServerProvider[] = [];
+
+function exhaustedWindowResetsMs(providers: readonly ServerProvider[]) {
+  return providers.flatMap((provider) =>
+    (provider.usageLimits?.windows ?? []).flatMap((window) =>
+      (window.usedPercent ?? 0) >= 100 && window.resetsAt ? [Date.parse(window.resetsAt)] : [],
+    ),
+  );
+}
 const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set([
   "preparing",
   "queued",
@@ -934,7 +945,11 @@ export default function ChatView(props: ChatViewProps) {
       });
     }
   }
-  const nowMinute = useNowMinute();
+  const draftProviders = draftThread
+    ? (providersByEnvironment.get(draftThread.environmentId) ?? EMPTY_PROVIDERS)
+    : EMPTY_PROVIDERS;
+  // The fallback flips when a usage window resets, so the clock moves only then.
+  const draftFallbackNow = useNowAfterAny(exhaustedWindowResetsMs(draftProviders));
   const draftDefaultModelSelection = draftThread
     ? resolveProjectSettings(
         settings,
@@ -947,15 +962,15 @@ export default function ChatView(props: ChatViewProps) {
         defaultSelection:
           draftDefaultModelSelection ??
           resolveProjectDefaultProviderModelSelection(
-            providersByEnvironment.get(draftThread.environmentId) ?? [],
+            draftProviders,
             settings,
             draftThread.projectId,
           ),
         fallbackSelection: settings.fallbackModelSelection,
-        providers: providersByEnvironment.get(draftThread.environmentId) ?? [],
+        providers: draftProviders,
         settings,
         projectId: draftThread.projectId,
-        now: Date.parse(`${nowMinute}:00Z`),
+        now: draftFallbackNow,
       })
     : null;
   const draftFallback = draftModelResolution?.fallback ? draftModelResolution : null;
@@ -1721,6 +1736,10 @@ export default function ChatView(props: ChatViewProps) {
   const canSteer = threadCanSteer(serverProjection, {
     compactCommandIsActive,
     compactionRunning,
+    activeRunId: activeRuntime?.activeRunId,
+  });
+  const canRestart = threadCanRestart(serverProjection, {
+    compactCommandIsActive,
     activeRunId: activeRuntime?.activeRunId,
   });
   const isWorking = deriveTimelineWorking({
@@ -2780,7 +2799,6 @@ export default function ChatView(props: ChatViewProps) {
     activePendingUserInput,
     localCheckoutBranchMismatch,
     gitStatusQuery,
-    nowMinute,
     composerRef,
     composerDraftTarget,
     sendInFlightRef,
@@ -2833,6 +2851,14 @@ export default function ChatView(props: ChatViewProps) {
   const freshSessionPending = freshSessionAvailable && freshSessionArmed;
   // The context window is the current conversation's, so neither a handoff destination nor
   // the fresh session armed by /clear inherits it.
+  const resumeCompactionNow = useNowAfter(
+    selectedProvider === "claudeAgent"
+      ? resumeCompactionOfferAtMs({
+          updatedAt: activeContextWindow?.updatedAt,
+          promptCacheTtlMs: activeThreadLiveTokenUsage?.promptCacheTtlMs,
+        })
+      : null,
+  );
   const resumeCompactionTokens =
     activeContextWindow &&
     pendingHandoff === null &&
@@ -2851,7 +2877,7 @@ export default function ChatView(props: ChatViewProps) {
       usedTokens: activeContextWindow.usedTokens,
       updatedAt: activeContextWindow.updatedAt,
       promptCacheTtlMs: activeThreadLiveTokenUsage?.promptCacheTtlMs,
-      now: `${nowMinute}:00.000Z`,
+      now: new Date(resumeCompactionNow).toISOString(),
     })
       ? activeContextWindow.usedTokens
       : null;
@@ -3393,7 +3419,7 @@ export default function ChatView(props: ChatViewProps) {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => {
-    void onSend(undefined, "auto", "foreground", { annotation, image });
+    void onSend(undefined, "start", "foreground", { annotation, image });
   };
   const sendPreviewAnnotationStable = useStableCallback(sendPreviewAnnotation);
   const onComposerResumeStable = useStableCallback(onResume);
@@ -4076,6 +4102,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 phase={phase}
                                 canSteer={canSteer}
+                                canRestart={canRestart}
                                 canInterrupt={canInterruptRunningThread}
                                 isSendBusy={
                                   (isSendBusy && !sendQueuesBehindSetup) ||

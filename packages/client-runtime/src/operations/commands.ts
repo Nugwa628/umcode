@@ -215,7 +215,7 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly interactionMode: ProviderInteractionMode;
   readonly bootstrap?: StartThreadBootstrap;
   readonly sourceProposedPlan?: { readonly threadId: ThreadId; readonly planId: PlanId };
-  readonly dispatchMode?: "auto" | "queue" | "steer" | "restart" | "start";
+  readonly dispatchMode?: "start" | "queue" | "steer" | "restart";
   /** Start a new provider session; needs the server's `freshContext` capability. */
   readonly freshContext?: boolean;
   /** Defaults to true. Callers with their own retry queue opt out so a dead socket fails fast. */
@@ -281,6 +281,10 @@ export interface ResumeThreadQueueInput extends ThreadCommandInput {
 export interface PromoteQueuedRunInput extends ThreadCommandInput {
   readonly queuedRunId: RunId;
   readonly targetRunId: RunId;
+}
+
+export interface RestartSteerMessageInput extends ThreadCommandInput {
+  readonly messageId: MessageId;
 }
 
 export interface CancelQueuedRunInput extends ThreadCommandInput {
@@ -887,7 +891,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     return yield* resend ? resendAfterSocketLoss(launch) : launch;
   }
 
-  const requestedMode = input.dispatchMode ?? "auto";
+  const requestedMode = input.dispatchMode ?? "start";
   if (requestedMode === "start") {
     return yield* dispatchMessage(
       {
@@ -947,7 +951,9 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         ? {}
         : { sourcePlanRef: input.sourceProposedPlan }),
       ...(input.freshContext ? { freshContext: true } : {}),
-      ...(requestedMode !== "queue" ? { deliveryIntent: requestedMode } : {}),
+      ...(requestedMode === "steer" || requestedMode === "restart"
+        ? { deliveryIntent: requestedMode }
+        : {}),
       dispatchMode,
     },
     resend,
@@ -1269,6 +1275,19 @@ export const promoteQueuedRun = Effect.fn("EnvironmentCommands.promoteQueuedRun"
       threadId: input.threadId,
       queuedRunId: input.queuedRunId,
       targetRunId: input.targetRunId,
+    }),
+  );
+});
+
+export const restartSteerMessage = Effect.fn("EnvironmentCommands.restartSteerMessage")(function* (
+  input: RestartSteerMessageInput,
+) {
+  return yield* resendAfterSocketLoss(
+    dispatch({
+      type: "steer-message.restart",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      messageId: input.messageId,
     }),
   );
 });

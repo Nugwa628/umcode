@@ -1,3 +1,5 @@
+import { findExclusiveHolder } from "./planWire.ts";
+
 export const GATE_DP_BUDGET = 8_000_000;
 export const GATE_ERROR_LIMIT = 40;
 export const GATE_WARNING_LIMIT = 20;
@@ -11,7 +13,14 @@ const PATH_MAX_LENGTH = 256;
 const SEGMENT_MAX_LENGTH = 120;
 const MAX_LAUNCH_COUNT = 20;
 
-export type PlanNodeKind = "seam" | "lane" | "build" | "review" | "decision";
+export type PlanNodeKind =
+  | "seam"
+  | "lane"
+  | "build"
+  | "review"
+  | "decision"
+  | "hotfix"
+  | "milestone";
 export type PlanNodeStatus = "pending" | "running" | "done" | "failed" | "blocked";
 
 export type GateErrorCode =
@@ -84,6 +93,8 @@ export interface GateNodeInput {
   readonly dependsOn?: readonly string[];
   readonly launchCount?: number;
   readonly sortKey?: number;
+  readonly reviewSlot?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
 }
 
 export interface GateEdgeInput {
@@ -99,6 +110,8 @@ export interface GateFindingInput {
 
 export interface GateValidateOptions {
   readonly ambientFiles?: ReadonlyArray<string>;
+  readonly landedInterfaces?: ReadonlySet<string> | ReadonlyArray<string>;
+  readonly landedProducers?: ReadonlyMap<string, ReadonlyArray<string>> | undefined;
   readonly budget?: number;
   readonly maxErrors?: number;
   readonly maxWarnings?: number;
@@ -121,9 +134,16 @@ export interface GateDelta {
   readonly totalRemoved: number;
 }
 
+export interface WithheldNode {
+  readonly nodeId: string;
+  readonly runningNodeId: string;
+  readonly reason: "files" | "slot" | "resource";
+  readonly key?: string | undefined;
+}
+
 export interface ReadySetResult {
   readonly ready: readonly string[];
-  readonly withheld: readonly { readonly nodeId: string; readonly runningNodeId: string }[];
+  readonly withheld: readonly WithheldNode[];
   readonly dpCellsUsed: number;
 }
 
@@ -743,7 +763,7 @@ export const patternsOverlap = (
   return pathMinLen(patA.segments, patB.segments, budget, memo) <= PATH_MAX_LENGTH;
 };
 
-const orderedPairKey = (a: string, b: string): string =>
+export const orderedPairKey = (a: string, b: string): string =>
   compareUtf8(a, b) <= 0 ? `${a}\0${b}` : `${b}\0${a}`;
 
 export const toGateView = (result: GateValidationResult): GateView => ({
@@ -1041,21 +1061,29 @@ export const validatePlanGate1 = (
     }
   }
 
+  const pushMultipleProducers = (iface: string, a: string, b: string): void => {
+    const [pId, qId] = compareUtf8(a, b) <= 0 ? [a, b] : [b, a];
+    allErrors.push({
+      code: "interface_multiple_producers",
+      key: `interface_multiple_producers|${iface}|${pId}|${qId}`,
+      nodeIds: [pId, qId],
+      interface: iface,
+      detail: `Interface ${iface} has multiple producers: ${pId} and ${qId}.`,
+    });
+  };
+
   for (const [iface, producers] of producersByIface) {
-    if (producers.length > 1) {
-      for (let i = 0; i < producers.length; i++) {
-        const pId = sortedNodes[producers[i]!]!.nodeId;
-        for (let j = i + 1; j < producers.length; j++) {
-          const qId = sortedNodes[producers[j]!]!.nodeId;
-          allErrors.push({
-            code: "interface_multiple_producers",
-            key: `interface_multiple_producers|${iface}|${pId}|${qId}`,
-            nodeIds: [pId, qId],
-            interface: iface,
-            detail: `Interface ${iface} has multiple producers: ${pId} and ${qId}.`,
-          });
-        }
+    const liveIds = producers.map((idx) => sortedNodes[idx]!.nodeId);
+    for (let i = 0; i < liveIds.length; i++) {
+      for (let j = i + 1; j < liveIds.length; j++) {
+        pushMultipleProducers(iface, liveIds[i]!, liveIds[j]!);
       }
+    }
+    const landedIds = [...new Set(options.landedProducers?.get(iface) ?? [])]
+      .filter((id) => !indexById.has(id))
+      .toSorted(compareUtf8);
+    for (const landedId of landedIds) {
+      for (const liveId of liveIds) pushMultipleProducers(iface, landedId, liveId);
     }
     if (!consumersByIface.has(iface)) {
       allWarnings.push({
@@ -1068,9 +1096,14 @@ export const validatePlanGate1 = (
     }
   }
 
+  const landedInterfaces = new Set([
+    ...(options.landedInterfaces ?? []),
+    ...(options.landedProducers?.keys() ?? []),
+  ]);
   for (const [iface, consumers] of consumersByIface) {
     const producers = producersByIface.get(iface);
     if (!producers || producers.length === 0) {
+      if (landedInterfaces.has(iface)) continue;
       for (const cIdx of consumers) {
         const cId = sortedNodes[cIdx]!.nodeId;
         allErrors.push({
@@ -1102,7 +1135,10 @@ export const validatePlanGate1 = (
 
   for (let i = 0; i < n; i++) {
     const node = sortedNodes[i]!;
-    if ((node.kind === "review" || node.kind === "decision") && node.ownedFiles.length > 0) {
+    if (
+      (node.kind === "review" || node.kind === "decision" || node.kind === "milestone") &&
+      node.ownedFiles.length > 0
+    ) {
       allErrors.push({
         code: "kind_owns_files",
         key: `kind_owns_files|${node.nodeId}`,
@@ -1126,7 +1162,13 @@ export const validatePlanGate1 = (
         detail: `Decision node ${node.nodeId} does not gate any node.`,
       });
     }
-    if (n > 1 && adj[i]!.length === 0 && revAdj[i]!.length === 0) {
+    if (
+      n > 1 &&
+      node.kind !== "hotfix" &&
+      node.kind !== "milestone" &&
+      adj[i]!.length === 0 &&
+      revAdj[i]!.length === 0
+    ) {
       allWarnings.push({
         code: "isolated",
         key: `isolated|${node.nodeId}`,
@@ -1275,13 +1317,24 @@ export const readySet = (
   );
 
   const readyNodes: GateNodeInput[] = [];
-  const withheld: { readonly nodeId: string; readonly runningNodeId: string }[] = [];
+  const withheld: WithheldNode[] = [];
 
   for (const node of nodes) {
     if ((node.status ?? "pending") !== "pending") continue;
     if (node.kind === "decision") continue;
     if ((node.launchCount ?? 0) >= MAX_LAUNCH_COUNT) continue;
     if (collectIncompletePrerequisites(node.nodeId, nodeById, depsById).length > 0) continue;
+
+    const held = findExclusiveHolder(nodes, node);
+    if (held !== null) {
+      withheld.push({
+        nodeId: node.nodeId,
+        runningNodeId: held.holder.nodeId,
+        reason: held.hold.kind,
+        key: held.hold.key,
+      });
+      continue;
+    }
 
     if (node.ownedFiles.length > 0 && runningWithFiles.length > 0) {
       let conflictWith: string | null = null;
@@ -1293,7 +1346,7 @@ export const readySet = (
         }
       }
       if (conflictWith !== null) {
-        withheld.push({ nodeId: node.nodeId, runningNodeId: conflictWith });
+        withheld.push({ nodeId: node.nodeId, runningNodeId: conflictWith, reason: "files" });
         continue;
       }
     }

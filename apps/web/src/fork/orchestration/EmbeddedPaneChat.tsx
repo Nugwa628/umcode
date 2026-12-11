@@ -9,17 +9,20 @@ import type { ToolCallDiffTarget } from "~/diffPanelStore";
 import type { SideChatParentPanel } from "~/lib/sideChatPane";
 import { useQuietThreadShell } from "~/state/entities";
 import { useEnvironmentShellHasSnapshot } from "~/state/shell";
+import { PanePreview } from "./PanePreview";
 
 export function EmbeddedPaneChat({
   threadRef,
   hostRef,
   background = true,
+  preview = false,
   onOpenToolDiff,
   onRunShellCommand,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly hostRef: ScopedThreadRef;
   readonly background?: boolean;
+  readonly preview?: boolean;
   readonly onOpenToolDiff: (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => void;
   readonly onRunShellCommand: (command: string, threadRef: ScopedThreadRef) => void;
 }) {
@@ -40,6 +43,8 @@ export function EmbeddedPaneChat({
       </div>
     );
   }
+
+  if (preview) return <PanePreview threadRef={threadRef} />;
 
   return (
     <div data-side-chat-pane className="flex min-h-0 flex-1 flex-col overflow-hidden">

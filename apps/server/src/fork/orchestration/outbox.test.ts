@@ -11,10 +11,17 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
-import { backoffMs, deliver, drain, enqueueAncestorCancel, pruneAChat } from "./outbox.ts";
+import {
+  backoffMs,
+  DELIVERY,
+  deliver,
+  drain,
+  enqueueAncestorCancel,
+  pruneAChat,
+} from "./outbox.ts";
 import { addPlanDecision, initPlan, resetPlanRuntimeForTests } from "./plan.ts";
 import { planRoutes } from "./planHttp.ts";
-import { OrchStore } from "./store.ts";
+import { OrchStore, type OutboxKind } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 
 const env = (fake: FakeWorld) => Layer.mergeAll(layerWithRoots(["root"]), fake.layer);
@@ -630,3 +637,163 @@ it.effect(
     }).pipe(Effect.provide(env(fake)));
   },
 );
+
+type SentInput = Parameters<
+  ThreadManagementService.ThreadManagementService["Service"]["sendToThread"]
+>[0];
+
+const spyEnv = (fake: FakeWorld, inputs: Array<SentInput>) =>
+  Layer.mergeAll(
+    layerWithRoots(["root"]),
+    Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadShell: (id) => Effect.succeed(fake.shellOf(id)),
+      sendToThread: (input) => {
+        inputs.push(input);
+        return Effect.succeed({ delivery: "queued" } as never);
+      },
+    }),
+  );
+
+const expectedDelivery: Record<OutboxKind, ReturnType<(typeof DELIVERY)[OutboxKind]>> = {
+  question_answer: { mode: "auto", continuesDelegatedWork: true },
+  parent_question: { mode: "auto", continuesDelegatedWork: true },
+  unpark: { mode: "queue", continuesDelegatedWork: true },
+  plan_decision: { mode: "queue", continuesDelegatedWork: true },
+  failover: { mode: "queue", continuesDelegatedWork: true },
+  bubble_up: { mode: "queue", continuesDelegatedWork: true },
+  silent_exit: { mode: "queue", continuesDelegatedWork: true },
+  quiet: { mode: "queue", continuesDelegatedWork: false },
+  worker_bloat: { mode: "queue", continuesDelegatedWork: false },
+  ancestor_cancel: { mode: "queue", continuesDelegatedWork: false },
+  mode_enabled: { mode: "queue", continuesDelegatedWork: false },
+  native_subagent: { mode: "auto", continuesDelegatedWork: false },
+  achat: { mode: "queue", continuesDelegatedWork: false },
+};
+
+const rowOf = (kind: OutboxKind, title: string | null = null) =>
+  ({ kind, title }) as Parameters<(typeof DELIVERY)[OutboxKind]>[0];
+
+it("decides delivery for every outbox kind", () => {
+  for (const kind of Object.keys(expectedDelivery) as Array<OutboxKind>) {
+    expect(DELIVERY[kind](rowOf(kind)), kind).toEqual(expectedDelivery[kind]);
+  }
+});
+
+it("lets an open question's informational notes land without continuing delegated work", () => {
+  const note = (title: string | null) => DELIVERY.question_answer(rowOf("question_answer", title));
+  expect(note(null)).toEqual({ mode: "auto", continuesDelegatedWork: true });
+  expect(note("unanswerable")).toEqual({ mode: "auto", continuesDelegatedWork: true });
+  expect(note("escalated")).toEqual({ mode: "auto", continuesDelegatedWork: false });
+  expect(note("retargeted")).toEqual({ mode: "auto", continuesDelegatedWork: false });
+});
+
+const SIMPLE_KINDS = [
+  "unpark",
+  "failover",
+  "bubble_up",
+  "silent_exit",
+  "quiet",
+  "worker_bloat",
+  "ancestor_cancel",
+  "mode_enabled",
+] as const;
+
+it.effect("sends every note as server provenance with the table's mode and continuation", () => {
+  const fake = achatWorld();
+  const inputs: Array<SentInput> = [];
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    for (const createdBy of ["user", "agent"] as const) {
+      for (const kind of SIMPLE_KINDS) {
+        inputs.length = 0;
+        const row = yield* store.enqueueOutbox({
+          commandId: `cmd-${kind}-${createdBy}`,
+          messageId: `msg-${kind}-${createdBy}`,
+          threadId: "root",
+          kind,
+          dedupeKey: `${kind}:${createdBy}`,
+          subjectId: `todo-${kind}-${createdBy}`,
+          fromRevision: 1,
+          title: "todo",
+          text: `note ${kind}`,
+          createdBy,
+        });
+        expect((yield* deliver(row))?.state, kind).toBe("sent");
+        expect(inputs, kind).toHaveLength(1);
+        const input = inputs[0]!;
+        expect(input, kind).toMatchObject({
+          mode: expectedDelivery[kind].mode,
+          createdBy,
+          creationSource: "server",
+        });
+        expect("continuesDelegatedWork" in input, kind).toBe(
+          expectedDelivery[kind].continuesDelegatedWork,
+        );
+        if (expectedDelivery[kind].continuesDelegatedWork) {
+          expect(input.continuesDelegatedWork, kind).toBe(true);
+        }
+      }
+    }
+  }).pipe(Effect.provide(spyEnv(fake, inputs)));
+});
+
+it.effect("sends an a-chat note as a queued server note that does not continue work", () => {
+  const fake = achatWorld();
+  const inputs: Array<SentInput> = [];
+  return Effect.gen(function* () {
+    const bound = yield* bindRoot();
+    yield* deliver(yield* achatRow("a", bound.revision));
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]).toMatchObject({ mode: "queue", creationSource: "server" });
+    expect("continuesDelegatedWork" in inputs[0]!).toBe(false);
+  }).pipe(Effect.provide(spyEnv(fake, inputs)));
+});
+
+it.effect("sends a user-created plan decision as server provenance that continues work", () => {
+  resetPlanRuntimeForTests();
+  const fake = achatWorld();
+  const inputs: Array<SentInput> = [];
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const view = yield* initPlan({
+      rootThreadId: "root",
+      callerId: "root",
+      title: "Provenance Plan",
+      nodes: [{ nodeId: "a", title: "A", kind: "review" }],
+    });
+    const planId = view.plan!.planId;
+    const added = yield* addPlanDecision({
+      rootThreadId: "root",
+      callerId: "root",
+      canGate: false,
+      planId,
+      question: "Proceed?",
+    });
+    const decisionId = added.decision.decisionId;
+    const resolved = (yield* store.plans.resolveDecision(planId, decisionId, {
+      answer: "yes",
+      optionId: null,
+      deferredFindingIds: [],
+      resolvedBy: "session:owner",
+    }))!;
+    const row = yield* store.enqueueOutbox({
+      commandId: `command:umcode-orch:plan-decision:${planId}:${decisionId}:root`,
+      messageId: `message:umcode-orch:plan-decision:${planId}:${decisionId}:root`,
+      threadId: "root",
+      kind: "plan_decision",
+      dedupeKey: `plan_decision:${planId}:${decisionId}:root`,
+      subjectId: `${planId}/${decisionId}`,
+      fromRevision: resolved.decision.revision,
+      text: "decision resolved",
+      createdBy: "user",
+    });
+    expect((yield* deliver(row))?.state).toBe("sent");
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]).toMatchObject({
+      mode: "queue",
+      createdBy: "user",
+      creationSource: "server",
+      continuesDelegatedWork: true,
+    });
+  }).pipe(Effect.provide(spyEnv(fake, inputs)));
+});

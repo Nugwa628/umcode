@@ -11,6 +11,7 @@ import { requireMember } from "./gate.ts";
 import { OrchStore } from "./store.ts";
 import type { TodoRow } from "./todoStore.ts";
 import {
+  ackHandedUp,
   afterAgentWrite,
   assignTodo,
   logTodo,
@@ -27,7 +28,7 @@ import { TodosToolInput, TodosToolResult } from "./wire.ts";
 
 const TodosTool = Tool.make("t3_todos", {
   description:
-    "This thread's todo list. `upsert` by `id` (default: slug of `title`) with `doneCondition`, `checklist`, and optional `status`; `status` pending | in_progress | done | dropped; `front` parks an open todo (parked | needs_owner, `why`, `unparkCondition`) or clears it with null; `assign` gives it to a direct child (`owner.taskId`); `log` adds a journal line. `list` reads yours, or a descendant's with `threadId`. Never add running delegates, watched PRs or linked issues; they are tracked already.",
+    "This thread's todo list. `upsert` by `id` (default: slug of `title`) with `doneCondition`, `checklist`, and optional `status`; `status` pending | in_progress | done | dropped; `front` parks an open todo (parked | needs_owner, `why`, `unparkCondition`) or clears it with null; `assign` gives it to a direct child (`owner.taskId`); `log` adds a journal line; `ack_handed_up` marks todos handed up from a child as seen (`ids`, or every untouched one when omitted) without changing their status. `list` reads yours, or a descendant's with `threadId`. Never add running delegates, watched PRs or linked issues; they are tracked already.",
   parameters: TodosToolInput,
   success: TodosToolResult,
   failure: OrchestratorMcpFailure,
@@ -145,6 +146,14 @@ const write = Effect.fn("orchestration.todos.write")(function* (
         yield* needs(input.id, "log needs id."),
         yield* needs(input.line, "log needs line."),
       );
+    case "ack_handed_up": {
+      if (input.id !== undefined && input.ids !== undefined) {
+        return yield* invalid("ack_handed_up takes ids or id, not both.");
+      }
+      const selection = input.ids ?? (input.id !== undefined ? [input.id] : undefined);
+      yield* ackHandedUp(store, callerId, selection);
+      return undefined;
+    }
     case "list":
       return undefined;
   }

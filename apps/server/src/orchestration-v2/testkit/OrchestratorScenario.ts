@@ -180,6 +180,7 @@ function commandThreadIds(command: OrchestrationV2Command): ReadonlyArray<Thread
     case "subagent.stop":
     case "run.interrupt":
     case "queued-message.promote-to-steer":
+    case "steer-message.restart":
     case "queued-run.start":
     case "queue.resume":
     case "queued-run.reorder":

@@ -34,7 +34,10 @@ applied. The [orchestrator](../../apps/server/src/orchestration-v2/Orchestrator.
 commands and decides events without doing I/O.
 [EventSink](../../apps/server/src/orchestration-v2/EventSink.ts) commits events, persisted
 projections, command receipts, and outbox effects in one database transaction, then notifies
-subscribers.
+subscribers. Thread shells are served from a commit-invalidated cache in
+[ProjectionStore](../../apps/server/src/orchestration-v2/ProjectionStore.ts), so a live projection
+write outside `ProjectionStore.apply` must invalidate the shells it changes or readers keep a stale
+shell.
 
 The [effect worker](../../apps/server/src/orchestration-v2/EffectWorker.ts) runs side effects after
 commit and feeds results back as commands. A command acknowledgement therefore means intent

@@ -37,6 +37,7 @@ import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import { requestBubble } from "./bubbleUp.ts";
 import * as Bus from "./bus.ts";
+import { forbidNativeSubagent, resetNativeSubagentGuard } from "./nativeSubagents.ts";
 import { retargetQuestionsOf } from "./questions.ts";
 import { enqueueFailoverNote, intakeTurnError } from "./roles/intake.ts";
 import { loadRoles } from "./roles/store.ts";
@@ -44,6 +45,7 @@ import {
   actionKey,
   awaitCancelRunner,
   cascadeCancelledChild,
+  lookupAcceptedStopCutoff,
   mergePlanActions,
   type PersistedCascadePlan,
 } from "./cancel.ts";
@@ -77,6 +79,7 @@ import {
 } from "./membershipCache.ts";
 import {
   OrchStore,
+  type MemberRow,
   type MemberSource,
   type MemberUpsert,
   type ModeRow,
@@ -84,8 +87,8 @@ import {
 } from "./store.ts";
 import { dropDeletedThread } from "./todos.ts";
 import { noteTreeEvent, resetTreeCache } from "./treeCache.ts";
-import { invalidateThreadBurn } from "./usage/burn.ts";
-import { noteActivity } from "./watchdog.ts";
+import { noteBurnEvent, resetBurnCache } from "./usage/burn.ts";
+import { noteActivity, noteLiveWorkDirty } from "./watchdog.ts";
 import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
 
 export { membershipOf, type Membership } from "./membershipCache.ts";
@@ -145,6 +148,10 @@ const toMemberUpsert = (
     readonly origin: WorkerOrigin | null;
   },
   source: MemberSource,
+  options?: {
+    readonly preserveExistingTask?: boolean | undefined;
+    readonly expectedTaskId?: string | null | undefined;
+  },
 ): MemberUpsert => ({
   threadId: node.threadId,
   rootThreadId: node.rootThreadId,
@@ -154,6 +161,8 @@ const toMemberUpsert = (
   taskId: node.taskId,
   childRunId: node.childRunId,
   source,
+  ...(options?.preserveExistingTask === true ? { preserveExistingTask: true } : {}),
+  ...(options?.expectedTaskId !== undefined ? { expectedTaskId: options.expectedTaskId } : {}),
   ...(node.kind === "script_worker" && node.origin !== null
     ? {
         scriptRunId: node.origin.scriptRunId,
@@ -187,7 +196,7 @@ export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* (
   const modes = (yield* store.listModes()).filter(
     (mode) => mode.enabled && mode.deletedAt === null,
   );
-  const members = yield* store.liveMembersOfEnabledRoots();
+  const members = yield* store.membersOfEnabledRoots();
   replaceReservedRoles(yield* store.reservedChildRoles());
   const roles = new Map<string, string>();
   for (const row of members) {
@@ -360,12 +369,30 @@ export const resolveMembership = Effect.fn("OrchMembership.resolve")(function* (
         roleSlug: null,
       });
       for (const upsert of upserts) {
-        yield* store.upsertMember(toMemberUpsert(upsert, "fallback"));
-        const stored = yield* store.getMember(upsert.threadId);
+        const existing = yield* store.getMember(upsert.threadId);
+        const stored =
+          existing !== null &&
+          existing.rootThreadId === upsert.rootThreadId &&
+          existing.parentThreadId === upsert.parentThreadId &&
+          existing.depth >= upsert.depth &&
+          (existing.taskId !== null || upsert.taskId === null) &&
+          (existing.childRunId !== null || upsert.childRunId === null)
+            ? existing
+            : yield* store.upsertMember(toMemberUpsert(upsert, "fallback"));
         const role =
-          stored?.roleSlug ??
+          stored.roleSlug ??
           (upsert.kind === "subagent" ? yield* adoptReservedRole(upsert.threadId) : null);
-        setMemberRole(upsert.threadId, role);
+        if (stored.depth !== upsert.depth) {
+          putMember(upsert.threadId, {
+            rootThreadId: stored.rootThreadId,
+            depth: stored.depth,
+            kind: stored.kind,
+            parentThreadId: stored.parentThreadId,
+            roleSlug: role,
+          });
+        } else {
+          setMemberRole(upsert.threadId, role);
+        }
       }
       const found = membershipOf(threadId);
       const row = yield* store.getMember(threadId);
@@ -413,6 +440,7 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
   readonly childRunId: string | null;
   readonly origin: WorkerOrigin | null;
   readonly source: MemberSource;
+  readonly preserveExistingTask?: boolean | undefined;
   readonly defer: (effect: Deferred) => void;
 }) {
   const store = yield* OrchStore;
@@ -431,6 +459,7 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
         origin: input.origin,
       },
       input.source,
+      input.preserveExistingTask === true ? { preserveExistingTask: true } : undefined,
     ),
   );
   const roleSlug =
@@ -537,6 +566,8 @@ const CascadeIntent = Schema.Struct({
   state: Schema.optional(Schema.Literals(["prepared", "active", "settled"])),
   stopCommandId: Schema.optional(Schema.String),
   cancelledRunId: Schema.optional(Schema.String),
+  /** Upper bound for delayed fallback cascades so work started after a resume is never stopped. */
+  cutoffAt: Schema.optional(Schema.String),
 });
 type CascadeIntent = typeof CascadeIntent.Type;
 const decodeIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(CascadeIntent));
@@ -585,6 +616,7 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
         intent.stopCommandId ?? (Option.isSome(prior) ? prior.value.stopCommandId : undefined);
       const cancelledRunId =
         intent.cancelledRunId ?? (Option.isSome(prior) ? prior.value.cancelledRunId : undefined);
+      const cutoffAt = (Option.isSome(prior) ? prior.value.cutoffAt : undefined) ?? intent.cutoffAt;
       const plan =
         priorPlan === undefined
           ? intent.plan
@@ -607,6 +639,7 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
         ...(state === "prepared" ? { state: "prepared" } : {}),
         ...(stopCommandId === undefined ? {} : { stopCommandId }),
         ...(cancelledRunId === undefined ? {} : { cancelledRunId }),
+        ...(cutoffAt === undefined ? {} : { cutoffAt }),
       };
       yield* store.setMeta(key, yield* encodeIntent(next).pipe(Effect.mapError(storeFailure)));
       return next;
@@ -639,7 +672,10 @@ export const activatePreparedCascade = Effect.fn("OrchMembership.activatePrepare
   function* (
     store: OrchStore["Service"],
     key: string,
-    stopped?: { readonly cancelledRunId?: string | null | undefined },
+    stopped?: {
+      readonly cancelledRunId?: string | null | undefined;
+      readonly cutoffAt?: string | undefined;
+    },
   ) {
     return yield* store.transaction(
       Effect.gen(function* () {
@@ -653,7 +689,14 @@ export const activatePreparedCascade = Effect.fn("OrchMembership.activatePrepare
         const current = decoded.value;
         if (current.state === "settled") return true;
         const cancelledRunId = stopped?.cancelledRunId ?? current.cancelledRunId;
-        if (current.state !== "prepared" && cancelledRunId === current.cancelledRunId) return true;
+        const cutoffAt =
+          current.bound === true ? current.cutoffAt : (current.cutoffAt ?? stopped?.cutoffAt);
+        if (
+          current.state !== "prepared" &&
+          cancelledRunId === current.cancelledRunId &&
+          cutoffAt === current.cutoffAt
+        )
+          return true;
         const active: CascadeIntent = {
           ownerThreadId: current.ownerThreadId,
           childThreadId: current.childThreadId,
@@ -663,6 +706,7 @@ export const activatePreparedCascade = Effect.fn("OrchMembership.activatePrepare
           ...(current.bound === true ? { bound: true } : {}),
           ...(current.stopCommandId === undefined ? {} : { stopCommandId: current.stopCommandId }),
           ...(cancelledRunId == null ? {} : { cancelledRunId }),
+          ...(cutoffAt === undefined ? {} : { cutoffAt }),
         };
         yield* store.setMeta(key, yield* encodeIntent(active).pipe(Effect.mapError(storeFailure)));
         return true;
@@ -691,9 +735,11 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
       const current = decoded.value;
       if (current.state === "settled") return 0;
       const sweepPending = clearSweep ? false : current.sweepPending === true;
-      // A bound record stays as a settled marker, so a late task event never starts a second cascade.
+      // A bound or cutoff-scoped record stays as a settled marker, so a late event or slow drain never starts a wider cascade.
       const retire = Effect.gen(function* () {
-        if (current.bound !== true) return yield* store.deleteMeta(key);
+        if (current.bound !== true && current.cutoffAt === undefined) {
+          return yield* store.deleteMeta(key);
+        }
         const settled: CascadeIntent = {
           ownerThreadId: current.ownerThreadId,
           childThreadId: current.childThreadId,
@@ -702,6 +748,7 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
           ...(current.cancelledRunId === undefined
             ? {}
             : { cancelledRunId: current.cancelledRunId }),
+          ...(current.cutoffAt === undefined ? {} : { cutoffAt: current.cutoffAt }),
         };
         yield* store.setMeta(key, yield* encodeIntent(settled).pipe(Effect.mapError(storeFailure)));
       });
@@ -735,6 +782,7 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
         ...(current.state === "prepared" ? { state: "prepared" } : {}),
         ...(current.stopCommandId === undefined ? {} : { stopCommandId: current.stopCommandId }),
         ...(current.cancelledRunId === undefined ? {} : { cancelledRunId: current.cancelledRunId }),
+        ...(current.cutoffAt === undefined ? {} : { cutoffAt: current.cutoffAt }),
       };
       yield* store.setMeta(key, yield* encodeIntent(updated).pipe(Effect.mapError(storeFailure)));
       return remaining.length + (sweepPending ? 1 : 0);
@@ -758,14 +806,52 @@ export const runCascade = Effect.fn("OrchMembership.runCascade")(
     const decoded = yield* decodeIntent(raw).pipe(Effect.option);
     const intent = Option.isSome(decoded) ? decoded.value : fallback;
     if (intent.state === "settled") return true;
-    const recordPlan = (plan: PersistedCascadePlan) =>
-      recordCascadeIntent(store, {
-        ownerThreadId: intent.ownerThreadId,
-        childThreadId: intent.childThreadId,
-        taskId: intent.taskId,
-        plan,
-        ...(intent.bound === true ? { bound: true } : {}),
-      }).pipe(Effect.map((recorded) => recorded.intent.plan ?? plan));
+    const recordCutoff = (cutoffAt: string | undefined) =>
+      store.transaction(
+        Effect.gen(function* () {
+          const currentRaw = yield* store.getMeta(key);
+          if (currentRaw === null) return { active: false as const };
+          const currentDecoded = yield* decodeIntent(currentRaw).pipe(Effect.option);
+          if (Option.isNone(currentDecoded)) return { active: false as const };
+          const current = currentDecoded.value;
+          if (current.state === "settled") return { active: false as const };
+          if (current.bound === true) {
+            return { active: true as const, cutoffAt: current.cutoffAt ?? cutoffAt };
+          }
+          if (current.cutoffAt !== undefined) {
+            return { active: true as const, cutoffAt: current.cutoffAt };
+          }
+          if (cutoffAt === undefined) return { active: true as const, cutoffAt: undefined };
+          const updated: CascadeIntent = { ...current, cutoffAt };
+          yield* store.setMeta(
+            key,
+            yield* encodeIntent(updated).pipe(Effect.mapError(storeFailure)),
+          );
+          return { active: true as const, cutoffAt };
+        }),
+      );
+    const recordPlan = (plan: PersistedCascadePlan, cutoffAt?: string) => {
+      const persistedCutoff = intent.cutoffAt ?? cutoffAt;
+      return store.transaction(
+        Effect.gen(function* () {
+          const currentRaw = yield* store.getMeta(key);
+          if (currentRaw === null) return null;
+          const currentDecoded = yield* decodeIntent(currentRaw).pipe(Effect.option);
+          if (Option.isNone(currentDecoded) || currentDecoded.value.state === "settled") {
+            return null;
+          }
+          const recorded = yield* recordCascadeIntent(store, {
+            ownerThreadId: intent.ownerThreadId,
+            childThreadId: intent.childThreadId,
+            taskId: intent.taskId,
+            plan,
+            ...(intent.bound === true ? { bound: true } : {}),
+            ...(persistedCutoff === undefined ? {} : { cutoffAt: persistedCutoff }),
+          });
+          return recorded.intent.plan ?? plan;
+        }),
+      );
+    };
     const acknowledge = (
       resolvedKeys: ReadonlySet<string>,
       deleteIfEmpty: boolean,
@@ -780,8 +866,10 @@ export const runCascade = Effect.fn("OrchMembership.runCascade")(
       persisted: intent.plan,
       sweepPending: intent.sweepPending,
       bound: intent.bound,
+      cutoffAt: intent.cutoffAt,
       activate: () => activatePreparedCascade(store, key),
       discard: () => discardPreparedCascade(store, key),
+      recordCutoff,
       recordPlan,
       acknowledge,
     });
@@ -856,10 +944,15 @@ const ACTIVITY_EVENTS: ReadonlySet<string> = new Set([
   "run.updated",
 ]);
 
+const LIVE_WORK_EVENTS: ReadonlySet<string> = new Set([
+  "provider-thread.updated",
+  "run.background-work-cancelled",
+  "thread.pull-request-link-updated",
+]);
+
 const TREE_EVENTS: ReadonlySet<string> = new Set([
   "run.created",
   "run.updated",
-  "provider-turn.updated",
   "node.updated",
   "runtime-request.updated",
   "provider-thread.updated",
@@ -879,7 +972,7 @@ const TREE_ITEMS: ReadonlySet<string> = new Set([
   "dynamic_tool",
   "subagent",
 ]);
-// Card facts and native progress change on these; assistant streaming never pings.
+// Card facts and native progress change on these; assistant streaming never pings, and token ticks ride the burn publish.
 const changesTreeNode = (event: OrchestrationV2DomainEvent): boolean =>
   TREE_EVENTS.has(event.type) ||
   (event.type === "turn-item.updated" && TREE_ITEMS.has(event.payload.type)) ||
@@ -950,6 +1043,15 @@ const STEER_EVENTS: ReadonlySet<string> = new Set([
 const startedMs = (task: { readonly startedAt?: unknown }): number | null =>
   DateTime.isDateTime(task.startedAt) ? DateTime.toEpochMillis(task.startedAt) : null;
 
+const completedAtIso = (task: { readonly completedAt?: unknown }): string | null => {
+  if (DateTime.isDateTime(task.completedAt)) return DateTime.formatIso(task.completedAt);
+  if (typeof task.completedAt === "string") {
+    const parsed = DateTime.make(task.completedAt);
+    return Option.isSome(parsed) ? DateTime.formatIso(parsed.value) : null;
+  }
+  return null;
+};
+
 /** A live task outranks a settled one, then the later start wins; a tie goes to `next`. */
 const laterTask = (
   next: { readonly status: string; readonly startedAt?: unknown },
@@ -962,15 +1064,16 @@ const laterTask = (
   return nextMs === null || heldMs === null || nextMs >= heldMs;
 };
 
-/** Whether `task` is a later round than `currentTaskId`; a live current task is never replaced. */
-const isNewerTask = Effect.fn("OrchMembership.isNewerTask")(function* (
-  task: OrchestrationV2Subagent,
-  currentTaskId: string | null,
+/** The parent's subagent records under `filter`; a parent gone from the projection reads as none. */
+const readParentSubagents = Effect.fn("OrchMembership.readParentSubagents")(function* (
+  parentThreadId: ThreadId,
+  filter: NonNullable<
+    Parameters<ThreadManagementService.ThreadManagementService["Service"]["getThreadRecords"]>[2]
+  >,
 ) {
-  if (currentTaskId === null) return true;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const records = yield* threads
-    .getThreadRecords(task.threadId, ["subagents"], { subagentIds: [NodeId.make(currentTaskId)] })
+    .getThreadRecords(parentThreadId, ["subagents"], filter)
     .pipe(
       Effect.catch((error: unknown) =>
         typeof error === "object" &&
@@ -984,13 +1087,128 @@ const isNewerTask = Effect.fn("OrchMembership.isNewerTask")(function* (
           : Effect.fail(storeFailure(error)),
       ),
     );
-  const current = records?.subagents.find((candidate) => candidate.id === currentTaskId);
+  return records?.subagents ?? [];
+});
+
+/** The round that owns `task`'s child once `task` settles; `task` itself stands in for its projection row. */
+const latestRoundOf = Effect.fn("OrchMembership.latestRoundOf")(function* (
+  task: OrchestrationV2Subagent,
+  childThreadId: ThreadId,
+) {
+  const subagents = yield* readParentSubagents(task.threadId, {
+    subagentChildThreadIds: [childThreadId],
+  });
+  let latest: OrchestrationV2Subagent | undefined;
+  let sawTask = false;
+  for (const candidate of subagents) {
+    if (candidate.origin !== "app_owned" || candidate.childThreadId !== childThreadId) continue;
+    const round =
+      candidate.id === task.id
+        ? { ...task, completedAt: task.completedAt ?? candidate.completedAt }
+        : candidate;
+    sawTask ||= candidate.id === task.id;
+    if (latest === undefined || laterTask(round, latest)) latest = round;
+  }
+  if (!sawTask && (latest === undefined || laterTask(task, latest))) latest = task;
+  return latest;
+});
+
+/** Whether `task` is a later round than `currentTaskId`; a live current task is never replaced. */
+const isNewerTask = Effect.fn("OrchMembership.isNewerTask")(function* (
+  task: OrchestrationV2Subagent,
+  currentTaskId: string | null,
+) {
+  if (currentTaskId === null) return true;
+  const subagents = yield* readParentSubagents(task.threadId, {
+    subagentIds: [NodeId.make(currentTaskId)],
+  });
+  const current = subagents.find((candidate) => candidate.id === currentTaskId);
   if (current === undefined) return true;
   if (!TERMINAL.has(current.status)) return false;
   const next = startedMs(task);
   const previous = startedMs(current);
   return next === null || previous === null || next > previous;
 });
+
+/** Idempotent terminal side effects for a winning subagent round, shared by follower and boot scan. */
+const applyTerminalRoundEffects = Effect.fn("OrchMembership.applyTerminalRoundEffects")(
+  function* (input: {
+    readonly store: OrchStore["Service"];
+    readonly childThreadId: ThreadId;
+    readonly member: MemberRow | null;
+    readonly effective: OrchestrationV2Subagent;
+    readonly hasOwner: boolean;
+    readonly at: string;
+    readonly defer: (effect: Deferred) => void;
+  }) {
+    const { store, childThreadId, member, effective, hasOwner, at, defer } = input;
+    const effectiveCancelled = effective.status === "cancelled" || effective.cancelledRunId != null;
+    const existingCascade =
+      effectiveCancelled && hasOwner
+        ? yield* readCascade(store, childThreadId, effective.id)
+        : undefined;
+    const stopReceiptCutoff =
+      existingCascade?.bound !== true &&
+      existingCascade?.cutoffAt === undefined &&
+      existingCascade?.stopCommandId !== undefined
+        ? yield* lookupAcceptedStopCutoff(existingCascade.stopCommandId, childThreadId)
+        : undefined;
+    const cutoffAt =
+      existingCascade?.cutoffAt ?? stopReceiptCutoff ?? completedAtIso(effective) ?? undefined;
+    // A bound Stop snapshot (active or already settled) owns the questions from Stop time.
+    const snapshotOwned = existingCascade?.bound === true || existingCascade?.state === "settled";
+    if (!snapshotOwned) {
+      // A blocking question outlives its asker's turn; only a cancel closes it with the task.
+      yield* store.questions.cancelAsked(
+        [childThreadId],
+        effective.status === "cancelled" ? "asker cancelled" : "asker settled",
+        effective.status === "cancelled" ? "all" : "non_blocking",
+        cutoffAt,
+      );
+    }
+    if (effective.status === "failed" && member !== null) {
+      yield* enqueueFailoverNote(member, effective.id, at);
+    }
+    if (effectiveCancelled && hasOwner) {
+      const settledHere =
+        existingCascade?.state === "settled" &&
+        (existingCascade.cancelledRunId === undefined ||
+          effective.cancelledRunId == null ||
+          existingCascade.cancelledRunId === effective.cancelledRunId);
+      if (!settledHere) {
+        const plain = {
+          ownerThreadId: effective.threadId,
+          childThreadId,
+          taskId: effective.id,
+          ...(cutoffAt === undefined ? {} : { cutoffAt }),
+        };
+        if (existingCascade === undefined || existingCascade.state === "settled") {
+          const recorded = yield* recordCascadeIntent(store, plain);
+          defer(runCascade(recorded.key, recorded.intent));
+        } else {
+          // Persist cutoff on existing unbound Stop journals so delayed rescans stay bounded.
+          const key = cascadeKey(plain);
+          const updatedCutoff =
+            existingCascade.bound === true
+              ? existingCascade.cutoffAt
+              : (existingCascade.cutoffAt ?? cutoffAt);
+          yield* activatePreparedCascade(store, key, {
+            cancelledRunId: effective.cancelledRunId,
+            ...(updatedCutoff === undefined ? {} : { cutoffAt: updatedCutoff }),
+          });
+          defer(
+            runCascade(
+              key,
+              updatedCutoff === undefined
+                ? existingCascade
+                : { ...existingCascade, cutoffAt: updatedCutoff },
+            ),
+          );
+        }
+      }
+    }
+  },
+);
 
 const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   stored: OrchestrationV2StoredEvent,
@@ -1000,6 +1218,10 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   const event = stored.event;
   // Every card fact changes through an event for its thread.
   noteTreeEvent(event);
+  noteBurnEvent(event, cachedMembership(event.threadId)?.rootThreadId);
+  if (LIVE_WORK_EVENTS.has(event.type) && cachedMembership(event.threadId) !== undefined) {
+    noteLiveWorkDirty(event.threadId);
+  }
   const at = DateTime.formatIso(event.occurredAt);
   const publish = (message: Parameters<typeof Bus.publish>[0]) =>
     defer(Effect.sync(() => Bus.publish(message)));
@@ -1029,6 +1251,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         childRunId: null,
         origin: null,
         source: "follower",
+        preserveExistingTask: true,
         defer,
       });
       yield* bindReservationFor({
@@ -1084,6 +1307,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   }
   if (event.type === "subagent.updated") {
     const task = event.payload;
+    if (task.origin === "provider_native") yield* forbidNativeSubagent(task, defer);
     if (task.origin !== "app_owned") return false;
     const owner = membershipOf(task.threadId);
     const terminal = TERMINAL.has(task.status);
@@ -1132,56 +1356,81 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         child?.taskId != null &&
         child.taskId !== task.id &&
         !(yield* isNewerTask(task, child.taskId));
-      if (task.status === "failed" && child !== null && !superseded) {
-        yield* enqueueFailoverNote(child, task.id, at);
+      const managedChild =
+        child !== null &&
+        task.childThreadId !== null &&
+        !superseded &&
+        child.kind === "subagent" &&
+        child.deletedAt === null &&
+        child.parentThreadId === task.threadId;
+      const latest = managedChild ? yield* latestRoundOf(task, task.childThreadId!) : undefined;
+      // A settled round hands the child to the winning sibling (or advances to itself if newer).
+      const effective = latest ?? task;
+      const effectiveTerminal = TERMINAL.has(effective.status);
+      let settledEffective = !superseded && effectiveTerminal;
+      let releaseChildHolds = task.childThreadId !== null && settledEffective;
+      const advancing = managedChild && child.taskId !== effective.id;
+      if (advancing) {
+        const updated = yield* store.upsertMember({
+          threadId: child.threadId,
+          rootThreadId: child.rootThreadId,
+          parentThreadId: child.parentThreadId,
+          depth: child.depth,
+          kind: child.kind,
+          taskId: effective.id,
+          roleSlug: child.roleSlug,
+          roleSource: child.roleSource,
+          routeJson: child.routeJson,
+          reviewSubject: child.reviewSubject,
+          source: "follower",
+          expectedTaskId: child.taskId,
+        });
+        if (updated.taskId === effective.id) {
+          publish({ type: "members", rootThreadId, threadIds: [child.threadId] });
+        } else {
+          settledEffective = false;
+          releaseChildHolds = false;
+        }
       }
-      if (task.childThreadId !== null && !superseded) {
-        yield* store.markEnded(task.childThreadId, at);
-        // A blocking question outlives its asker's turn; only a cancel closes it with the task.
-        yield* store.questions.cancelAsked(
-          [task.childThreadId],
-          task.status === "cancelled" ? "asker cancelled" : "asker settled",
-          task.status === "cancelled" ? "all" : "non_blocking",
+      const effectiveCompletedAt = completedAtIso(effective);
+      if (settledEffective && task.childThreadId !== null) {
+        const endedAt = effectiveCompletedAt ?? at;
+        const expectedTaskId = managedChild ? effective.id : child?.taskId;
+        const ended = yield* store.markEnded(
+          task.childThreadId,
+          endedAt,
+          child === null ? undefined : { expectedTaskId },
         );
-        yield* notePlanThreadEnded(store, rootThreadId, publish);
+        const lostRace =
+          !ended &&
+          child !== null &&
+          (advancing || (yield* store.getMember(task.childThreadId))?.taskId !== expectedTaskId);
+        if (lostRace) {
+          settledEffective = false;
+          releaseChildHolds = false;
+        } else {
+          yield* applyTerminalRoundEffects({
+            store,
+            childThreadId: task.childThreadId,
+            member: child,
+            effective,
+            hasOwner: owner !== undefined,
+            at,
+            defer,
+          });
+          yield* notePlanThreadEnded(store, rootThreadId, publish);
+        }
       }
       if (owner !== undefined) defer(Effect.sync(() => requestBubble(task.threadId)));
       yield* store.releaseByChild(
         {
           taskId: task.id,
-          ...(task.childThreadId === null || superseded ? {} : { threadId: task.childThreadId }),
+          ...(task.childThreadId === null || !releaseChildHolds
+            ? {}
+            : { threadId: task.childThreadId }),
         },
         "terminal",
       );
-      if (
-        (task.status === "cancelled" || task.cancelledRunId != null) &&
-        task.childThreadId !== null &&
-        owner !== undefined &&
-        !superseded
-      ) {
-        const existing = yield* readCascade(store, task.childThreadId, task.id);
-        const settledHere =
-          existing?.state === "settled" &&
-          (existing.cancelledRunId === undefined ||
-            task.cancelledRunId == null ||
-            existing.cancelledRunId === task.cancelledRunId);
-        if (!settledHere) {
-          const plain = {
-            ownerThreadId: task.threadId,
-            childThreadId: task.childThreadId,
-            taskId: task.id,
-          };
-          if (existing === undefined || existing.state === "settled") {
-            const recorded = yield* recordCascadeIntent(store, plain);
-            defer(runCascade(recorded.key, recorded.intent));
-          } else {
-            // A fork cancel already journaled this Stop; its snapshot is the plan, never a rescan.
-            const key = cascadeKey(plain);
-            yield* activatePreparedCascade(store, key, task);
-            defer(runCascade(key, existing));
-          }
-        }
-      }
     }
     publish({ type: "summary", rootThreadId });
     publish({ type: "ops", rootThreadId, sections: ["tree", "summary"] });
@@ -1200,9 +1449,6 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   }
   if (changesTreeNode(event)) {
     const member = cachedMembership(event.threadId);
-    if (event.type === "provider-turn.updated") {
-      invalidateThreadBurn(event.threadId, member?.rootThreadId);
-    }
     if (member !== undefined) pingTree(member.rootThreadId, event.type === "run.updated");
     return false;
   }
@@ -1333,7 +1579,15 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
       if (shell === null || shell.deletedAt !== null) continue;
       const facts = shellFacts(shell);
       if (facts.relationship !== "subagent") continue;
-      yield* store.upsertMember(
+      const latest = latestOf.get(child);
+      const existing = yield* store.getMember(child);
+      const canAdvance =
+        latest !== undefined &&
+        (existing === null ||
+          existing.taskId === null ||
+          existing.taskId === latest.id ||
+          (yield* isNewerTask(latest, existing.taskId)));
+      const updated = yield* store.upsertMember(
         toMemberUpsert(
           {
             threadId: child,
@@ -1341,15 +1595,43 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
             parentThreadId: next.id,
             depth: next.depth + 1,
             kind: "subagent",
-            taskId: latestOf.get(child)?.id ?? facts.nodeId,
+            taskId: latest?.id ?? facts.nodeId,
             childRunId: null,
             origin: null,
           },
           source,
+          canAdvance
+            ? { expectedTaskId: existing?.taskId ?? null }
+            : { preserveExistingTask: true },
         ),
       );
-      if (TERMINAL.has(latestOf.get(child)?.status ?? "") && (yield* store.markEnded(child, at))) {
-        endedAny = true;
+      if (latest !== undefined && TERMINAL.has(latest.status)) {
+        const deferred: Array<Deferred> = [];
+        const flipped = yield* store.transaction(
+          Effect.gen(function* () {
+            const marked = yield* store.markEnded(child, completedAtIso(latest) ?? at, {
+              expectedTaskId: latest.id,
+            });
+            if (!marked) return false;
+            yield* applyTerminalRoundEffects({
+              store,
+              childThreadId: child,
+              member: updated,
+              effective: latest,
+              hasOwner: true,
+              at,
+              defer: (effect) => void deferred.push(effect),
+            });
+            return true;
+          }).pipe(
+            Effect.provideService(OrchStore, store),
+            Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+          ),
+        );
+        if (flipped) {
+          endedAny = true;
+          for (const effect of deferred) yield* effect;
+        }
       }
       queue.push({ id: child, depth: next.depth + 1 });
     }
@@ -1568,6 +1850,8 @@ export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequenc
   for (;;) {
     const ended = yield* Effect.gen(function* () {
       resetTreeCache();
+      resetBurnCache();
+      resetNativeSubagentGuard();
       const cursor = yield* persistedCursor;
       seen = Math.max(seen, cursor);
       flushed = cursor;

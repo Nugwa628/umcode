@@ -43,15 +43,6 @@ const policy = (
     nativeTodos: kind === "worker",
   });
 
-const reviewer = makeAgentPolicy({
-  kind: "worker",
-  depth: 1,
-  maxDepth: 3,
-  scriptsForLeads: true,
-  nativeTodos: true,
-  planReviewer: true,
-});
-
 const root = policy("root");
 const lead1 = policy("lead");
 const leadN = policy("lead", { depth: 2 });
@@ -65,7 +56,7 @@ const EXPECTED: Readonly<Record<string, readonly [boolean, boolean, boolean, boo
   t3_orch_roles: [true, true, true, false],
   delegate_task: [true, true, true, false],
   orchestrator_capabilities: [true, true, true, false],
-  t3_orch_plan: [true, true, true, false],
+  t3_orch_plan: [true, true, true, true],
   task_cancel: [true, true, true, false],
   task_status: [true, true, true, false],
   t3_workflow_stop: [true, true, true, false],
@@ -216,22 +207,9 @@ it.effect("resolves to null without a service and to the service's policy with o
   }),
 );
 
-it("lets only a plan-reviewer worker reach t3_orch_plan among the worker tools", () => {
-  expect(AgentToolPolicy.allows("t3_orch_plan", reviewer)).toBe(true);
-  expect(AgentToolPolicy.allows("t3_orch_plan", worker1)).toBe(false);
-  expect(AgentToolPolicy.allows("t3_orch_plan", worker3)).toBe(false);
-  expect(AgentToolPolicy.allows("t3_orch_plan", scriptWorker)).toBe(false);
-  expect(AgentToolPolicy.allows("t3_orch_plan", null)).toBe(true);
-  for (const name of [
-    "t3_orch_delegate",
-    "t3_orch_send",
-    "t3_orch_tree",
-    "t3_orch_question",
-    "t3_thread_send",
-  ]) {
-    expect(AgentToolPolicy.allows(name, reviewer), name).toBe(false);
+it("gives every tree member t3_orch_plan", () => {
+  for (const member of [root, lead1, leadN, worker1, worker3, scriptWorker]) {
+    expect(AgentToolPolicy.allows("t3_orch_plan", member), member.key).toBe(true);
   }
-  expect(AgentToolPolicy.allows("t3_orch_ask_parent", reviewer)).toBe(true);
-  expect(reviewer.key).toMatch(/:r1$/);
-  expect(reviewer.key).not.toBe(worker1.key);
+  expect(AgentToolPolicy.allows("t3_orch_plan", null)).toBe(true);
 });

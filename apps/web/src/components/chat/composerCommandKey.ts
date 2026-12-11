@@ -1,6 +1,7 @@
 import type { ChatComposerProps } from "./ChatComposer";
 import { type ComposerCommandItem } from "./ComposerCommandMenu";
 import {
+  type ApprovalRedirect,
   type ComposerDispatchMode,
   resolveComposerDispatchMode,
 } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -41,6 +42,8 @@ export function composerCommandKeyHandler(input: {
   readonly routeKind: ChatComposerProps["routeKind"];
   readonly phase: ChatComposerProps["phase"];
   readonly canSteer: boolean;
+  readonly canRestart?: boolean;
+  readonly approvalRedirect?: ApprovalRedirect | null;
   readonly followUpBehavior: ChatComposerProps["settings"]["followUpBehavior"];
   readonly isSoftwareKeyboardOpen: boolean;
   readonly isLiteralPendingAnswer: boolean;
@@ -85,7 +88,7 @@ export function composerCommandKeyHandler(input: {
   readonly submitComposer: (
     event: undefined,
     dispatchMode: ComposerDispatchMode,
-    submissionIntent: ComposerSubmissionIntent,
+    submissionIntent: ComposerSubmissionIntent | undefined,
   ) => void;
   /** Predicted next prompt that Tab fills into an empty composer; Escape dismisses it. */
   readonly promptSuggestion: string | null;
@@ -99,6 +102,8 @@ export function composerCommandKeyHandler(input: {
     routeKind,
     phase,
     canSteer,
+    canRestart,
+    approvalRedirect,
     followUpBehavior,
     isSoftwareKeyboardOpen,
     isLiteralPendingAnswer,
@@ -301,10 +306,12 @@ export function composerCommandKeyHandler(input: {
         resolveComposerDispatchMode({
           running: phase === "running" || phase === "connecting",
           alternateModifier: submissionIntent === "alternate",
+          interrupt: submissionIntent === "interrupt" && canRestart === true,
+          approvalRedirect: approvalRedirect != null,
           activeTurnDefault: followUpBehavior,
           canSteer,
         }),
-        submissionIntent,
+        submissionIntent === "interrupt" ? undefined : submissionIntent,
       );
       return true;
     }

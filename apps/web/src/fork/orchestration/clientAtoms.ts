@@ -5,31 +5,23 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import * as PrimaryEnvironmentHttpLayer from "../../environments/primary/httpLayer";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import { primaryEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
 import {
   archivePlanAt,
   setPlanReviewAt,
-  BURN_SECTIONS,
   deleteCooldownAt,
   deleteRoleAt,
-  DOCK_SECTIONS,
   fetchMemberAt,
   fetchQuestionDetailAt,
   fetchRoleGuidelinesPreviewAt,
   type Mutated,
   type ModeMutation,
-  modesStreamAt,
-  opsStreamAt,
   type PlanMutation,
-  type PlanState,
-  planStreamAt,
-  type QuestionsState,
-  questionsStreamAt,
   postAgentCancelAt,
   postFlagDismissAt,
   postMemberResumeAt,
@@ -49,12 +41,20 @@ import {
   saveRebased,
   UNSUPPORTED_STATE,
   type ModesState,
-  type OpsState,
 } from "./client";
 import { frontsAtomFamily } from "../fronts/clientAtoms";
+import {
+  opsStoreFor,
+  orderTodosForViewer,
+  rootOf,
+  type OpsStore,
+  type OpsStoreState,
+  type RootOpsState,
+} from "./opsStore";
 import type { FrontItem } from "../fronts/wire";
 import type {
   ArchivePlanRequest,
+  PlanView,
   ReopenDecisionRequest,
   ResolveDecisionRequest,
   ResolveDecisionsBatchRequest,
@@ -62,6 +62,7 @@ import type {
 } from "./planWire";
 import type {
   CooldownRequest,
+  CooldownView,
   FlagKind,
   ModeRequest,
   OpsSection,
@@ -69,9 +70,11 @@ import type {
   RoleGuidelinesSaveRequest,
   RoleGuidelinesSaveResponse,
   RoleSaveRequest,
+  QuestionView,
   RoleView,
   RootEntry,
   TodoActionRequest,
+  TodoItem,
 } from "./wire";
 import { applyRoleEdit, type ChainScope, type RoleEdit } from "./roles/rolesLogic";
 
@@ -82,26 +85,49 @@ const orchestrationRuntime = Atom.runtime(PrimaryEnvironmentHttpLayer.layer);
 const threadUrl = (threadId: string, suffix: string) =>
   resolvePrimaryEnvironmentHttpUrl(`${API}/threads/${encodeURIComponent(threadId)}/${suffix}`);
 
-const modesStreamAtom = orchestrationRuntime
-  .atom(
-    Effect.try({
-      try: () => ({
-        snapshot: resolvePrimaryEnvironmentHttpUrl(`${API}/modes`),
-        events: resolvePrimaryEnvironmentHttpUrl(`${API}/modes/events`),
+// An atom over the environment's ops store: it holds its interest while mounted and re-reads on each store commit.
+const storeAtom = <A>(
+  environmentId: EnvironmentId,
+  register: (store: OpsStore) => () => void,
+  select: (state: OpsStoreState) => A,
+) =>
+  Atom.make((get): A => {
+    const store = opsStoreFor(environmentId);
+    get.addFinalizer(register(store));
+    let current = select(store.getState());
+    get.addFinalizer(
+      store.subscribe(() => {
+        const next = select(store.getState());
+        if (next === current) return;
+        current = next;
+        get.setSelf(next);
       }),
-      catch: () => "primary environment off" as const,
-    }).pipe(
-      Effect.map(modesStreamAt),
-      Effect.orElseSucceed(() => Stream.make(UNSUPPORTED_STATE)),
-      Stream.unwrap,
-    ),
-  )
-  .pipe(Atom.keepAlive, Atom.withLabel("fork-orchestration:modes-stream"));
+    );
+    return current;
+  });
+
+const modesStoreAtomFamily = Atom.family((environmentId: EnvironmentId) =>
+  storeAtom(
+    environmentId,
+    (store) => store.acquireModes(),
+    (state): ModesState | null =>
+      state.modes?.ready ?? (state.connection === "unsupported" ? UNSUPPORTED_STATE : null),
+  ).pipe(Atom.withLabel(`fork-orchestration:modes-store:${environmentId}`)),
+);
 
 /** The primary environment's modes, or null until the first snapshot. Read it with `appAtomRegistry.get` outside React. */
-export const modesAtom = Atom.make((get): ModesState | null =>
-  Option.getOrNull(AsyncResult.value(get(modesStreamAtom))),
-).pipe(Atom.keepAlive, Atom.withLabel("fork-orchestration:modes"));
+export const modesAtom = Atom.make((get): ModesState | null => {
+  const environmentId = get(primaryEnvironmentIdAtom);
+  return environmentId === null ? UNSUPPORTED_STATE : get(modesStoreAtomFamily(environmentId));
+}).pipe(Atom.keepAlive, Atom.withLabel("fork-orchestration:modes"));
+
+const NO_COOLDOWNS: ReadonlyArray<CooldownView> = [];
+
+/** The snapshot's live cooldowns across providers; `readyModes` keeps the array identity while they are unchanged. */
+export const cooldownsAtom = Atom.make((get): ReadonlyArray<CooldownView> => {
+  const state = get(modesAtom);
+  return state?._tag === "Ready" ? state.cooldowns : NO_COOLDOWNS;
+}).pipe(Atom.keepAlive, Atom.withLabel("fork-orchestration:cooldowns"));
 
 /** One root's entry; `readyModes` keeps an unchanged entry's identity, so only a changed root re-renders. */
 export const rootEntryAtomFamily = Atom.family((threadId: string) =>
@@ -151,9 +177,8 @@ export interface MemberRole {
 
 const NOT_FOUND_URL = "primary environment off" as const;
 
-const UNSUPPORTED_OPS: OpsState = { _tag: "Unsupported" };
-const UNSUPPORTED_PLAN: PlanState = { _tag: "Unsupported" };
-const UNSUPPORTED_QUESTIONS: QuestionsState = { _tag: "Unsupported" };
+const UNSUPPORTED = { _tag: "Unsupported" } as const;
+const NOT_FOUND = { _tag: "NotFound" } as const;
 
 const memberFetchAtomFamily = Atom.family((stamp: string) => {
   const [threadId = ""] = stamp.split("|");
@@ -178,87 +203,199 @@ export const NO_MEMBER_ATOM = Atom.make<MemberRole | undefined>(undefined).pipe(
 // A snapshot answers first; a truncated one asks once per stamp, so a root switched on or a `members` event ends a cached answer.
 export const memberRoleAtomFamily = Atom.family((key: string) => {
   const { threadId } = parseThreadKey(key);
+  let previous: MemberRole | undefined;
+  // Keeps the previous answer when root and role are unchanged, so a summary-only modes update does not re-render the chrome.
+  const keep = (next: MemberRole): MemberRole => {
+    if (
+      previous !== undefined &&
+      previous.rootThreadId === next.rootThreadId &&
+      previous.role === next.role
+    ) {
+      return previous;
+    }
+    previous = next;
+    return next;
+  };
   return Atom.make((get): MemberRole | undefined => {
     const state = get(modesAtom);
     if (state?._tag !== "Ready" || state.roots.has(threadId)) return undefined;
     const hit = state.members.get(threadId);
     if (hit !== undefined) {
-      return {
+      return keep({
         rootThreadId: hit.rootThreadId,
         role: hit.roleSlug === null ? null : (state.roles.get(hit.roleSlug) ?? null),
-      };
+      });
     }
     // A snapshot that lists every member makes a miss final.
     if (!state.truncated) return undefined;
     const stamp = `${threadId}|${state.epoch}|${state.memberEpochs.get(threadId) ?? 0}`;
     const fetched = Option.getOrUndefined(AsyncResult.value(get(memberFetchAtomFamily(stamp))));
     if (fetched?._tag !== "Ok") return undefined;
-    return { rootThreadId: fetched.data.rootThreadId, role: fetched.data.role };
+    return keep({ rootThreadId: fetched.data.rootThreadId, role: fetched.data.role });
   }).pipe(Atom.withLabel(`fork-orchestration:member:${key}`));
 });
 
-const opsAtomFor = (key: string, label: string, sections: ReadonlyArray<OpsSection>) => {
-  const { threadId } = parseThreadKey(key);
-  const stream = Effect.try({
-    try: () => ({
-      snapshot: threadUrl(threadId, "ops"),
-      events: threadUrl(threadId, "ops/events"),
-    }),
-    catch: () => NOT_FOUND_URL,
-  }).pipe(
-    Effect.map((urls) => opsStreamAt(urls, undefined, sections)),
-    Effect.orElseSucceed(() => Stream.make(UNSUPPORTED_OPS)),
-    Stream.unwrap,
-  );
-  return orchestrationRuntime
-    .atom(stream)
-    .pipe(Atom.withLabel(`fork-orchestration:${label}:${key}`));
-};
+const viewerAtomFamily = <A>(
+  label: string,
+  sections: ReadonlyArray<OpsSection>,
+  makeSelect: (viewer: ThreadId) => (state: OpsStoreState) => A,
+) =>
+  Atom.family((key: string) => {
+    const { environmentId, threadId } = parseThreadKey(key);
+    return storeAtom(
+      environmentId,
+      (store) => store.acquire(threadId, sections),
+      makeSelect(threadId),
+    ).pipe(Atom.withLabel(`fork-orchestration:${label}:${key}`));
+  });
 
-/** A thread's ops snapshot with roles, read again on each announced change. The server resolves a member to its root. */
-export const opsAtomFamily = Atom.family((key: string) => opsAtomFor(key, "ops", DOCK_SECTIONS));
+/** One section of the viewer's root; undefined until its snapshot lands. Each atom registers interest in its own section only. */
+const sectionAtomFamily = <A>(
+  label: string,
+  sections: ReadonlyArray<OpsSection>,
+  makePick: (viewer: ThreadId) => (root: RootOpsState) => A | undefined,
+) =>
+  viewerAtomFamily(label, sections, (viewer) => {
+    const pick = makePick(viewer);
+    return (state): A | undefined => {
+      const root = rootOf(state, viewer);
+      return root === undefined ? undefined : pick(root);
+    };
+  });
 
-/** Adds burn, so it is subscribed only while the Burn view is mounted. */
-export const burnOpsAtomFamily = Atom.family((key: string) =>
-  opsAtomFor(key, "ops-burn", BURN_SECTIONS),
+const plain =
+  <A>(read: (root: RootOpsState) => A | undefined) =>
+  () =>
+    read;
+
+export type RootAvailability =
+  | { readonly _tag: "Loading" }
+  | { readonly _tag: "Unsupported" }
+  | { readonly _tag: "NotFound" }
+  | { readonly _tag: "Ready"; readonly rootThreadId: ThreadId };
+
+const LOADING: RootAvailability = { _tag: "Loading" };
+const UNSUPPORTED_AVAILABILITY: RootAvailability = UNSUPPORTED;
+const NOT_FOUND_AVAILABILITY: RootAvailability = NOT_FOUND;
+
+/** Which root a thread belongs to and whether the stream can answer, without asking for any section. */
+export const rootOpsAtom = viewerAtomFamily("root", [], (viewer) => {
+  let ready: { readonly _tag: "Ready"; readonly rootThreadId: ThreadId } | undefined;
+  return (state): RootAvailability => {
+    const bound = state.bound.get(viewer);
+    if (bound === null) return NOT_FOUND_AVAILABILITY;
+    if (bound === undefined) {
+      return state.connection === "unsupported" ? UNSUPPORTED_AVAILABILITY : LOADING;
+    }
+    if (ready?.rootThreadId !== bound) ready = { _tag: "Ready", rootThreadId: bound };
+    return ready;
+  };
+});
+
+export const opsModeAtom = sectionAtomFamily(
+  "ops-mode",
+  ["mode"],
+  plain((root) => root.mode),
+);
+export const opsPromotionAtom = sectionAtomFamily(
+  "ops-promotion",
+  ["mode"],
+  plain((root) => root.promotion),
+);
+export const opsSummaryAtom = sectionAtomFamily(
+  "ops-summary",
+  ["summary"],
+  plain((root) => root.summary),
+);
+export const opsTreeAtom = sectionAtomFamily(
+  "ops-tree",
+  ["tree"],
+  plain((root) => root.tree?.list),
+);
+export const opsRolesAtom = sectionAtomFamily(
+  "ops-roles",
+  ["roles"],
+  plain((root) => root.roles),
+);
+export const burnAtom = sectionAtomFamily(
+  "ops-burn",
+  ["burn"],
+  plain((root) => root.burn),
+);
+export const opsHoldsAtom = sectionAtomFamily(
+  "ops-holds",
+  ["holds"],
+  plain((root) => root.holds?.view),
+);
+export const opsFlagsAtom = sectionAtomFamily(
+  "ops-flags",
+  ["flags"],
+  plain((root) => root.flags),
+);
+export const opsAchatAtom = sectionAtomFamily(
+  "ops-achat",
+  ["achat"],
+  plain((root) => root.achat),
+);
+export const opsUndeliveredAtom = sectionAtomFamily(
+  "ops-undelivered",
+  ["todos"],
+  plain((root) => root.undelivered),
 );
 
-export const planOpsAtomFamily = Atom.family((key: string) => {
-  const { threadId } = parseThreadKey(key);
-  const stream = Effect.try({
-    try: () => ({
-      snapshot: threadUrl(threadId, "ops"),
-      events: threadUrl(threadId, "ops/events"),
-    }),
-    catch: () => NOT_FOUND_URL,
-  }).pipe(
-    Effect.map((urls) => planStreamAt(urls)),
-    Effect.orElseSucceed(() => Stream.make(UNSUPPORTED_PLAN)),
-    Stream.unwrap,
-  );
-  return orchestrationRuntime
-    .atom(stream)
-    .pipe(Atom.withLabel(`fork-orchestration:ops-plan:${key}`));
+/** The root's todos with the viewer's own list first, then the root's, then the rest. */
+export const opsTodosAtom = sectionAtomFamily("ops-todos", ["todos"], (viewer) => {
+  let source: ReadonlyArray<TodoItem> | undefined;
+  let ordered: ReadonlyArray<TodoItem> = [];
+  return (root) => {
+    const list = root.todos?.list;
+    if (list === undefined) return undefined;
+    if (list !== source) {
+      source = list;
+      ordered = orderTodosForViewer(list, viewer, root.rootThreadId);
+    }
+    return ordered;
+  };
 });
 
-/** Questions ride their own read and event frame, so an older server never rejects the dock snapshot. */
-export const questionsOpsAtomFamily = Atom.family((key: string) => {
-  const { threadId } = parseThreadKey(key);
-  const stream = Effect.try({
-    try: () => ({
-      snapshot: threadUrl(threadId, "ops"),
-      events: threadUrl(threadId, "ops/events"),
-    }),
-    catch: () => NOT_FOUND_URL,
-  }).pipe(
-    Effect.map((urls) => questionsStreamAt(urls)),
-    Effect.orElseSucceed(() => Stream.make(UNSUPPORTED_QUESTIONS)),
-    Stream.unwrap,
-  );
-  return orchestrationRuntime
-    .atom(stream)
-    .pipe(Atom.withLabel(`fork-orchestration:ops-questions:${key}`));
-});
+type Held<A> =
+  | { readonly _tag: "Ok"; readonly data: A }
+  | { readonly _tag: "Unsupported" }
+  | { readonly _tag: "NotFound" };
+
+// Plan and questions are read alone, so each answers Ok, Unsupported or NotFound, and null while loading.
+const heldSectionAtomFamily = <A extends object>(
+  label: string,
+  section: OpsSection,
+  read: (root: RootOpsState) => A | undefined,
+) =>
+  viewerAtomFamily(label, [section], (viewer) => {
+    let data: A | undefined;
+    let ok: Held<A> | undefined;
+    return (state): Held<A> | null => {
+      const bound = state.bound.get(viewer);
+      if (bound === null) return NOT_FOUND;
+      const root = bound === undefined ? undefined : state.roots.get(bound);
+      const next = root === undefined ? undefined : read(root);
+      if (next === undefined) return state.connection === "unsupported" ? UNSUPPORTED : null;
+      if (next !== data || ok === undefined) {
+        data = next;
+        ok = { _tag: "Ok", data: next };
+      }
+      return ok;
+    };
+  });
+
+export const planAtom = heldSectionAtomFamily<PlanView>(
+  "ops-plan",
+  "plan",
+  (root) => root.plan?.view,
+);
+export const questionsAtom = heldSectionAtomFamily<ReadonlyArray<QuestionView>>(
+  "ops-questions",
+  "questions",
+  (root) => root.questions,
+);
 
 const decodeKeys = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 

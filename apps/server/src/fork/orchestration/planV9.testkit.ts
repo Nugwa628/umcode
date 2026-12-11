@@ -1,7 +1,19 @@
 import * as Effect from "effect/Effect";
 
 import { ownerSetPlanReview } from "./planReview.ts";
-import { PLAN_MIGRATION, PLAN_NODES_V15_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
+import {
+  PLAN_DECISIONS_V16_MIGRATION,
+  PLAN_MIGRATION,
+  PLAN_NODES_V15_MIGRATION,
+  PLAN_V2_MIGRATION,
+} from "./planStore.ts";
+import {
+  GUIDELINES_V1,
+  GUIDELINES_V18,
+  GUIDELINES_V21,
+  GUIDELINES_V22,
+  GUIDELINES_V23,
+} from "./roles/shippedDefaults.ts";
 import { OrchStore } from "./store.ts";
 
 const V9_TRIGGERS = [
@@ -106,7 +118,84 @@ export const V15_TO_V14_STATEMENTS: ReadonlyArray<string> = [
   "PRAGMA foreign_keys = ON",
 ];
 
+const sqlText = (value: string) => `'${value.replaceAll("'", "''")}'`;
+
+const V16_TN8_TRIGGER =
+  PLAN_DECISIONS_V16_MIGRATION.find((statement) =>
+    statement.startsWith("CREATE TRIGGER fork_orch_plan_nodes_tn8 "),
+  ) ?? "missing fork_orch_plan_nodes_tn8";
+
+const V24_TO_V23_STATEMENTS: ReadonlyArray<string> = [
+  "DROP TABLE IF EXISTS fork_orch_plan_landed_interfaces",
+  "DROP INDEX IF EXISTS fork_orch_plan_findings_active",
+  "DROP INDEX IF EXISTS fork_orch_plan_findings_closed_node",
+  "DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn21",
+  "ALTER TABLE fork_orch_plans DROP COLUMN compacted_count",
+  "PRAGMA user_version = 23",
+];
+
+const V23_TO_V22_STATEMENTS: ReadonlyArray<string> = [
+  ...V24_TO_V23_STATEMENTS,
+  "DROP INDEX fork_orch_reservations_live_resource",
+  "ALTER TABLE fork_orch_reservations DROP COLUMN exclusive_resource",
+  `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V18["fanout-orchestrator"])}, revision = revision - 1
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = 'fanout-orchestrator' AND text = ${sqlText(GUIDELINES_V23["fanout-orchestrator"])}`,
+  "PRAGMA user_version = 22",
+];
+
+/** Spreads `V23_TO_V22_STATEMENTS` first so a fresh latest file lands at v21. */
+export const V22_TO_V21_STATEMENTS: ReadonlyArray<string> = [
+  ...V23_TO_V22_STATEMENTS,
+  ...(["lead", "speccer"] as const).map(
+    (slug) =>
+      `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V21[slug])}, revision = revision - 1
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)} AND text = ${sqlText(GUIDELINES_V22[slug])}`,
+  ),
+  "PRAGMA user_version = 21",
+];
+
+/** Spreads `V22_TO_V21_STATEMENTS` first so a fresh latest file lands at v20. */
+export const V21_TO_V20_STATEMENTS: ReadonlyArray<string> = [
+  ...V22_TO_V21_STATEMENTS,
+  ...(["lead", "speccer"] as const).map(
+    (slug) =>
+      `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V18[slug])}, revision = revision - 1
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)} AND text = ${sqlText(GUIDELINES_V21[slug])}`,
+  ),
+  `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V1.reviewer)}, revision = revision - 1
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = 'reviewer' AND text = ${sqlText(GUIDELINES_V21.reviewer)}`,
+  "PRAGMA user_version = 20",
+];
+
+/** Spreads `V21_TO_V20_STATEMENTS` first so a fresh latest file lands at v18. */
+export const V19_TO_V18_STATEMENTS: ReadonlyArray<string> = [
+  ...V21_TO_V20_STATEMENTS,
+  "DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn18_ins",
+  "DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn18_upd",
+  "DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn8",
+  "DROP INDEX IF EXISTS fork_orch_plan_nodes_running_resource",
+  "ALTER TABLE fork_orch_plan_nodes DROP COLUMN exclusive_resource",
+  V16_TN8_TRIGGER,
+  "PRAGMA user_version = 18",
+];
+
+/** Spreads `V19_TO_V18_STATEMENTS` first so a fresh latest file lands at v17. */
+export const V18_TO_V17_STATEMENTS: ReadonlyArray<string> = [
+  ...V19_TO_V18_STATEMENTS,
+  "ALTER TABLE fork_orch_roles DROP COLUMN owned_by",
+  "UPDATE fork_orch_roles SET label = 'Mechanical Implementer', tint = 'lime', revision = revision - 1 WHERE slug = 'mechanical-implementer' AND kind = 'preset'",
+  "UPDATE fork_orch_roles SET label = 'Fan-out Orchestrator', revision = revision - 1 WHERE slug = 'fanout-orchestrator' AND kind = 'preset'",
+  ...(["lead", "speccer", "fanout-orchestrator"] as const).map(
+    (slug) =>
+      `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V1[slug])}, revision = revision - 1
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)} AND text = ${sqlText(GUIDELINES_V18[slug])}`,
+  ),
+  "PRAGMA user_version = 17",
+];
+
+/** Spreads `V18_TO_V17_STATEMENTS` first so a fresh latest file lands at v16. */
 export const V17_TO_V16_STATEMENTS: ReadonlyArray<string> = [
+  ...V18_TO_V17_STATEMENTS,
   "DELETE FROM fork_orch_role_guidelines WHERE scope_kind = 'global' AND root_thread_id = '' AND slug IN ('fanout-orchestrator', 'mechanical-implementer')",
   "DELETE FROM fork_orch_roles WHERE slug IN ('fanout-orchestrator', 'mechanical-implementer')",
   "ALTER TABLE fork_orch_roles DROP COLUMN batch_completions",

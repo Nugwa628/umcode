@@ -1,3 +1,5 @@
+import * as Equal from "effect/Equal";
+
 import { isActiveTreeNode, isStoppedTreeNode } from "./deckState";
 import { needsOwnerInput } from "./questionsLogic";
 import type { TreeNode } from "./wire";
@@ -16,6 +18,9 @@ export type ForestNode =
       readonly scriptRunId: string;
       readonly children: ReadonlyArray<ForestNode>;
     };
+
+/** Deep value equality over every wire field, so a field added to `TreeNode` is compared without an edit here. */
+export const sameTreeNode = (a: TreeNode, b: TreeNode): boolean => Equal.equals(a, b);
 
 const startedKey = (node: TreeNode) => node.startedAt ?? "9999";
 

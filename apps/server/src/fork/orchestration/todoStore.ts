@@ -482,6 +482,18 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
         ORDER BY created_at, command_id`.pipe(Effect.map((rows) => rows.map(toOutbox))),
     );
 
+  const pendingUnparksForThreads = (
+    threadIds: ReadonlyArray<string>,
+  ): StoreResult<ReadonlyArray<OutboxRow>> =>
+    threadIds.length === 0
+      ? Effect.succeed([])
+      : query(
+          "Could not read unpark notes.",
+          sql<OutboxDb>`SELECT * FROM fork_orch_outbox WHERE kind = 'unpark' AND state = 'pending'
+            AND thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))
+            ORDER BY created_at, command_id`.pipe(Effect.map((rows) => rows.map(toOutbox))),
+        );
+
   const unparkNote = (
     threadId: string,
     todoId: string,
@@ -622,6 +634,7 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
     bump,
     abandonUnpark,
     pendingUnparks,
+    pendingUnparksForThreads,
     unparkNote,
     raiseFlag,
     getFlag,

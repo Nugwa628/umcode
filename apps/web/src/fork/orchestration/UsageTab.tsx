@@ -1,15 +1,13 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@effect/atom-react";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { ScopedThreadRef } from "@t3tools/contracts";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { AsyncResult } from "effect/reactivity";
 import { useState } from "react";
 
 import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";
 import { cn } from "~/lib/utils";
-import { opsAtomFamily } from "./clientAtoms";
+import { opsRolesAtom, rootOpsAtom } from "./clientAtoms";
 import { BurnView } from "./usage/BurnView";
 import { LimitsView } from "./usage/LimitsView";
 import { RolesView } from "./roles/RolesView";
@@ -45,14 +43,12 @@ export function UsageTab({
   readonly root: ScopedThreadRef;
 }) {
   const [view, setView] = useState<UsageView>(readView);
-  const opsAtom = opsAtomFamily(threadKey(shown));
-  const ops = Option.getOrUndefined(AsyncResult.value(useAtomValue(opsAtom)));
-  const refresh = useAtomRefresh(opsAtom);
+  const availability = useAtomValue(rootOpsAtom(threadKey(shown)));
+  const roles = useAtomValue(opsRolesAtom(threadKey(shown)));
   const select = (next: UsageView) => {
     setView(next);
     writeView(next);
   };
-  const roles = ops?._tag === "Ok" ? ops.data.roles : undefined;
   return (
     <div className="flex min-h-0 min-w-0 flex-col gap-3 overflow-x-hidden">
       <div role="group" aria-label="Usage view" className="flex flex-wrap gap-1">
@@ -75,25 +71,18 @@ export function UsageTab({
       </div>
       {view === "burn" ? (
         <BurnView shown={shown} roles={roles?.roles ?? []} />
-      ) : ops === undefined ? (
-        <p className="text-sm text-muted-foreground">Loading…</p>
-      ) : ops._tag !== "Ok" ? (
+      ) : availability._tag === "NotFound" || availability._tag === "Unsupported" ? (
         <p className="text-sm text-muted-foreground">
-          {ops._tag === "NotFound"
+          {availability._tag === "NotFound"
             ? "This thread is not part of an orchestration."
             : "Orchestration is not available on this server."}
         </p>
       ) : roles === undefined ? (
-        <p className="text-sm text-muted-foreground">Roles are not available on this server.</p>
+        <p className="text-sm text-muted-foreground">Loading…</p>
       ) : view === "limits" ? (
-        <LimitsView environmentId={root.environmentId} data={roles} onChanged={refresh} />
+        <LimitsView environmentId={root.environmentId} data={roles} />
       ) : (
-        <RolesView
-          environmentId={root.environmentId}
-          root={root}
-          data={roles}
-          onChanged={refresh}
-        />
+        <RolesView environmentId={root.environmentId} root={root} data={roles} />
       )}
     </div>
   );

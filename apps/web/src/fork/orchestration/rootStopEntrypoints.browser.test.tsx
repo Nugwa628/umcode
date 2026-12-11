@@ -23,7 +23,15 @@ import {
 } from "../../../test/fakeEnvironment";
 import { act, render } from "../../../test/render";
 import { useThreadLifecycle } from "~/components/chat/useThreadLifecycle";
+import * as Stream from "effect/Stream";
+
 import type { ModesState } from "./client";
+import { resetOpsStores } from "./opsStore";
+import {
+  ForkStreamNotBound,
+  provideForkOrchTransport,
+  type ForkOrchTransport,
+} from "./opsTransport";
 import { useOrchestrationRootState, type OrchestrationRootState } from "./clientAtoms";
 
 const control = vi.hoisted(() => ({
@@ -47,17 +55,18 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   trackRpcRequestSent: () => {},
 }));
 
-vi.mock("./client", async (original) => {
-  const [actual, Stream] = await Promise.all([
-    original<typeof import("./client")>(),
-    import("effect/Stream"),
+vi.mock("~/state/primaryEnvironment", async (original) => {
+  const [actual, { Atom }] = await Promise.all([
+    original<typeof import("~/state/primaryEnvironment")>(),
+    import("effect/reactivity"),
   ]);
   return {
     ...actual,
-    modesStreamAt: () =>
-      control.modes === null
-        ? Stream.never
-        : Stream.concat(Stream.make(control.modes as ModesState), Stream.never),
+    primaryEnvironmentIdAtom: Atom.make((get) =>
+      control.primary === undefined
+        ? get(actual.primaryEnvironmentIdAtom)
+        : (control.primary.id as EnvironmentId | null),
+    ),
   };
 });
 
@@ -106,8 +115,37 @@ vi.mock("~/state/use-atom-command", async (original) => {
   };
 });
 
+const modesTransport: ForkOrchTransport = (_environmentId, options) =>
+  Stream.concat(Stream.succeed(undefined), options.resubscribe).pipe(
+    Stream.switchMap(() =>
+      Stream.suspend(() => {
+        const input = options.buildInput();
+        const modes = control.modes as ModesState | null;
+        if (modes === null) return Stream.never;
+        if (modes._tag !== "Ready") return Stream.fail(new ForkStreamNotBound());
+        return Stream.concat(
+          Stream.make([
+            input,
+            {
+              _tag: "modesSnapshot" as const,
+              rev: 1,
+              roots: [...modes.roots.values()],
+              members: [...modes.members.values()],
+              roles: [...modes.roles.values()],
+              cooldowns: modes.cooldowns,
+              truncated: modes.truncated,
+            },
+          ] as const),
+          Stream.never,
+        );
+      }),
+    ),
+  );
+
 function isolate(): Disposable {
+  const restoreTransport = provideForkOrchTransport(modesTransport);
   const reset = () => {
+    resetOpsStores();
     control.modes = null;
     control.primary = undefined;
     control.bareChat = false;
@@ -115,7 +153,12 @@ function isolate(): Disposable {
     appAtomRegistry.reset();
   };
   reset();
-  return { [Symbol.dispose]: reset };
+  return {
+    [Symbol.dispose]: () => {
+      reset();
+      restoreTransport();
+    },
+  };
 }
 
 const ROOT_THREAD = "thread-stop-root";
@@ -137,6 +180,7 @@ const ready = (rootIds: ReadonlyArray<string>): ModesState => ({
   members: new Map(),
   roles: new Map(),
   truncated: false,
+  cooldowns: [],
   epoch: 0,
   memberEpochs: new Map(),
 });
@@ -311,7 +355,6 @@ describe("background-work banner Stop", () => {
       activePendingApproval: null as never,
       activePendingUserInput: null as never,
       gitStatusQuery: { refresh: () => undefined },
-      nowMinute: "",
       composerRef: { current: { focusAtEnd: () => undefined } } as never,
       composerDraftTarget: { kind: "thread", ref } as never,
       sendInFlightRef: { current: false },

@@ -6,6 +6,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
+import { minuteTick } from "@t3tools/client-runtime/clock";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
   scopedThreadKey,
@@ -62,6 +63,7 @@ import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
+import { useUiStateStore } from "../uiStateStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
@@ -390,7 +392,7 @@ describe("sidebar render isolation", () => {
       </SidebarProvider>,
     );
     await expect.element(screen.getByText("Thread 4").first()).toBeInTheDocument();
-    const rowRenders = () => vi.mocked(SortableThreadRow).mock.calls.length;
+    const rowRenders = () => vi.mocked(SortableThreadRow.type).mock.calls.length;
 
     using _timers = fakeTimers();
     const modifier = isMacPlatform(navigator.platform) ? "Meta" : "Control";
@@ -407,7 +409,7 @@ describe("sidebar render isolation", () => {
 
     const jumpLabelsSince = (start: number) =>
       vi
-        .mocked(SortableThreadRow)
+        .mocked(SortableThreadRow.type)
         .mock.calls.slice(start)
         .map(([props]) => props.jumpLabel)
         .filter((label) => label !== null);
@@ -419,6 +421,62 @@ describe("sidebar render isolation", () => {
     await userEvent.keyboard(`{/${modifier}}`);
     expect(rowRenders()).toBeGreaterThan(beforeRelease);
     expect(jumpLabelsSince(beforeRelease)).toEqual([]);
+  });
+
+  it("re-renders no thread rows on a minute tick or an unrelated sidebar update", async () => {
+    using stack = new DisposableStack();
+    const activeProject = project("active");
+    const threads = Array.from({ length: 5 }, (_, index) => threadShell(activeProject.id, index));
+    const routeThreadRef: ScopedThreadRef = {
+      environmentId: activeProject.environmentId,
+      threadId: threads[0]!.id,
+    };
+    // The module is a call-through spy; earlier tests may have pinned a value on it.
+    vi.mocked(useNowMinute).mockReset();
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue(threads);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: routeThreadRef });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: {
+        environmentId: activeProject.environmentId,
+        projectId: activeProject.id,
+      },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef,
+    });
+    stack.defer(() => vi.mocked(useNowMinute).mockReset());
+    // Installed before render so the minute clock arms its timer on the fake one.
+    using _timers = fakeTimers();
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    await expect.element(screen.getByText("Thread 4").first()).toBeInTheDocument();
+    const rowRenders = () => vi.mocked(SortableThreadRow.type).mock.calls.length;
+    const minuteBefore = minuteTick.getSnapshot();
+    const before = rowRenders();
+    expect(before).toBeGreaterThan(0);
+
+    await act(() => vi.advanceTimersByTime(60_000));
+
+    expect(minuteTick.getSnapshot(), "the minute clock did not advance").not.toBe(minuteBefore);
+    expect(rowRenders() - before, "thread rows re-rendered on a minute tick").toBe(0);
+
+    // The sidebar body reads this map, but no row prop derives from it.
+    const sidebarRenders = () => vi.mocked(useServerConfigs).mock.calls.length;
+    const beforeUpdate = { rows: rowRenders(), sidebar: sidebarRenders() };
+    await act(() => useUiStateStore.getState().setProjectExpanded("unlisted-project", false));
+    expect(sidebarRenders(), "the update did not re-render the sidebar").toBeGreaterThan(
+      beforeUpdate.sidebar,
+    );
+    expect(rowRenders() - beforeUpdate.rows, "thread rows re-rendered with the sidebar body").toBe(
+      0,
+    );
   });
 
   it("only re-renders affected thread rows when switching threads", async () => {

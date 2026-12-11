@@ -437,9 +437,10 @@ const closeAskedBy = Effect.fn("OrchQuestions.closeAskedBy")(function* (
   threadIds: ReadonlyArray<string>,
   reason: string,
   scope: "all" | "non_blocking",
+  createdAtMax?: string,
 ) {
   const store = yield* OrchStore;
-  const closed = yield* store.questions.cancelAsked(threadIds, reason, scope);
+  const closed = yield* store.questions.cancelAsked(threadIds, reason, scope, createdAtMax);
   yield* bubbleForClosed(closed.rows);
   return closed.rows;
 });
@@ -476,10 +477,11 @@ export const closeSubtree = Effect.fn("OrchQuestions.closeSubtree")(function* (
   start: string,
   extra: Iterable<string>,
   reason: string,
+  createdAtMax?: string,
 ) {
   const store = yield* OrchStore;
   const sorted = yield* subtreeThreadIds(start, extra);
-  return yield* withThreadLocks(store, sorted, closeAskedBy(sorted, reason, "all"));
+  return yield* withThreadLocks(store, sorted, closeAskedBy(sorted, reason, "all", createdAtMax));
 });
 
 /** What a cancel of `start`'s subtree would close right now, so a later close touches nothing asked afterwards. */

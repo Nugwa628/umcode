@@ -5,7 +5,7 @@ import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 
-import { act, render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
 import { getClientSettings } from "~/hooks/useSettings";
 import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
 import type { Mutated } from "../orchestration/client";
@@ -211,6 +211,36 @@ describe("TimelineView header", () => {
   it("says so when no worker has started", async () => {
     await using _screen = await mount(timeline({ calls: [] }));
     await expect.element(page.getByText("No workers have started yet.")).toBeVisible();
+  });
+});
+
+describe("TimelineView live clock", () => {
+  it("grows a running bar on the shared second tick", async () => {
+    using _timers = fakeTimers({ now: T0 + 5_000 });
+    await using _screen = await mount(liveTimeline());
+    await expect
+      .element(page.getByRole("img", { name: "Read files · model-a · 5.0s, running" }))
+      .toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    await expect
+      .element(page.getByRole("img", { name: "Read files · model-a · 7.0s, running" }))
+      .toBeVisible();
+  });
+
+  it("stops an unfinished bar at the run's end instead of rewinding to mount", async () => {
+    using _timers = fakeTimers({ now: T0 + 5_000 });
+    await using screen = await mount(liveTimeline());
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    await screen.rerender(
+      <TimelineView
+        timeline={{ ...liveTimeline(), endedAt: iso(9_000) }}
+        threadRef={ref}
+        onSteer={async () => steerResponse({})}
+      />,
+    );
+    await expect
+      .element(page.getByRole("img", { name: "Read files · model-a · 9.0s, running" }))
+      .toBeVisible();
   });
 });
 

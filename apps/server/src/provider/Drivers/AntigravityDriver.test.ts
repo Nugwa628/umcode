@@ -1129,4 +1129,78 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         yield* h.assertClosed;
       }),
   );
+
+  it.effect.skipIf(windowsHost)(
+    "re-probes the catalog once when a resumed session finds a saved catalog without thinking levels",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          environment: [{ name: "T3_ACP_ANTIGRAVITY_THOUGHT_LEVEL", value: "1" }],
+          statusCache: (instanceId) =>
+            ({
+              instanceId,
+              driver: ProviderDriverKind.make("antigravity"),
+              status: "ready",
+              enabled: true,
+              installed: true,
+              auth: { status: "authenticated", type: "oauth-personal" },
+              checkedAt: "2026-11-30T00:00:00.000Z",
+              version: "1.5.20",
+              models: [
+                {
+                  slug: "gemini-test-low",
+                  name: "Gemini Test Low",
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+              ],
+              slashCommands: [],
+              skills: [],
+            }) satisfies ServerProvider,
+        });
+        const hasLevels = (snapshot: ServerProvider) =>
+          snapshot.models.some((model) => (model.capabilities?.optionDescriptors?.length ?? 0) > 0);
+        const openResumed = (nativeId: string, suffix: string) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const workspace = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-heal-" });
+              const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                cwd: workspace,
+              });
+              const threadId = ThreadId.make(`thread-antigravity-heal-${suffix}`);
+              const modelSelection = {
+                instanceId: h.instance.instanceId,
+                model: "gemini-test-low",
+              };
+              const session = yield* h.instance.orchestrationAdapter.openSession({
+                threadId,
+                providerSessionId: ProviderSessionId.make(`provider-session-heal-${suffix}`),
+                modelSelection,
+                runtimePolicy,
+                initialNativeThreadId: nativeId,
+              });
+              yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+            }),
+          );
+        const newSessions = h.readRequests.pipe(
+          Effect.map(
+            (requests) => requests.filter((request) => request.method === "session/new").length,
+          ),
+        );
+
+        const healed = yield* Stream.toPull(
+          h.instance.snapshot.streamChanges.pipe(Stream.filter(hasLevels)),
+        );
+        yield* openResumed("native-heal-1", "one");
+        expect(hasLevels((yield* healed)[0]!)).toBe(true);
+        expect(yield* newSessions).toBe(1);
+
+        yield* openResumed("native-heal-2", "two");
+        expect(yield* newSessions).toBe(1);
+        expect(hasLevels(yield* h.instance.snapshot.getSnapshot)).toBe(true);
+        yield* h.assertClosed;
+      }),
+  );
 });

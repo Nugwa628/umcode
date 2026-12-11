@@ -5,11 +5,9 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import * as Sse from "effect/encoding/Sse";
 import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 
 import {
-  FrontsChangeEvent,
   FrontsErrorResponse,
   FrontsListResponse,
   FrontsMutationResponse,
@@ -32,7 +30,6 @@ const UNSUPPORTED: FrontsFetch = { _tag: "Unsupported" };
 const decodeList = Schema.decodeUnknownEffect(Schema.fromJsonString(FrontsListResponse));
 const decodeError = Schema.decodeUnknownEffect(Schema.fromJsonString(FrontsErrorResponse));
 const decodeMutation = Schema.decodeUnknownEffect(Schema.fromJsonString(FrontsMutationResponse));
-const decodeChange = Schema.decodeUnknownOption(Schema.fromJsonString(FrontsChangeEvent));
 
 const isJson = (contentType: string | undefined) => /^application\/json/i.test(contentType ?? "");
 
@@ -69,43 +66,13 @@ const failed = (status: number): FrontsFetch => ({
   ...(status >= 500 ? { retryable: true as const } : {}),
 });
 
-class Disconnected extends Schema.TaggedError<Disconnected>()("FrontsDisconnected", {}) {}
-
-/** Revisions the server announces, current one first. Ends without failing when the routes are absent. */
-export const changesAt = (url: string) =>
-  Stream.unwrap(
-    Effect.gen(function* () {
-      const client = yield* HttpClient.HttpClient;
-      const response = yield* client
-        .get(url, { headers: { accept: "text/event-stream" } })
-        .pipe(Effect.mapError(() => new Disconnected()));
-      if (response.status >= 500) return yield* new Disconnected();
-      if (
-        response.status !== 200 ||
-        !/^text\/event-stream/i.test(response.headers["content-type"] ?? "")
-      ) {
-        return Stream.empty;
-      }
-      return response.stream.pipe(
-        Stream.decodeText,
-        Stream.pipeThroughChannel(Sse.decode()),
-        Stream.mapError(() => new Disconnected()),
-        Stream.filterMap((event) => {
-          const change = decodeChange(event.data);
-          return Option.isSome(change) ? Result.succeed(change.value.revision) : Result.failVoid;
-        }),
-        Stream.changes,
-        // The server closed the stream; start again so a missed write is read on reconnect.
-        Stream.concat(Stream.fail(new Disconnected())),
-      );
-    }),
-  );
-
 const RECONNECT = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("30 seconds")]);
 
 // A list read that fails with a 5xx or a network error is retried a few times before the stream reconnects.
 const LIST_RETRY = Schedule.exponential("500 millis");
 const LIST_RETRIES = 3;
+
+class Disconnected extends Schema.TaggedError<Disconnected>()("FrontsDisconnected", {}) {}
 
 class ListUnavailable extends Schema.TaggedError<ListUnavailable>()("FrontsListUnavailable", {}) {}
 
@@ -121,9 +88,10 @@ const fetchWithRetry = (url: string, schedule: Schedule.Schedule<unknown, unknow
     Effect.mapError(() => new Disconnected()),
   );
 
-/** One fetch per announced revision, so a write is read once, after its commit. */
-export const frontsStreamAt = (
-  urls: { readonly list: string; readonly events: string },
+/** The list read once on subscribe, then once per announced revision above the one already read, so a write is read after its commit. */
+export const frontsStreamFrom = (
+  revisions: Stream.Stream<number>,
+  listUrl: string,
   timing: {
     readonly list: Schedule.Schedule<unknown, unknown>;
     readonly reconnect: Schedule.Schedule<unknown, unknown>;
@@ -131,13 +99,17 @@ export const frontsStreamAt = (
 ): Stream.Stream<FrontsListResponse, never, HttpClient.HttpClient> =>
   Stream.unwrap(
     Effect.sync(() => {
-      // Outlives reconnects, so a reconnect that announces the revision already read fetches nothing.
+      // Outlives reconnects, so a retry that announces the revision already read fetches nothing.
       let fetched: number | null = null;
-      return changesAt(urls.events).pipe(
-        Stream.filter((revision) => revision !== fetched),
-        Stream.mapEffect((_revision) => fetchWithRetry(urls.list, timing.list)),
+      return Stream.concat(Stream.make(null), revisions).pipe(
+        // Decided per element at read time: a chunk of hints must not all compare against a stale `fetched`.
+        Stream.mapEffect((revision) =>
+          (revision === null ? fetched === null : fetched === null || revision > fetched)
+            ? fetchWithRetry(listUrl, timing.list)
+            : Effect.succeed(null),
+        ),
         Stream.filterMap((result) => {
-          if (result._tag !== "Ok") return Result.failVoid;
+          if (result === null || result._tag !== "Ok") return Result.failVoid;
           fetched = result.data.revision;
           return Result.succeed(result.data);
         }),

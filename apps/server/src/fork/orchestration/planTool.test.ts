@@ -21,6 +21,8 @@ import * as Stream from "effect/Stream";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
+import { advertisedJsonSchema } from "../../mcp/advertisedJsonSchema.ts";
+import { MAX_PROXY_SCHEMA_BYTES } from "../../mcp/McpToolExposure.ts";
 import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
@@ -35,7 +37,7 @@ import { memberCanDelegate } from "./agentPolicy.ts";
 import { applyMode } from "./membership.ts";
 import { putMember } from "./membershipCache.ts";
 import { resetPlanRuntimeForTests } from "./plan.ts";
-import { PlanToolkit, planHandlersLayer } from "./planTool.ts";
+import { PlanToolkit, WORKER_ONLY_TEXT, planHandlersLayer } from "./planTool.ts";
 import { runRawGit } from "./planVerify.ts";
 import type { PlanToolInput, PlanToolResult, PlanView } from "./planWire.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
@@ -190,12 +192,32 @@ describe("t3_orch_plan MCP tool", () => {
         expect(init.isFailure).toBe(false);
         const planId = (init.result as PlanToolResult).planId!;
 
-        // Delegating members can read every read action; non-delegating workers are refused outright.
+        // Non-delegating workers read the plan and add findings; everything else points at the parent.
         for (const actor of [WORKER, SCRIPT_WORKER]) {
-          for (const action of ["plan_tree", "plan_full"] as const) {
+          for (const action of ["plan_tree", "plan_full", "plan_ready"] as const) {
             const res = yield* invokePlan(actor, { action, planId });
-            expect(res.isFailure).toBe(true);
-            expect(JSON.stringify(res.result)).toContain("t3_orch_plan is for the coordinator");
+            expect(res.isFailure, `${actor} ${action}: ${JSON.stringify(res.result)}`).toBe(false);
+          }
+          const brief = yield* invokePlan(actor, { action: "plan_brief", planId, nodeId: "a" });
+          expect(brief.isFailure).toBe(false);
+          const finding = yield* invokePlan(actor, {
+            action: "finding_add",
+            planId,
+            nodeId: "a",
+            source: "review",
+            severity: "P2",
+            summary: `Finding from ${actor}`,
+          });
+          expect(finding.isFailure, JSON.stringify(finding.result)).toBe(false);
+          for (const action of [
+            "plan_add_node",
+            "plan_approve",
+            "plan_reject",
+            "plan_verify_lane",
+          ] as const) {
+            const refused = yield* invokePlan(actor, { action, planId });
+            expect(refused.isFailure, `${actor} ${action}`).toBe(true);
+            expect(JSON.stringify(refused.result)).toContain(WORKER_ONLY_TEXT);
           }
         }
         for (const actor of [ROOT, LEAD]) {
@@ -213,19 +235,7 @@ describe("t3_orch_plan MCP tool", () => {
           expect(brief.isFailure).toBe(false);
         }
 
-        for (const actor of [WORKER, SCRIPT_WORKER]) {
-          const res = yield* invokePlan(actor, {
-            action: "finding_add",
-            planId,
-            source: "review",
-            severity: "P2",
-            summary: `from ${actor}`,
-            nodeId: "a",
-          });
-          expect(res.isFailure).toBe(true);
-        }
-        // Delegating members can add findings on work nodes.
-        for (const actor of [ROOT, LEAD]) {
+        for (const actor of [ROOT, LEAD, WORKER, SCRIPT_WORKER]) {
           const res = yield* invokePlan(actor, {
             action: "finding_add",
             planId,
@@ -987,9 +997,7 @@ describe("t3_orch_plan decision_add depth gate", () => {
           question: "Worker asks?",
         });
         expect(refused.isFailure).toBe(true);
-        expect(JSON.stringify(refused.result)).toContain(
-          "t3_orch_plan is for the coordinator, leads and assigned spec-reviewers.",
-        );
+        expect(JSON.stringify(refused.result)).toContain(WORKER_ONLY_TEXT);
         expect(
           (yield* invokePlan(LEAD, { action: "decision_add", planId, question: "Lead asks?" }))
             .isFailure,
@@ -1078,9 +1086,7 @@ describe("t3_orch_plan decision_add live gate", () => {
           const result = yield* ask(refused, planId);
           expect(result.isFailure, refused).toBe(true);
           expect(JSON.stringify(result.result)).toContain(
-            refused === LEAD_N
-              ? "Only the orchestration root"
-              : "t3_orch_plan is for the coordinator",
+            refused === LEAD_N ? "Only the orchestration root" : WORKER_ONLY_TEXT,
           );
         }
         expect((yield* ask(LEAD, planId)).isFailure).toBe(false);
@@ -1106,7 +1112,7 @@ describe("t3_orch_plan decision_add live gate", () => {
       const planId = yield* initPlan;
       const result = yield* ask(PLAIN, planId);
       expect(result.isFailure).toBe(true);
-      expect(JSON.stringify(result.result)).toContain("t3_orch_plan is for the coordinator");
+      expect(JSON.stringify(result.result)).toContain(WORKER_ONLY_TEXT);
     }).pipe(Effect.provide(baseLayer(world)));
   });
 
@@ -1127,7 +1133,7 @@ describe("t3_orch_plan decision_add live gate", () => {
           Effect.provideService(OrchStore, withoutRoles),
         );
         expect(result.isFailure).toBe(true);
-        expect(JSON.stringify(result.result)).toContain("t3_orch_plan is for the coordinator");
+        expect(JSON.stringify(result.result)).toContain(WORKER_ONLY_TEXT);
       }).pipe(Effect.provide(baseLayer(world)));
     },
   );
@@ -1497,4 +1503,596 @@ describe("t3_orch_plan edited spec-reviewer", () => {
       }).pipe(Effect.provide(baseLayer(world)));
     },
   );
+
+  it.effect(
+    "wires plan_mutate (validates top-level fields, expectedRevision, ops, root-only), exclusiveResource, and plan_ready held",
+    () => {
+      resetPlanRuntimeForTests();
+      const child2 = "thread:pt-child-2";
+      const world = new Phase3World()
+        .thread(ROOT)
+        .thread(LEAD, {
+          lineage: {
+            rootThreadId: ThreadId.make(ROOT),
+            parentThreadId: ThreadId.make(ROOT),
+            relationshipToParent: "subagent",
+          },
+        })
+        .thread(CHILD)
+        .thread(child2);
+      return Effect.gen(function* () {
+        yield* setupTree;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        yield* member(child2, ROOT, ROOT, { taskId: "task-child-2" });
+
+        expect(PlanToolkit.tools.t3_orch_plan.description).toContain("plan_mutate");
+        expect(PlanToolkit.tools.t3_orch_plan.description).toContain("exclusiveResource");
+        expect(OrchRolesToolkit.tools.t3_orch_delegate.description).toContain(
+          "A node with exclusiveResource waits while another running node of the plan holds the same resource.",
+        );
+
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Mutate Tool Plan",
+          nodes: [
+            { nodeId: "base", title: "Base", kind: "seam" },
+            { nodeId: "drop", title: "Drop", kind: "lane", dependsOn: ["base"] },
+            { nodeId: "gate", title: "Gate", kind: "build", dependsOn: ["drop"] },
+          ],
+        });
+        expect(init.isFailure).toBe(false);
+        const initRes = init.result as PlanToolResult;
+        const planId = initRes.planId!;
+        const planRev = initRes.planRevision!;
+
+        const topLevelErr = yield* invokePlan(ROOT, {
+          action: "plan_mutate",
+          planId,
+          expectedRevision: planRev,
+          nodeId: "base",
+          title: "Should Fail",
+          ops: [{ op: "update", nodeId: "base", notes: "hi" }],
+        });
+        expect(topLevelErr.isFailure).toBe(true);
+        expect((topLevelErr.result as OrchestratorMcpFailure).message).toContain(
+          "top-level node fields",
+        );
+
+        const missingRev = yield* invokePlan(ROOT, {
+          action: "plan_mutate",
+          planId,
+          ops: [{ op: "update", nodeId: "base", notes: "hi" }],
+        });
+        expect(missingRev.isFailure).toBe(true);
+        expect((missingRev.result as OrchestratorMcpFailure).message).toContain(
+          "expectedRevision (planRevision)",
+        );
+
+        const missingOps = yield* invokePlan(ROOT, {
+          action: "plan_mutate",
+          planId,
+          expectedRevision: planRev,
+        });
+        expect(missingOps.isFailure).toBe(true);
+        expect((missingOps.result as OrchestratorMcpFailure).message).toContain("requires ops");
+
+        const leadRefused = yield* invokePlan(LEAD, {
+          action: "plan_mutate",
+          planId,
+          expectedRevision: planRev,
+          ops: [{ op: "update", nodeId: "base", notes: "nope" }],
+        });
+        expect(leadRefused.isFailure).toBe(true);
+        expect((leadRefused.result as OrchestratorMcpFailure).message).toContain(
+          "Only the orchestration root can run plan_mutate",
+        );
+
+        const mutated = yield* invokePlan(ROOT, {
+          action: "plan_mutate",
+          planId,
+          expectedRevision: planRev,
+          ops: [
+            {
+              op: "add",
+              node: {
+                nodeId: "p1",
+                title: "P1",
+                kind: "build",
+                dependsOn: ["base"],
+                exclusiveResource: "gpu",
+              },
+            },
+            {
+              op: "add",
+              node: {
+                nodeId: "p2",
+                title: "P2",
+                kind: "build",
+                dependsOn: ["base"],
+                exclusiveResource: "gpu",
+              },
+            },
+            { op: "update", nodeId: "gate", dependsOn: ["p1", "p2"] },
+            { op: "remove", nodeId: "drop" },
+          ],
+        });
+        expect(mutated.isFailure).toBe(false);
+        const mutRes = mutated.result as PlanToolResult;
+        expect(mutRes.planRevision).toBe(planRev + 1);
+        expect(mutRes.nodes?.map((n) => n.nodeId)).toEqual(["p1", "p2", "gate"]);
+        expect(mutRes.removedNodeIds).toEqual(["drop"]);
+        expect(mutRes.nodes?.find((n) => n.nodeId === "p1")?.exclusiveResource).toBe("gpu");
+
+        const nullAddRes = yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "bad-null",
+          title: "Bad",
+          kind: "build",
+          exclusiveResource: null,
+        });
+        expect(nullAddRes.isFailure).toBe(true);
+        expect((nullAddRes.result as OrchestratorMcpFailure).message).toContain(
+          "exclusiveResource cannot be null",
+        );
+
+        const addedRes = yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "r1",
+          title: "R1",
+          kind: "review",
+          reviewSlot: "code",
+          exclusiveResource: "gpu-aux",
+        });
+        expect(addedRes.isFailure).toBe(false);
+        expect((addedRes.result as PlanToolResult).node?.exclusiveResource).toBe("gpu-aux");
+
+        const clearedRes = yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "r1",
+          exclusiveResource: null,
+        });
+        expect(clearedRes.isFailure).toBe(false);
+        expect((clearedRes.result as PlanToolResult).node?.exclusiveResource).toBeNull();
+
+        yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "r2",
+          title: "R2",
+          kind: "review",
+          reviewSlot: "code",
+        });
+        yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "base",
+          status: "done",
+        });
+        yield* approvePlanForTest(ROOT, planId);
+        const bindP1 = yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "p1",
+          status: "running",
+          threadId: CHILD,
+        });
+        expect(bindP1.isFailure).toBe(false);
+        const bindR1 = yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "r1",
+          status: "running",
+          threadId: child2,
+        });
+        expect(bindR1.isFailure).toBe(false);
+
+        const readyCall = yield* invokePlan(ROOT, { action: "plan_ready", planId });
+        expect(readyCall.isFailure).toBe(false);
+        const readyRes = readyCall.result as PlanToolResult;
+        expect(readyRes.ready?.map((n) => n.nodeId)).toEqual([]);
+        expect(readyRes.held).toEqual([
+          { nodeId: "p2", heldBy: "p1", reason: "resource", key: "gpu" },
+          { nodeId: "r2", heldBy: "r1", reason: "slot", key: "code" },
+        ]);
+        expect(readyRes.counts?.ready).toBe(0);
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+});
+
+describe("t3_orch_plan schema budget", () => {
+  it("keeps the description at or under 2,000 B and the full registration under the proxy budget", () => {
+    const tool = PlanToolkit.tools.t3_orch_plan;
+    const description = tool.description ?? "";
+    expect(Buffer.byteLength(description, "utf8")).toBeLessThanOrEqual(2000);
+    const payload = {
+      tools: [{ name: tool.name, description, inputSchema: advertisedJsonSchema(tool) }],
+    };
+    expect(Buffer.byteLength(JSON.stringify(payload), "utf8")).toBeLessThanOrEqual(
+      MAX_PROXY_SCHEMA_BYTES,
+    );
+  });
+});
+
+describe("t3_orch_plan scale actions", () => {
+  const CHILD_RUNNING = "thread:pt-adopt-running";
+  const CHILD_IDLE = "thread:pt-adopt-idle";
+  const REVIEWER = "thread:pt-scale-reviewer";
+  const lineageOf = (parent: string) =>
+    ({
+      lineage: {
+        rootThreadId: ThreadId.make(ROOT),
+        parentThreadId: ThreadId.make(parent),
+        relationshipToParent: "subagent",
+      },
+    }) as never;
+  const scaleWorld = () =>
+    new Phase3World()
+      .thread(ROOT)
+      .thread(LEAD, lineageOf(ROOT))
+      .thread(REVIEWER, lineageOf(ROOT))
+      .working(CHILD_RUNNING, lineageOf(ROOT))
+      .idle(CHILD_IDLE, lineageOf(ROOT));
+  const setupScale = Effect.gen(function* () {
+    yield* setupTree;
+    yield* member(REVIEWER, ROOT, ROOT, {
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-scale-reviewer",
+      roleSlug: "spec-reviewer",
+      roleSource: "orch_delegate",
+    });
+    putMember(REVIEWER, {
+      rootThreadId: ROOT,
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: ROOT,
+      roleSlug: "spec-reviewer",
+    });
+    yield* member(CHILD_RUNNING, ROOT, ROOT, { taskId: "task-adopt-running" });
+    yield* member(CHILD_IDLE, ROOT, ROOT, { taskId: "task-adopt-idle" });
+  });
+  const failureMessage = (out: { isFailure: boolean; result: unknown }) => {
+    expect(out.isFailure).toBe(true);
+    return (out.result as OrchestratorMcpFailure).message;
+  };
+
+  it.effect(
+    "plan_compact folds done nodes, reports an idempotent no-op and refuses non-root",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = scaleWorld();
+      return Effect.gen(function* () {
+        yield* setupScale;
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Compact",
+          nodes: [
+            { nodeId: "a", title: "A", kind: "build", status: "done" },
+            { nodeId: "b", title: "B", kind: "build", status: "done" },
+            { nodeId: "c", title: "C", kind: "build" },
+          ],
+        });
+        const initResult = init.result as PlanToolResult;
+        const planId = initResult.planId!;
+
+        expect(
+          failureMessage(yield* invokePlan(ROOT, { action: "plan_compact", planId })),
+        ).toContain("plan_compact requires expectedRevision");
+        expect(
+          failureMessage(
+            yield* invokePlan(LEAD, {
+              action: "plan_compact",
+              planId,
+              expectedRevision: initResult.planRevision!,
+            }),
+          ),
+        ).toContain("Only the orchestration root can run plan_compact");
+
+        const compacted = yield* invokePlan(ROOT, {
+          action: "plan_compact",
+          planId,
+          expectedRevision: initResult.planRevision!,
+          note: "wave 1",
+        });
+        expect(compacted.isFailure, JSON.stringify(compacted.result)).toBe(false);
+        const compactedResult = compacted.result as PlanToolResult;
+        expect(compactedResult).toMatchObject({ action: "plan_compact", planId });
+        expect(compactedResult.node?.kind).toBe("milestone");
+        expect(compactedResult.warning).toBeUndefined();
+
+        const again = yield* invokePlan(ROOT, {
+          action: "plan_compact",
+          planId,
+          expectedRevision: compactedResult.planRevision!,
+        });
+        expect(again.isFailure, JSON.stringify(again.result)).toBe(false);
+        expect((again.result as PlanToolResult).warning).toBe("Nothing to compact.");
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+
+  it.effect(
+    "plan_findings defaults to open+assigned, filters, counts and is readable by non-root",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = scaleWorld();
+      return Effect.gen(function* () {
+        yield* setupScale;
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Findings",
+          nodes: [
+            { nodeId: "a", title: "A", kind: "review" },
+            { nodeId: "b", title: "B", kind: "review" },
+          ],
+        });
+        const planId = (init.result as PlanToolResult).planId!;
+        const addFinding = (severity: "P0" | "P1" | "P2", nodeId: string, summary: string) =>
+          invokePlan(ROOT, {
+            action: "finding_add",
+            planId,
+            source: "reviewer",
+            severity,
+            summary,
+            nodeId,
+          }).pipe(
+            Effect.map((out) => {
+              expect(out.isFailure, JSON.stringify(out.result)).toBe(false);
+              return (out.result as PlanToolResult).finding!.findingId;
+            }),
+          );
+        const f1 = yield* addFinding("P1", "a", "first");
+        const f2 = yield* addFinding("P2", "b", "second");
+        const f3 = yield* addFinding("P1", "b", "third");
+        const closed = yield* invokePlan(ROOT, {
+          action: "finding_update",
+          planId,
+          findingId: f2,
+          status: "verified_closed",
+          note: "fixed",
+        });
+        expect(closed.isFailure, JSON.stringify(closed.result)).toBe(false);
+
+        const idsOf = (out: { readonly result: unknown }) =>
+          ((out.result as PlanToolResult).findings ?? []).map((f) => f.findingId);
+
+        const defaults = yield* invokePlan(ROOT, { action: "plan_findings", planId });
+        expect(defaults.isFailure, JSON.stringify(defaults.result)).toBe(false);
+        expect(idsOf(defaults)).toEqual([f1, f3]);
+        const counts = (defaults.result as PlanToolResult).findingCounts!;
+        expect(counts.total).toBe(3);
+        expect(counts.resolved).toBe(1);
+        expect(counts.open + counts.assigned).toBe(2);
+
+        expect(
+          idsOf(
+            yield* invokePlan(ROOT, { action: "plan_findings", planId, status: "verified_closed" }),
+          ),
+        ).toEqual([f2]);
+        expect(
+          idsOf(yield* invokePlan(ROOT, { action: "plan_findings", planId, nodeId: "b" })),
+        ).toEqual([f3]);
+        expect(
+          idsOf(yield* invokePlan(ROOT, { action: "plan_findings", planId, severity: "P1" })),
+        ).toEqual([f1, f3]);
+
+        const paged = yield* invokePlan(ROOT, { action: "plan_findings", planId, limit: 1 });
+        expect(idsOf(paged)).toEqual([f1]);
+        const nextCursor = (paged.result as PlanToolResult).nextCursor;
+        expect(nextCursor).toBeTruthy();
+        expect(
+          idsOf(
+            yield* invokePlan(ROOT, {
+              action: "plan_findings",
+              planId,
+              limit: 1,
+              cursor: nextCursor!,
+            }),
+          ),
+        ).toEqual([f3]);
+
+        expect(
+          failureMessage(
+            yield* invokePlan(ROOT, { action: "plan_findings", planId, status: "done" }),
+          ),
+        ).toContain('Invalid finding status "done"');
+
+        for (const actor of [LEAD, REVIEWER]) {
+          const read = yield* invokePlan(actor, { action: "plan_findings", planId });
+          expect(read.isFailure, `${actor}: ${JSON.stringify(read.result)}`).toBe(false);
+          expect(idsOf(read)).toEqual([f1, f3]);
+        }
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+
+  it.effect("plan_adopt_run binds a running or quiescent thread and refuses non-root", () => {
+    resetPlanRuntimeForTests();
+    const world = scaleWorld();
+    return Effect.gen(function* () {
+      yield* setupScale;
+      const init = yield* invokePlan(ROOT, {
+        action: "plan_init",
+        title: "Adopt",
+        nodes: [
+          { nodeId: "rv1", title: "R1", kind: "review" },
+          { nodeId: "rv2", title: "R2", kind: "review" },
+        ],
+      });
+      const view = (init.result as { readonly view: PlanView }).view;
+      const planId = (init.result as PlanToolResult).planId!;
+      const revisionOf = (nodeId: string) => view.nodes.find((n) => n.nodeId === nodeId)!.revision;
+
+      expect(
+        failureMessage(
+          yield* invokePlan(LEAD, {
+            action: "plan_adopt_run",
+            planId,
+            nodeId: "rv1",
+            threadId: CHILD_RUNNING,
+            expectedRevision: revisionOf("rv1"),
+          }),
+        ),
+      ).toContain("Only the orchestration root can run plan_adopt_run");
+      expect(
+        failureMessage(
+          yield* invokePlan(ROOT, {
+            action: "plan_adopt_run",
+            planId,
+            nodeId: "rv1",
+            threadId: CHILD_RUNNING,
+          }),
+        ),
+      ).toContain("plan_adopt_run requires expectedRevision");
+
+      const running = yield* invokePlan(ROOT, {
+        action: "plan_adopt_run",
+        planId,
+        nodeId: "rv1",
+        threadId: CHILD_RUNNING,
+        expectedRevision: revisionOf("rv1"),
+        notes: "adopted",
+      });
+      expect(running.isFailure, JSON.stringify(running.result)).toBe(false);
+      expect(running.result as PlanToolResult).toMatchObject({
+        action: "plan_adopt_run",
+        planId,
+        node: { nodeId: "rv1", status: "running", threadId: CHILD_RUNNING },
+      });
+      expect((running.result as PlanToolResult).warning).toBeUndefined();
+
+      const quiescent = yield* invokePlan(ROOT, {
+        action: "plan_adopt_run",
+        planId,
+        nodeId: "rv2",
+        threadId: CHILD_IDLE,
+        expectedRevision: revisionOf("rv2"),
+      });
+      expect(quiescent.isFailure, JSON.stringify(quiescent.result)).toBe(false);
+      expect((quiescent.result as PlanToolResult).node).toMatchObject({
+        nodeId: "rv2",
+        status: "done",
+        threadId: CHILD_IDLE,
+      });
+    }).pipe(Effect.provide(baseLayer(world)));
+  });
+
+  it.effect("plan_tree hides done nodes by default and plan_full filters by statuses", () => {
+    resetPlanRuntimeForTests();
+    const world = scaleWorld();
+    return Effect.gen(function* () {
+      yield* setupScale;
+      const init = yield* invokePlan(ROOT, {
+        action: "plan_init",
+        title: "Views",
+        nodes: [
+          { nodeId: "finished", title: "Finished", kind: "build", status: "done" },
+          { nodeId: "waiting", title: "Waiting", kind: "build" },
+        ],
+      });
+      const planId = (init.result as PlanToolResult).planId!;
+
+      const hidden = yield* invokePlan(ROOT, { action: "plan_tree", planId });
+      const explicitHidden = yield* invokePlan(ROOT, {
+        action: "plan_tree",
+        planId,
+        includeDone: false,
+      });
+      const shown = yield* invokePlan(ROOT, { action: "plan_tree", planId, includeDone: true });
+      const treeOf = (out: { readonly result: unknown }) => (out.result as PlanToolResult).tree!;
+      expect(treeOf(hidden)).not.toContain("finished");
+      expect(treeOf(hidden)).toContain("waiting");
+      expect(treeOf(explicitHidden)).toBe(treeOf(hidden));
+      expect(treeOf(shown)).toContain("finished");
+
+      const full = yield* invokePlan(ROOT, { action: "plan_full", planId });
+      expect((full.result as PlanToolResult).full?.nodes.map((n) => n.nodeId).toSorted()).toEqual([
+        "finished",
+        "waiting",
+      ]);
+      const pending = yield* invokePlan(ROOT, {
+        action: "plan_full",
+        planId,
+        statuses: ["pending"],
+      });
+      expect(pending.isFailure, JSON.stringify(pending.result)).toBe(false);
+      expect((pending.result as PlanToolResult).full?.nodes.map((n) => n.nodeId)).toEqual([
+        "waiting",
+      ]);
+    }).pipe(Effect.provide(baseLayer(world)));
+  });
+
+  it.effect(
+    "plan_init replace with carryOverActive keeps active work and returns the compaction warning",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = scaleWorld();
+      return Effect.gen(function* () {
+        yield* setupScale;
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Original",
+          nodes: [
+            { nodeId: "finished", title: "Finished", kind: "build", status: "done" },
+            { nodeId: "active", title: "Active", kind: "build" },
+          ],
+        });
+        const planId = (init.result as PlanToolResult).planId!;
+
+        const replanned = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Replanned",
+          replace: true,
+          carryOverActive: true,
+          nodes: [{ nodeId: "extra", title: "Extra", kind: "build" }],
+        });
+        expect(replanned.isFailure, JSON.stringify(replanned.result)).toBe(false);
+        const result = replanned.result as PlanToolResult;
+        expect(result.planId).toBe(planId);
+        expect(result.warning).toContain("Compacted 1 done nodes");
+        expect(result.view?.nodes.map((n) => n.nodeId)).toEqual(
+          expect.arrayContaining(["active", "extra"]),
+        );
+        expect(result.view?.nodes.map((n) => n.nodeId)).not.toContain("finished");
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+
+  it.effect("plan_mutate rejects read and replan top-level fields", () => {
+    resetPlanRuntimeForTests();
+    const world = scaleWorld();
+    return Effect.gen(function* () {
+      yield* setupScale;
+      const init = yield* invokePlan(ROOT, {
+        action: "plan_init",
+        title: "Mutate",
+        nodes: [{ nodeId: "a", title: "A", kind: "build" }],
+      });
+      const planId = (init.result as PlanToolResult).planId!;
+      const revision = (init.result as PlanToolResult).planRevision!;
+      const base = {
+        action: "plan_mutate",
+        planId,
+        expectedRevision: revision,
+        ops: [{ op: "remove", nodeId: "a" }],
+      } as const;
+      for (const extra of [
+        { includeDone: true },
+        { statuses: ["pending"] },
+        { nodeIds: ["a"] },
+        { carryOverActive: true },
+      ] as const) {
+        const [field] = Object.keys(extra);
+        const message = failureMessage(
+          yield* invokePlan(ROOT, { ...base, ...extra } as PlanToolInput),
+        );
+        expect(message).toContain("plan_mutate takes ops instead of top-level node fields");
+        expect(message).toContain(field);
+      }
+    }).pipe(Effect.provide(baseLayer(world)));
+  });
 });

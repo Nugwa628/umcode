@@ -121,6 +121,7 @@ export const layer: Layer.Layer<
           yield* sql`DELETE FROM orchestration_v2_projection_runs`;
           yield* sql`DELETE FROM orchestration_v2_projection_threads`;
           yield* sql`DELETE FROM orchestration_v2_turn_item_positions`;
+          yield* projectionStore.clearShellCache;
 
           const pageSize = 500;
           let lastSequence = 0;
@@ -129,7 +130,7 @@ export const layer: Layer.Layer<
               .read({ afterSequence: lastSequence, throughSequence, limit: pageSize })
               .pipe(Stream.runCollect);
             for (const stored of page) {
-              yield* projectionStore.apply(stored.event);
+              yield* projectionStore.apply(stored.event, stored.sequence);
               if (stored.event.type === "turn-item.updated") {
                 yield* sql`
                 INSERT INTO orchestration_v2_turn_item_positions (

@@ -76,23 +76,57 @@ const MISSING_SIGNATURE_ERROR = errorPayload(
 const INVALID_SIGNATURE_ERROR = errorPayload(
   'Error 400, Message: {"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0: Invalid `signature` in `thinking` block"}}, Status: INVALID_ARGUMENT, Details: []',
 );
+const SPECIFIC_INVALID_ARGUMENT_ERROR = errorPayload(
+  "Error 400, Message: Invalid value at 'contents[2].parts[0]' (data), Base64 decoding failed., Status: INVALID_ARGUMENT, Details: []",
+);
+// The native error step is a protobuf: each text field is its tag, a varint byte length, then UTF-8 text.
+const protoField = (tag: number, text: string) => {
+  const body = Buffer.from(text);
+  const length: number[] = [];
+  for (let rest = body.length; ; rest >>>= 7) {
+    length.push(rest > 0x7f ? (rest & 0x7f) | 0x80 : rest);
+    if (rest <= 0x7f) break;
+  }
+  return Buffer.concat([Buffer.from([tag, ...length]), body]);
+};
+// Antigravity 1.5 renders "STATUS (code NNN): message" as field 2, optionally after a title field and before the HTTP body field.
+const statusErrorPayload = (status: string, http?: string, title?: string) =>
+  Buffer.concat([
+    ...(title === undefined ? [] : [protoField(0x0a, title)]),
+    protoField(0x12, status),
+    ...(http === undefined ? [] : [protoField(0x1a, http)]),
+  ]);
+// Antigravity 1.5.27 (step 10972): the generic message is 66 bytes, so its length byte is 0x42, ASCII "B".
+const LIVE_INVALID_ARGUMENT_ERROR = statusErrorPayload(
+  "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+  'HTTP 400\nSherlog: \nTraceID: 0x\nHeaders: \n\n{\n  "error": {\n    "code": 400,\n    "message": "Request contains an invalid argument.",\n    "status": "INVALID_ARGUMENT"\n  }\n}\n',
+  "Agent execution terminated due to error.",
+);
+// Antigravity 1.5 renders the same generic abort as "STATUS (code NNN): message" before the HTTP body.
+const STATUS_INVALID_ARGUMENT_ERROR = statusErrorPayload(
+  "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+  'HTTP 400 Bad Request\n\n{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}',
+);
+const STATUS_SPECIFIC_INVALID_ARGUMENT_ERROR = statusErrorPayload(
+  "INVALID_ARGUMENT (code 400): Invalid value at 'contents[2].parts[0]' (data), Base64 decoding failed.",
+  "HTTP 400 Bad Request",
+);
 const NOT_FOUND_ERROR = errorPayload(
   "Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: []",
 );
 // Antigravity 1.5 with a Google account writes "STATUS (code NNN): message", then the HTTP body.
-const STATUS_NOT_FOUND_ERROR = Buffer.concat([
-  Buffer.from([0x12, 0x37]),
-  Buffer.from(
-    'NOT_FOUND (code 404): Requested entity was not found.\u001a\u0080\u0001HTTP 404 Not Found\n\n{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}',
-  ),
-]);
+const STATUS_NOT_FOUND_ERROR = statusErrorPayload(
+  "NOT_FOUND (code 404): Requested entity was not found.",
+  'HTTP 404 Not Found\n\n{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}',
+);
 // Antigravity 1.5 states the quota reset only as a Go duration in its message.
-const STATUS_QUOTA_ERROR = Buffer.concat([
-  Buffer.from([0x12, 0x6e]),
-  Buffer.from(
-    "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m42s.",
-  ),
-]);
+const STATUS_QUOTA_ERROR = statusErrorPayload(
+  "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m42s.",
+);
+// This message is 78 bytes, so its length byte is 0x4e, ASCII "N".
+const STATUS_LETTER_LENGTH_ERROR = statusErrorPayload(
+  "RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).",
+);
 // Antigravity 1.5 can attach the quota details only as the HTTP JSON body, pretty-printed or compact.
 const jsonQuotaError = (metadata: Record<string, string>, compact = false) => {
   const response = {
@@ -315,6 +349,94 @@ describe("watchAntigravityPromptOutcome", () => {
           },
         );
       }
+      // A generic 400 after the model started answering is a transient backend abort; elsewhere it stays fatal.
+      for (const error of [INVALID_ARGUMENT_ERROR, STATUS_INVALID_ARGUMENT_ERROR]) {
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [PLANNER_RESPONSE, reply],
+            [ERROR_MESSAGE, error],
+          ]),
+          {
+            ...reusable({
+              class: "provider_error",
+              message: "Request contains an invalid argument.",
+              code: "INVALID_ARGUMENT",
+              retryable: true,
+            }),
+            resumeWith: "continue",
+          },
+        );
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [ERROR_MESSAGE, error],
+          ]),
+          reusable({
+            class: "provider_error",
+            message: "Request contains an invalid argument.",
+            code: "INVALID_ARGUMENT",
+            retryable: false,
+          }),
+        );
+      }
+      for (const error of [
+        SPECIFIC_INVALID_ARGUMENT_ERROR,
+        STATUS_SPECIFIC_INVALID_ARGUMENT_ERROR,
+      ]) {
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [PLANNER_RESPONSE, reply],
+            [ERROR_MESSAGE, error],
+          ]),
+          reusable({
+            class: "provider_error",
+            message: "Invalid value at 'contents[2].parts[0]' (data), Base64 decoding failed.",
+            code: "INVALID_ARGUMENT",
+            retryable: false,
+          }),
+        );
+      }
+      // The length byte before the status name can be an uppercase letter that is not part of it.
+      assert.equal(STATUS_LETTER_LENGTH_ERROR[1], "N".charCodeAt(0));
+      assert.equal(LIVE_INVALID_ARGUMENT_ERROR[0x2b], "B".charCodeAt(0));
+      assert.equal(
+        (yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, STATUS_LETTER_LENGTH_ERROR],
+        ]))?.failure.code,
+        "RESOURCE_EXHAUSTED",
+      );
+      // The live 1.5.27 layout resumes after the model answered and stays fatal before it.
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [PLANNER_RESPONSE, reply],
+          [ERROR_MESSAGE, LIVE_INVALID_ARGUMENT_ERROR],
+        ]),
+        {
+          ...reusable({
+            class: "provider_error",
+            message: "Request contains an invalid argument.",
+            code: "INVALID_ARGUMENT",
+            retryable: true,
+          }),
+          resumeWith: "continue",
+        },
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, LIVE_INVALID_ARGUMENT_ERROR],
+        ]),
+        reusable({
+          class: "provider_error",
+          message: "Request contains an invalid argument.",
+          code: "INVALID_ARGUMENT",
+          retryable: false,
+        }),
+      );
       // A 404 before the model answered is an unknown or unentitled model.
       assert.equal(
         (yield* turn([

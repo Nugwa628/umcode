@@ -26,8 +26,11 @@ const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // stops at the next error, so each start scans its own span and the match stays linear.
 const API_ERROR =
   /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
-// Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
-const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
+// Antigravity 1.5 with a Google account writes "STATUS (code NNN): message" as a protobuf field, so its
+// length byte can be an uppercase letter directly before the status name. Match only the closed gRPC vocabulary.
+const STATUS_ERROR =
+  /(OK|CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS|UNAUTHENTICATED) \(code (\d{3})\): (\P{Cc}+)/u;
+const GENERIC_INVALID_ARGUMENT = "Request contains an invalid argument.";
 // Newer Antigravity builds attach the HTTP JSON body (pretty-printed or compact) to the error step.
 const ERROR_JSON_START = /\{\s*"error"\s*:/g;
 const decodeVerificationError = Schema.decodeUnknownOption(
@@ -274,16 +277,22 @@ function turnFailure(
   }
   const [, httpStatus, message, status] = apiError;
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
-  // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
-  const transientNotFound = httpStatus === "404" && step?.reachedModel === true;
+  const trimmedMessage = message!.trim();
+  // Before the model answered, a 404 is an unknown or unentitled model and a 400 a bad request; after, both are transient backend aborts.
+  const transientMidTurn =
+    step?.reachedModel === true &&
+    (httpStatus === "404" ||
+      (httpStatus === "400" &&
+        status === "INVALID_ARGUMENT" &&
+        trimmedMessage === GENERIC_INVALID_ARGUMENT));
   const failure = makeProviderFailure({
     class: rateLimited ? "usage_limit" : "provider_error",
-    message: message!.trim(),
+    message: trimmedMessage,
     code: status ?? null,
-    retryable: rateLimited || transientNotFound || Number(httpStatus) >= 500,
+    retryable: rateLimited || transientMidTurn || Number(httpStatus) >= 500,
     resetAt: resetAtFrom(text, now) ?? null,
   });
-  return transientNotFound
+  return transientMidTurn
     ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
     : reusable(failure);
 }

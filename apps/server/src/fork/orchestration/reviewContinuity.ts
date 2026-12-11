@@ -64,6 +64,27 @@ export const lineKeyOf = (line: ReviewLine): string =>
 export const isReviewRole = (roleSlug: string | null): roleSlug is string =>
   roleSlug !== null && roleRow(roleSlug)?.upstreamRole === "review";
 
+/** One initial review plus at most two related re-checks; a fourth review gets a fresh reviewer. */
+export const MAX_REVIEWER_USES = 3;
+
+/** How many reviews a reviewer thread has run; continuations of a review and rolled-back runs are not new reviews. */
+export const reviewerUses = Effect.fn("OrchReview.uses")(function* (threadId: string) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  return yield* threads.getThreadRecords(ThreadId.make(threadId), ["runs"]).pipe(
+    Effect.map(
+      ({ runs }) =>
+        runs.filter(
+          (run) =>
+            run.status !== "rolled_back" &&
+            run.restartContinuationOfRunId === undefined &&
+            run.manualContinuationOfRunId === undefined &&
+            run.usageLimitContinuationOfRunId === undefined,
+        ).length,
+    ),
+    Effect.orElseSucceed(() => 0),
+  );
+});
+
 export type ReviewerState = "completed" | "running" | "waiting" | "failed" | "interrupted";
 
 export interface ModelRef {
@@ -196,6 +217,14 @@ const assessReviewer = Effect.fn("OrchReview.assess")(function* (
       ? (TASK_STATE[task.status] ?? "completed")
       : (SHELL_STATE[shell.status] ?? "completed");
   if (state === "cancelled") return unusable(threadId, "its task was cancelled");
+  // An active third review stays reachable so continuity still points at it instead of a parallel duplicate.
+  if (
+    state !== "running" &&
+    state !== "waiting" &&
+    (yield* reviewerUses(threadId)) >= MAX_REVIEWER_USES
+  ) {
+    return unusable(threadId, `it has reached the ${MAX_REVIEWER_USES}-review limit`);
+  }
   const model: ModelRef = {
     instanceId: shell.modelSelection.instanceId,
     model: shell.modelSelection.model,
@@ -266,8 +295,10 @@ const refusal = (line: ReviewLine, found: Extract<Assessment, { reusable: true }
   return `${head} already reviews this. Send the re-check there instead:\n${sendCall(found.threadId, "queue", found.contextOverflow, message)}\nIts completion wakes you like a delegate.${tail}`;
 };
 
-/** Refuses a second reviewer on a line whose reviewer a re-check can still reach; call it under the line's lock. */
+/** Refuses a second reviewer on a subject whose reviewer a re-check can still reach; call it under the line's lock. */
 export const checkReviewLine = Effect.fn("OrchReview.check")(function* (line: ReviewLine) {
+  // Without a shared subject nothing says two reviews are related, so each gets its own reviewer.
+  if (line.subject === null) return { _tag: "Allow", note: null } as Verdict;
   const store = yield* OrchStore;
   const { rawMembers, reservations } = yield* store.transaction(
     Effect.gen(function* () {
@@ -324,9 +355,7 @@ export const checkReviewLine = Effect.fn("OrchReview.check")(function* (line: Re
   if (starting !== undefined) {
     return {
       _tag: "Refuse",
-      message: `Reviewer continuity: a ${line.roleSlug} for this ${
-        line.subject === null ? "work" : `subject "${line.subject}"`
-      } is being started. Wait for it, then send re-checks there with t3_orch_send.\n${FOOTER}`,
+      message: `Reviewer continuity: a ${line.roleSlug} for subject "${line.subject}" is being started. Wait for it, then send re-checks there with t3_orch_send.\n${FOOTER}`,
     } as Verdict;
   }
   return {

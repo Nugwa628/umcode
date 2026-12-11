@@ -50,9 +50,12 @@ const STATUS_GIT_OUTPUT_BYTES = 4 * 1024 * 1024;
 const DIFF_TREE_GIT_OUTPUT_BYTES = 4 * 1024 * 1024;
 const BATCH_CHECK_OUTPUT_BYTES = 1024 * 1024;
 const BATCH_READ_CHUNK_BYTES = 4 * 1024 * 1024;
+const BATCH_RECORD_FRAMING_BYTES = 128;
 const BATCH_READ_OUTPUT_BYTES = BATCH_READ_CHUNK_BYTES + 256 * 1024;
-const SYMLINK_BATCH_READ_OUTPUT_BYTES =
-  PLAN_LIMITS.maxVerifyChangedFiles * (VERIFY_SYMLINK_TARGET_MAX_BYTES + 128);
+const VERIFY_OID_CHUNK = 4_000;
+const SYMLINK_READ_CHUNK = 256;
+const SYMLINK_READ_CHUNK_OUTPUT_BYTES =
+  SYMLINK_READ_CHUNK * (VERIFY_SYMLINK_TARGET_MAX_BYTES + 128);
 const PER_FILE_DIFF_OUTPUT_BYTES = 2 * 1024 * 1024;
 
 const VERIFY_GIT_PREFIX_ARGS: ReadonlyArray<string> = [
@@ -652,11 +655,17 @@ interface MutableVerifyState {
   violationsCount: number;
   violationsTruncated: boolean;
   policyErrors: Array<PlanVerifyError>;
+  policyErrorsCount: number;
   scannedFiles: number;
   totalBytes: number;
   unscanned: Array<string>;
   binary: Array<string>;
 }
+
+const pushPolicyError = (state: MutableVerifyState, error: PlanVerifyError) => {
+  state.policyErrorsCount += 1;
+  if (state.policyErrors.length < PLAN_LIMITS.maxVerifyListItems) state.policyErrors.push(error);
+};
 
 interface VerifyResultMeta {
   readonly nodeId: PlanNodeId;
@@ -684,7 +693,7 @@ const buildVerifyResult = (
     state.strays.length === 0 &&
     state.dirty.length === 0 &&
     state.violationsCount === 0 &&
-    state.policyErrors.length === 0;
+    state.policyErrorsCount === 0;
   return {
     ok,
     nodeId: input.nodeId,
@@ -702,6 +711,7 @@ const buildVerifyResult = (
     violations: state.violations.slice(0, cap),
     violationsCount: state.violationsCount,
     policyErrors: state.policyErrors,
+    policyErrorsCount: state.policyErrorsCount,
     stats,
     stamped: false,
     done: false,
@@ -763,95 +773,113 @@ const makeTextCandidate = (
   };
 };
 
+const batchCheckChunked = Effect.fn("PlanVerify.batchCheckChunked")(function* (
+  cwd: string,
+  operation: string,
+  oids: ReadonlyArray<string>,
+) {
+  const entries = new Map<string, BatchCheckEntry>();
+  for (let start = 0; start < oids.length; start += VERIFY_OID_CHUNK) {
+    const chunk = oids.slice(start, start + VERIFY_OID_CHUNK);
+    const res = yield* runRawGit({
+      operation,
+      cwd,
+      args: ["cat-file", "--batch-check"],
+      stdin: `${chunk.join("\n")}\n`,
+      maxOutputBytes: BATCH_CHECK_OUTPUT_BYTES,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (res === null || res.exitCode !== 0) {
+      return {
+        ok: false,
+        detail: `git cat-file --batch-check failed (${operation}).`,
+      } as const;
+    }
+    const parsed = parseCatFileBatchCheck(res.stdout, chunk);
+    if (!parsed.ok) return parsed;
+    for (const [oid, entry] of parsed.entries) entries.set(oid, entry);
+  }
+  return { ok: true, entries } as const;
+});
+
 const inspectSymlinkRecords = Effect.fn("PlanVerify.inspectSymlinkRecords")(function* (
   cwd: string,
   symlinkRecords: ReadonlyArray<{ readonly path: string; readonly newOid: string }>,
   state: MutableVerifyState,
 ) {
-  if (symlinkRecords.length > 0) {
-    const uniqueSymlinkOids = [...new Set(symlinkRecords.map((item) => item.newOid))];
-    const symlinkCheckRes = yield* runRawGit({
-      operation: "PlanVerify.symlinkBatchCheck",
-      cwd,
-      args: ["cat-file", "--batch-check"],
-      stdin: `${uniqueSymlinkOids.join("\n")}\n`,
-      maxOutputBytes: BATCH_CHECK_OUTPUT_BYTES,
-    }).pipe(Effect.orElseSucceed(() => null));
+  if (symlinkRecords.length === 0) return;
 
-    if (symlinkCheckRes === null || symlinkCheckRes.exitCode !== 0) {
-      state.policyErrors.push({
+  const uniqueSymlinkOids = [...new Set(symlinkRecords.map((item) => item.newOid))];
+  const parsedSizes = yield* batchCheckChunked(
+    cwd,
+    "PlanVerify.symlinkBatchCheck",
+    uniqueSymlinkOids,
+  );
+  if (!parsedSizes.ok) {
+    pushPolicyError(state, { code: "symlink_escape", detail: parsedSizes.detail });
+    return;
+  }
+
+  const readableByOid = new Map<
+    string,
+    Array<{ readonly path: string; readonly newOid: string }>
+  >();
+  for (const item of symlinkRecords) {
+    const meta = parsedSizes.entries.get(item.newOid);
+    if (meta === undefined || meta.size > VERIFY_SYMLINK_TARGET_MAX_BYTES) {
+      pushPolicyError(state, {
         code: "symlink_escape",
-        detail: "Failed to inspect symlink target sizes.",
+        path: item.path,
+        ...(meta === undefined ? {} : { size: meta.size }),
+        detail: `Symlink ${item.path} target exceeds ${VERIFY_SYMLINK_TARGET_MAX_BYTES} bytes.`,
       });
     } else {
-      const parsedSizes = parseCatFileBatchCheck(symlinkCheckRes.stdout, uniqueSymlinkOids);
-      if (!parsedSizes.ok) {
-        state.policyErrors.push({
-          code: "symlink_escape",
-          detail: parsedSizes.detail,
-        });
-      } else {
-        const readableOids: Array<string> = [];
-        const oversizedOids = new Set<string>();
-        for (const item of symlinkRecords) {
-          const meta = parsedSizes.entries.get(item.newOid);
-          if (meta === undefined || meta.size > VERIFY_SYMLINK_TARGET_MAX_BYTES) {
-            oversizedOids.add(item.newOid);
-            state.policyErrors.push({
-              code: "symlink_escape",
-              path: item.path,
-              ...(meta === undefined ? {} : { size: meta.size }),
-              detail: `Symlink ${item.path} target exceeds ${VERIFY_SYMLINK_TARGET_MAX_BYTES} bytes.`,
-            });
-          } else if (!readableOids.includes(item.newOid)) {
-            readableOids.push(item.newOid);
-          }
+      const records = readableByOid.get(item.newOid);
+      if (records === undefined) readableByOid.set(item.newOid, [item]);
+      else records.push(item);
+    }
+  }
+  if (readableByOid.size === 0) return;
+
+  const readable = [...readableByOid.keys()];
+  for (let start = 0; start < readable.length; start += SYMLINK_READ_CHUNK) {
+    const chunk = readable.slice(start, start + SYMLINK_READ_CHUNK);
+    const symlinkReadRes = yield* runRawGit({
+      operation: "PlanVerify.symlinkBatchRead",
+      cwd,
+      args: ["cat-file", "--batch"],
+      stdin: `${chunk.join("\n")}\n`,
+      maxOutputBytes: SYMLINK_READ_CHUNK_OUTPUT_BYTES,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (symlinkReadRes === null || symlinkReadRes.exitCode !== 0) {
+      pushPolicyError(state, {
+        code: "symlink_escape",
+        detail: "Failed to read symlink target blobs.",
+      });
+      return;
+    }
+    const parsedBlobs = parseCatFileBatch(symlinkReadRes.stdout, chunk);
+    if (!parsedBlobs.ok) {
+      pushPolicyError(state, { code: "symlink_escape", detail: parsedBlobs.detail });
+      return;
+    }
+    for (const oid of chunk) {
+      const blob = parsedBlobs.blobs.get(oid);
+      for (const item of readableByOid.get(oid) ?? []) {
+        if (blob === undefined) {
+          pushPolicyError(state, {
+            code: "symlink_escape",
+            path: item.path,
+            detail: `Missing symlink target blob for ${item.path}.`,
+          });
+          continue;
         }
-
-        if (readableOids.length > 0) {
-          const symlinkReadRes = yield* runRawGit({
-            operation: "PlanVerify.symlinkBatchRead",
-            cwd,
-            args: ["cat-file", "--batch"],
-            stdin: `${readableOids.join("\n")}\n`,
-            maxOutputBytes: SYMLINK_BATCH_READ_OUTPUT_BYTES,
-          }).pipe(Effect.orElseSucceed(() => null));
-
-          if (symlinkReadRes === null || symlinkReadRes.exitCode !== 0) {
-            state.policyErrors.push({
-              code: "symlink_escape",
-              detail: "Failed to read symlink target blobs.",
-            });
-          } else {
-            const parsedBlobs = parseCatFileBatch(symlinkReadRes.stdout, readableOids);
-            if (!parsedBlobs.ok) {
-              state.policyErrors.push({
-                code: "symlink_escape",
-                detail: parsedBlobs.detail,
-              });
-            } else {
-              for (const item of symlinkRecords) {
-                if (oversizedOids.has(item.newOid)) continue;
-                const blob = parsedBlobs.blobs.get(item.newOid);
-                if (blob === undefined) {
-                  state.policyErrors.push({
-                    code: "symlink_escape",
-                    path: item.path,
-                    detail: `Missing symlink target blob for ${item.path}.`,
-                  });
-                  continue;
-                }
-                const checked = validateSymlinkTarget(item.path, blob);
-                if (!checked.ok) {
-                  state.policyErrors.push({
-                    code: "symlink_escape",
-                    path: item.path,
-                    detail: checked.detail,
-                  });
-                }
-              }
-            }
-          }
+        const checked = validateSymlinkTarget(item.path, blob);
+        if (!checked.ok) {
+          pushPolicyError(state, {
+            code: "symlink_escape",
+            path: item.path,
+            detail: checked.detail,
+          });
         }
       }
     }
@@ -874,8 +902,8 @@ const partitionCandidateBatches = (
   let batchBytes = 0;
 
   for (const candidate of textCandidates) {
-    const size = sizeEntries.get(candidate.newOid)?.size ?? 0;
-    const marginalBytes = seenOids.has(candidate.newOid) ? 0 : size;
+    const recordBytes = (sizeEntries.get(candidate.newOid)?.size ?? 0) + BATCH_RECORD_FRAMING_BYTES;
+    const marginalBytes = seenOids.has(candidate.newOid) ? 0 : recordBytes;
     if (candidates.length > 0 && batchBytes + marginalBytes > BATCH_READ_CHUNK_BYTES) {
       batches.push({ candidates, uniqueNewOids });
       candidates = [];
@@ -887,7 +915,7 @@ const partitionCandidateBatches = (
     if (!seenOids.has(candidate.newOid)) {
       seenOids.add(candidate.newOid);
       uniqueNewOids.push(candidate.newOid);
-      batchBytes += size;
+      batchBytes += recordBytes;
     }
   }
 
@@ -925,76 +953,60 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
       }
     }
 
-    const batchCheckRes = yield* runRawGit({
-      operation: "PlanVerify.blobBatchCheck",
-      cwd,
-      args: ["cat-file", "--batch-check"],
-      stdin: `${preflightOids.join("\n")}\n`,
-      maxOutputBytes: BATCH_CHECK_OUTPUT_BYTES,
-    }).pipe(Effect.orElseSucceed(() => null));
-
-    if (batchCheckRes === null || batchCheckRes.exitCode !== 0) {
+    const parsedSizes = yield* batchCheckChunked(cwd, "PlanVerify.blobBatchCheck", preflightOids);
+    if (!parsedSizes.ok) {
       scanBlocked = true;
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "scan_incomplete",
-        detail: "git cat-file --batch-check failed while preflighting blob sizes.",
+        detail: parsedSizes.detail,
       });
     } else {
-      const parsedSizes = parseCatFileBatchCheck(batchCheckRes.stdout, preflightOids);
-      if (!parsedSizes.ok) {
-        scanBlocked = true;
-        state.policyErrors.push({
-          code: "scan_incomplete",
-          detail: parsedSizes.detail,
-        });
-      } else {
-        sizeEntries = parsedSizes.entries;
-        let totalBytes = 0;
-        for (const candidate of textCandidates) {
-          const newMeta = parsedSizes.entries.get(candidate.newOid);
-          if (newMeta === undefined) {
-            scanBlocked = true;
-            state.policyErrors.push({
-              code: "scan_incomplete",
-              path: candidate.path,
-              detail: `Missing new blob metadata for ${candidate.path}.`,
-            });
-            continue;
-          }
-          if (newMeta.size > PLAN_LIMITS.maxVerifyFileBytes) {
-            scanBlocked = true;
-            state.policyErrors.push({
-              code: "scan_incomplete",
-              path: candidate.path,
-              size: newMeta.size,
-              detail: `New blob for ${candidate.path} (${newMeta.size} B) exceeds ${PLAN_LIMITS.maxVerifyFileBytes} B limit. Split/refactor this oversized file into smaller modules instead of disabling plan_policy.`,
-            });
-            totalBytes += newMeta.size;
-            continue;
-          }
+      sizeEntries = parsedSizes.entries;
+      let totalBytes = 0;
+      for (const candidate of textCandidates) {
+        const newMeta = parsedSizes.entries.get(candidate.newOid);
+        if (newMeta === undefined) {
+          scanBlocked = true;
+          pushPolicyError(state, {
+            code: "scan_incomplete",
+            path: candidate.path,
+            detail: `Missing new blob metadata for ${candidate.path}.`,
+          });
+          continue;
+        }
+        if (newMeta.size > PLAN_LIMITS.maxVerifyFileBytes) {
+          scanBlocked = true;
+          pushPolicyError(state, {
+            code: "scan_incomplete",
+            path: candidate.path,
+            size: newMeta.size,
+            detail: `New blob for ${candidate.path} (${newMeta.size} B) exceeds ${PLAN_LIMITS.maxVerifyFileBytes} B limit. Split/refactor this oversized file into smaller modules instead of disabling plan_policy.`,
+          });
           totalBytes += newMeta.size;
+          continue;
+        }
+        totalBytes += newMeta.size;
 
-          if (candidate.isRegularToRegularModify && candidate.oldOid !== candidate.newOid) {
-            const oldMeta = parsedSizes.entries.get(candidate.oldOid);
-            if (oldMeta === undefined) {
-              scanBlocked = true;
-              state.policyErrors.push({
-                code: "scan_incomplete",
-                path: candidate.path,
-                detail: `Missing old blob metadata for ${candidate.path}.`,
-              });
-              continue;
-            }
-            if (oldMeta.size > PLAN_LIMITS.maxVerifyFileBytes) {
-              oversizedOldPaths.add(candidate.path);
-            } else {
-              totalBytes += oldMeta.size;
-            }
+        if (candidate.isRegularToRegularModify && candidate.oldOid !== candidate.newOid) {
+          const oldMeta = parsedSizes.entries.get(candidate.oldOid);
+          if (oldMeta === undefined) {
+            scanBlocked = true;
+            pushPolicyError(state, {
+              code: "scan_incomplete",
+              path: candidate.path,
+              detail: `Missing old blob metadata for ${candidate.path}.`,
+            });
+            continue;
+          }
+          if (oldMeta.size > PLAN_LIMITS.maxVerifyFileBytes) {
+            oversizedOldPaths.add(candidate.path);
+          } else {
+            totalBytes += oldMeta.size;
           }
         }
-
-        state.totalBytes = totalBytes;
       }
+
+      state.totalBytes = totalBytes;
     }
   }
 
@@ -1064,15 +1076,15 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
       if (!scanOutcome.ok) {
         const err = scanOutcome.error;
         if (err.code === "policy_timeout") {
-          state.policyErrors.push({ code: "policy_timeout", detail: err.message });
+          pushPolicyError(state, { code: "policy_timeout", detail: err.message });
         } else if (err.code === "input_too_large") {
-          state.policyErrors.push({
+          pushPolicyError(state, {
             code: "scan_incomplete",
             ...(err.bytes === undefined ? {} : { totalBytes: err.bytes }),
             detail: err.message,
           });
         } else {
-          state.policyErrors.push({ code: "policy_crash", detail: err.message });
+          pushPolicyError(state, { code: "policy_crash", detail: err.message });
         }
         stopScanning = true;
         return;
@@ -1120,7 +1132,7 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
 
       if (batchReadRes === null || batchReadRes.exitCode !== 0) {
         scanBlocked = true;
-        state.policyErrors.push({
+        pushPolicyError(state, {
           code: "scan_incomplete",
           detail: "git cat-file --batch failed while reading in-scope blobs.",
         });
@@ -1130,7 +1142,7 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
       const parsedBlobs = parseCatFileBatch(batchReadRes.stdout, batch.uniqueNewOids);
       if (!parsedBlobs.ok) {
         scanBlocked = true;
-        state.policyErrors.push({
+        pushPolicyError(state, {
           code: "scan_incomplete",
           detail: parsedBlobs.detail,
         });
@@ -1142,7 +1154,7 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
         const rawBlob = parsedBlobs.blobs.get(candidate.newOid);
         if (rawBlob === undefined) {
           scanBlocked = true;
-          state.policyErrors.push({
+          pushPolicyError(state, {
             code: "scan_incomplete",
             path: candidate.path,
             detail: `Missing blob content for ${candidate.path}.`,
@@ -1189,7 +1201,7 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
 
           if (perFileDiffRes === null || perFileDiffRes.exitCode !== 0) {
             scanBlocked = true;
-            state.policyErrors.push({
+            pushPolicyError(state, {
               code: "unparseable_patch",
               path: candidate.path,
               detail: `Per-file blob diff failed for ${candidate.path}.`,
@@ -1199,7 +1211,7 @@ const scanAndEnforcePolicy = Effect.fn("PlanVerify.scanAndEnforcePolicy")(functi
           const parsedAdded = parseUnifiedBlobDiffAddedLines(perFileDiffRes.stdout, lines.length);
           if (!parsedAdded.ok) {
             scanBlocked = true;
-            state.policyErrors.push({
+            pushPolicyError(state, {
               code: "unparseable_patch",
               path: candidate.path,
               detail: parsedAdded.detail,
@@ -1314,7 +1326,7 @@ const runFinalRecheck = Effect.fn("PlanVerify.runFinalRecheck")(function* (
   const fresh = yield* verifyWorktreeFreshness(input.worktreePath, expectedHead, realWorktree);
   if (!fresh.ok) {
     if (fresh.dirty !== undefined) state.dirty.push(...fresh.dirty);
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "checkout_changed",
       detail: fresh.detail,
     });
@@ -1328,14 +1340,14 @@ const runFinalRecheck = Effect.fn("PlanVerify.runFinalRecheck")(function* (
   if (input.checkChildState !== undefined) {
     const child = yield* input.checkChildState();
     if (!child.quiescent) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "lane_active",
         detail: `${child.threadLink ?? "Child thread"} is still working; verify after it stops.`,
       });
       return;
     }
     if (child.worktreePath === null) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "checkout_changed",
         detail: "Child thread worktreePath was cleared during verification.",
       });
@@ -1343,7 +1355,7 @@ const runFinalRecheck = Effect.fn("PlanVerify.runFinalRecheck")(function* (
     }
     const childReal = yield* safeRealpath(fs, child.worktreePath);
     if (childReal === null || childReal !== realWorktree) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "checkout_changed",
         detail: "Child thread worktreePath changed during verification.",
       });
@@ -1366,6 +1378,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
     violationsCount: 0,
     violationsTruncated: false,
     policyErrors: [],
+    policyErrorsCount: 0,
     scannedFiles: 0,
     totalBytes: 0,
     unscanned: [],
@@ -1375,7 +1388,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   if (input.checkChildState !== undefined) {
     const child = yield* input.checkChildState();
     if (!child.quiescent) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "lane_active",
         detail: `${child.threadLink ?? "Child thread"} is still working; verify after it stops.`,
       });
@@ -1386,7 +1399,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   const realWorktree = yield* safeRealpath(fs, input.worktreePath);
   const expectedReal = input.expectedWorktreeRealpath ?? input.worktreePath;
   if (realWorktree === null || realWorktree !== expectedReal) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "checkout_moved",
       detail: `Worktree realpath does not match bound path (${input.worktreePath}).`,
     });
@@ -1397,7 +1410,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
     for (const excluded of input.excludedCheckouts) {
       const excludedReal = (yield* safeRealpath(fs, excluded)) ?? excluded;
       if (excludedReal === realWorktree) {
-        state.policyErrors.push({
+        pushPolicyError(state, {
           code: "shared_checkout",
           detail: "File-owning nodes require an isolated worktree.",
         });
@@ -1414,7 +1427,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   }).pipe(Effect.orElseSucceed(() => null));
 
   if (topLevelRes === null || topLevelRes.exitCode !== 0) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "not_a_repository",
       detail: `Path is not a git worktree: ${realWorktree}`,
     });
@@ -1423,7 +1436,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
 
   const topLevelDecoded = decodeUtf8Fatal(topLevelRes.stdout);
   if (topLevelDecoded === null) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "not_a_repository",
       detail: "git rev-parse --show-toplevel returned non-UTF-8 output.",
     });
@@ -1432,7 +1445,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   const topLevelPath = topLevelDecoded.replace(/\r?\n$/, "");
   const realTopLevel = yield* safeRealpath(fs, topLevelPath);
   if (realTopLevel === null || realTopLevel !== realWorktree) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "not_a_repository",
       detail: "Worktree path is not the git repository toplevel.",
     });
@@ -1447,7 +1460,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   }).pipe(Effect.orElseSucceed(() => null));
 
   if (headRes === null || headRes.exitCode !== 0) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "not_a_repository",
       detail: "Unable to resolve HEAD commit in worktree.",
     });
@@ -1455,7 +1468,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   }
   const head = headRes.stdout.toString("ascii").trim();
   if (!PLAN_COMMIT_SHA_PATTERN.test(head)) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "not_a_repository",
       detail: "Resolved HEAD is not a valid commit OID.",
     });
@@ -1464,7 +1477,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   state.head = head;
 
   if (!PLAN_COMMIT_SHA_PATTERN.test(input.baseCommitSha)) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "base_not_ancestor",
       detail: "Base commit SHA is invalid.",
     });
@@ -1479,7 +1492,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   }).pipe(Effect.orElseSucceed(() => null));
 
   if (ancestorRes === null || ancestorRes.exitCode !== 0) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "base_not_ancestor",
       detail: `Base commit ${input.baseCommitSha} is not an ancestor of HEAD ${head}.`,
     });
@@ -1501,7 +1514,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   }).pipe(Effect.orElseSucceed(() => null));
 
   if (statusRes === null || statusRes.exitCode !== 0) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "dirty",
       detail: "Failed to inspect working tree status.",
     });
@@ -1510,7 +1523,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   if (statusRes.stdout.length > 0) {
     const dirtyPaths = parseStatusPorcelainZ(statusRes.stdout);
     state.dirty.push(...dirtyPaths);
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "dirty",
       detail: `Working tree has ${dirtyPaths.length} uncommitted or untracked path(s).`,
     });
@@ -1537,9 +1550,9 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
   }).pipe(Effect.orElseSucceed(() => null));
 
   if (diffTreeRes === null || diffTreeRes.exitCode !== 0) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "scan_incomplete",
-      detail: "git diff-tree failed or exceeded output limit.",
+      detail: "git diff-tree failed or exceeded its 4 MiB output budget.",
     });
     return buildVerifyResult(input, state);
   }
@@ -1548,7 +1561,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
 
   const parsedDiffTree = parseDiffTreeRawZ(diffTreeRes.stdout);
   if (!parsedDiffTree.ok) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "unparseable_patch",
       detail: parsedDiffTree.detail,
     });
@@ -1560,7 +1573,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
 
   if (records.length === 0) {
     if (!input.allowEmpty) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "empty_diff",
         detail: "No committed changes found between base and HEAD.",
       });
@@ -1570,16 +1583,6 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
       yield* input.hooks.duringPolicyScan();
     }
     yield* runFinalRecheck(fs, input, realWorktree, head, state);
-    return buildVerifyResult(input, state);
-  }
-
-  // Enforce 400-record cap immediately after parsing diff-tree, before any cat-file read.
-  if (records.length > PLAN_LIMITS.maxVerifyChangedFiles) {
-    state.policyErrors.push({
-      code: "scan_incomplete",
-      files: records.length,
-      detail: `Changed file count (${records.length}) exceeds the ${PLAN_LIMITS.maxVerifyChangedFiles}-file verification cap.`,
-    });
     return buildVerifyResult(input, state);
   }
 
@@ -1612,7 +1615,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
     const decoded = decodeUtf8Fatal(pathBytes);
     if (decoded === null) {
       const display = utf8Lossy.decode(pathBytes);
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "unsafe_path",
         path: display,
         detail: "Changed path is not valid UTF-8.",
@@ -1621,7 +1624,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
     }
     const valid = parseRepoPath(decoded);
     if (!valid.ok) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "unsafe_path",
         path: decoded,
         detail: `Changed path failed safety validation: ${valid.reason}.`,
@@ -1655,7 +1658,7 @@ export const verifyCheckoutDiff = Effect.fn("PlanVerify.verifyCheckoutDiff")(fun
       continue;
     }
     if (!isRegularMode(record.newMode)) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "unsafe_path",
         path: targetPath,
         detail: `Unsupported git file mode ${record.newMode}.`,
@@ -1874,6 +1877,7 @@ const emptyVerifyState = (): MutableVerifyState => ({
   violationsCount: 0,
   violationsTruncated: false,
   policyErrors: [],
+  policyErrorsCount: 0,
   scannedFiles: 0,
   totalBytes: 0,
   unscanned: [],
@@ -1912,7 +1916,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
   if (input.checkChildState !== undefined) {
     const child = yield* input.checkChildState();
     if (!child.quiescent) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "lane_active",
         detail: `${child.threadLink ?? "Child thread"} is still working; verify after it stops.`,
       });
@@ -1922,7 +1926,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
 
   const realWorkspace = yield* safeRealpath(fs, cwd);
   if (realWorkspace === null || realWorkspace !== cwd) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "checkout_moved",
       detail: `Workspace realpath does not match the authorized path (${cwd}).`,
     });
@@ -1937,7 +1941,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
   }).pipe(Effect.orElseSucceed(() => null));
   const headCommit = headRes?.exitCode === 0 ? headRes.stdout.toString("ascii").trim() : "";
   if (!PLAN_COMMIT_SHA_PATTERN.test(headCommit)) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "not_a_repository",
       detail: "Unable to resolve HEAD commit in the shared workspace.",
     });
@@ -1952,7 +1956,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
     maxOutputBytes: SMALL_GIT_OUTPUT_BYTES,
   }).pipe(Effect.orElseSucceed(() => null));
   if (baseCheck === null || baseCheck.exitCode !== 0) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "baseline_lost",
       detail: `Base tree ${input.baseTree.slice(0, 12)} is gone from the repository; reset the node and relaunch.`,
     });
@@ -1961,7 +1965,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
 
   const snapshot = yield* snapshotTree(cwd);
   if (!snapshot.ok) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: snapshot.code,
       ...(snapshot.path === undefined ? {} : { path: snapshot.path }),
       detail: snapshot.detail,
@@ -1991,15 +1995,15 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
     maxOutputBytes: DIFF_TREE_GIT_OUTPUT_BYTES,
   }).pipe(Effect.orElseSucceed(() => null));
   if (diffTreeRes === null || diffTreeRes.exitCode !== 0) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "scan_incomplete",
-      detail: "git diff-tree failed or exceeded output limit.",
+      detail: "git diff-tree failed or exceeded its 4 MiB output budget.",
     });
     return finish();
   }
   const parsed = parseDiffTreeRawZ(diffTreeRes.stdout);
   if (!parsed.ok) {
-    state.policyErrors.push({ code: "unparseable_patch", detail: parsed.detail });
+    pushPolicyError(state, { code: "unparseable_patch", detail: parsed.detail });
     return finish();
   }
 
@@ -2026,7 +2030,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
   for (const record of parsed.records) {
     const decoded = decodeUtf8Fatal(record.pathBytes);
     if (decoded === null) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "unsafe_path",
         path: utf8Lossy.decode(record.pathBytes),
         detail: "Changed path is not valid UTF-8.",
@@ -2035,7 +2039,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
     }
     const valid = parseRepoPath(decoded);
     if (!valid.ok) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "unsafe_path",
         path: decoded,
         detail: `Changed path failed safety validation: ${valid.reason}.`,
@@ -2057,7 +2061,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
   }
   state.strays.sort(compareUtf8);
   if (idle.length > 0) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "foreign_idle",
       path: idle.toSorted(compareUtf8)[0]!,
       files: idle.length,
@@ -2070,7 +2074,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
       if (!classOf.has(submodule)) foreign.push(submodule);
       continue;
     }
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "submodule_dirty",
       path: submodule,
       detail: `Submodule ${submodule} has uncommitted content; commit inside the submodule first.`,
@@ -2094,20 +2098,11 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
   );
 
   if (ownRecords.length === 0 && !input.allowEmpty) {
-    state.policyErrors.push({
+    pushPolicyError(state, {
       code: "empty_diff",
       detail: "No changes to owned files found between the claim and now.",
     });
   }
-  if (ownRecords.length > PLAN_LIMITS.maxVerifyChangedFiles) {
-    state.policyErrors.push({
-      code: "scan_incomplete",
-      files: ownRecords.length,
-      detail: `Changed file count (${ownRecords.length}) exceeds the ${PLAN_LIMITS.maxVerifyChangedFiles}-file verification cap.`,
-    });
-    return finish({ foreign, ambientCount });
-  }
-
   if (input.hooks?.afterDiffTree !== undefined) yield* input.hooks.afterDiffTree();
 
   const parsedRuleGlobs = new Map<string, ParsedOwnedPattern | null>();
@@ -2124,7 +2119,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
     if (record.status === "D" || record.newMode === "000000") continue;
     if (record.newMode === "160000" || record.newMode === "120000") continue;
     if (!isRegularMode(record.newMode)) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "unsafe_path",
         path,
         detail: `Unsupported git file mode ${record.newMode}.`,
@@ -2150,7 +2145,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
   if (input.checkChildState !== undefined) {
     const child = yield* input.checkChildState();
     if (!child.quiescent) {
-      state.policyErrors.push({
+      pushPolicyError(state, {
         code: "lane_active",
         detail: `${child.threadLink ?? "Child thread"} is still working; verify after it stops.`,
       });
@@ -2158,7 +2153,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
       const childReal =
         child.worktreePath === null ? null : yield* safeRealpath(fs, child.worktreePath);
       if (childReal !== cwd) {
-        state.policyErrors.push({
+        pushPolicyError(state, {
           code: "checkout_changed",
           detail: "Child thread checkout changed during verification.",
         });

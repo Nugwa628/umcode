@@ -29,6 +29,7 @@ import {
   type ComponentProps,
   type ReactElement,
 } from "react";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import { Atom, AsyncResult, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
@@ -124,6 +125,42 @@ vi.mock(import("~/state/query"), async (original) => ({
     refresh: () => {},
   })) as never,
 }));
+
+const steerRestart = vi.hoisted(() => ({
+  projection: null as unknown,
+  supported: true,
+  restart: vi.fn(),
+}));
+vi.mock(import("~/state/entities"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useQuietThreadProjection: ((...args: Parameters<typeof actual.useQuietThreadProjection>) =>
+      steerRestart.projection === null
+        ? actual.useQuietThreadProjection(...args)
+        : { projection: steerRestart.projection }) as typeof actual.useQuietThreadProjection,
+    useServerConfigs: (() =>
+      steerRestart.projection === null
+        ? actual.useServerConfigs()
+        : new Map([
+            [
+              "environment-local",
+              { environment: { capabilities: { steerMessageRestart: steerRestart.supported } } },
+            ],
+          ])) as unknown as typeof actual.useServerConfigs,
+  };
+});
+vi.mock(import("~/state/use-atom-command"), async (original) => {
+  const actual = await original();
+  const { threadEnvironment } = await import("~/state/threads");
+  return {
+    ...actual,
+    useAtomCommand: ((command, ...rest) =>
+      (command as unknown) === threadEnvironment.restartSteerMessage
+        ? steerRestart.restart
+        : actual.useAtomCommand(command, ...rest)) as typeof actual.useAtomCommand,
+  };
+});
 
 const stubbedAsset = vi.hoisted(() => ({ url: "", failed: false }));
 vi.mock(import("~/assets/assetUrls"), async (original) => {
@@ -2490,6 +2527,34 @@ describe("MessagesTimeline agent messages", () => {
     expect(screen.text()).toContain("drops the index");
   });
 
+  it("folds Umcode watchdog notes to one clean line and expands them on click", async () => {
+    setup();
+    const note = `[Umcode watchdog] [Audit shadow passes](t3-thread://v2/env-1/thread-1) is running heavy (250k tokens · 133 items) and is still working. Stop it with task_cancel node:delegated-task:abc-123.`;
+    await using screen = await renderTimeline([
+      message(
+        note,
+        { createdBy: "agent", creationSource: "server" },
+        "message:umcode-orch:quiet:thread-1:5",
+      ),
+    ]);
+    expect(screen.text()).not.toContain("Sent by T3 Code");
+    const row = screen.button(/^Umcode watchdog/);
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(row.textContent).toContain(
+      "Audit shadow passes is running heavy (250k tokens · 133 items)",
+    );
+    expect(row.textContent).not.toContain("[Umcode watchdog]");
+    expect(row.textContent).not.toContain("t3-thread://");
+    expect(row.textContent).not.toContain("node:delegated-task");
+    expect(screen.container.querySelector("[data-user-message-body]")).toBeNull();
+
+    await click(row);
+    expect(screen.button(/^Umcode watchdog/).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.container.querySelector("[data-user-message-body]")?.textContent).toContain(
+      "is still working",
+    );
+  });
+
   it("reveals a find match inside a folded agent message", async () => {
     setup();
     const text = `${"Checked the next file.\n\n".repeat(16)}The migration drops the index.`;
@@ -3947,4 +4012,183 @@ it("opens adjacent subagent previews without repeating the hover delay", async (
   await userEvent.hover(second);
   await act(() => vi.advanceTimersByTime(1));
   expect(second.element()).toHaveAttribute("data-popup-open");
+});
+
+describe("unread steer interrupt", () => {
+  const steerProjection = (overrides: { stopRequested?: boolean } = {}) => ({
+    thread: {
+      id: "thread",
+      activeProviderThreadId: "provider-thread",
+      archivedAt: null,
+      deletedAt: null,
+    },
+    runs: [
+      {
+        id: "active",
+        status: "running",
+        providerThreadId: "provider-thread",
+        userMessageId: "run-message",
+      },
+    ],
+    providerThreads: [{ id: "provider-thread", providerSessionId: "session" }],
+    providerSessions: [
+      {
+        id: "session",
+        status: "running",
+        capabilities: {
+          turns: {
+            supportsQueuedMessages: true,
+            supportsActiveSteering: false,
+            supportsSteeringByInterruptRestart: false,
+            supportsInterrupt: true,
+          },
+        },
+      },
+    ],
+    messages: [
+      { id: "run-message", role: "user", text: "do it" },
+      { id: "steer", role: "user", text: "Change direction" },
+    ],
+    turnItems: [
+      ...(overrides.stopRequested ? [{ runId: "active", type: "run_interrupt_request" }] : []),
+      { id: "steer-item", type: "user_message", messageId: "steer", runId: "active" },
+    ],
+  });
+  const steerEntry = (status: "pending" | "completed") => ({
+    ...message("Change direction", { inputIntent: "steer" }, "steer"),
+    projectedItem: v2Item("user_message", {
+      id: "steer-item",
+      messageId: "steer",
+      runId: "active",
+      status,
+      inputIntent: "steer",
+    }),
+  });
+  const withProjection = (projection: unknown, supported = true) => {
+    steerRestart.projection = projection;
+    steerRestart.supported = supported;
+    steerRestart.restart.mockReset();
+    onTestFinished(() => {
+      steerRestart.projection = null;
+    });
+  };
+  const pendingProjection = () => {
+    const projection = steerProjection();
+    projection.turnItems = projection.turnItems.map((item) =>
+      item.type === "user_message" ? { ...item, status: "pending", inputIntent: "steer" } : item,
+    ) as never;
+    return projection;
+  };
+
+  it("delivers an unread steer by restarting the run", async () => {
+    withProjection(pendingProjection());
+    steerRestart.restart.mockResolvedValue(AsyncResult.success({ sequence: 1 }));
+    const props = baseProps();
+    await using screen = await renderElement(
+      <MessagesTimeline
+        {...props}
+        timelineEntries={[steerEntry("pending") as Entry]}
+        canOperateThread
+      />,
+    );
+    await screen.getByRole("button", { name: "Interrupt & deliver" }).click();
+    expect(steerRestart.restart).toHaveBeenCalledTimes(1);
+    expect(steerRestart.restart).toHaveBeenCalledWith({
+      environmentId: ENVIRONMENT_ID,
+      input: {
+        threadId: props.routeThreadKey.slice(props.routeThreadKey.indexOf(":") + 1),
+        messageId: "steer",
+      },
+    });
+  });
+
+  it.each([
+    { name: "a read steer", first: "completed" as const },
+    { name: "an unread steer", first: "pending" as const },
+  ])("keeps the unread chip and Interrupt & deliver on a steer after $name", async ({ first }) => {
+    const projection = pendingProjection();
+    projection.messages.push({ id: "steer-b", role: "user", text: "Second" } as never);
+    projection.turnItems.push({
+      id: "steer-b-item",
+      type: "user_message",
+      messageId: "steer-b",
+      runId: "active",
+      status: "pending",
+      inputIntent: "steer",
+    } as never);
+    withProjection(projection);
+    const second = {
+      ...message("Second direction", { inputIntent: "steer" }, "steer-b"),
+      projectedItem: v2Item("user_message", {
+        id: "steer-b-item",
+        messageId: "steer-b",
+        runId: "active",
+        status: "pending",
+        inputIntent: "steer",
+      }),
+    };
+    await using screen = await renderElement(
+      <MessagesTimeline
+        {...baseProps()}
+        timelineEntries={[steerEntry(first) as Entry, second as Entry]}
+        canOperateThread
+      />,
+    );
+    await expect.element(screen.getByText("Second direction")).toBeVisible();
+    const unreadCount = first === "pending" ? 2 : 1;
+    await expect
+      .poll(() => screen.getByText("Steer · waiting to be read").elements())
+      .toHaveLength(unreadCount);
+    expect(screen.getByRole("button", { name: "Interrupt & deliver" }).elements()).toHaveLength(
+      unreadCount,
+    );
+  });
+
+  it("reports a failed delivery in a toast", async () => {
+    using toast = vi.spyOn(toastManager, "add");
+    withProjection(pendingProjection());
+    steerRestart.restart.mockResolvedValue(
+      AsyncResult.failure(Cause.fail(new Error("Run already ended"))),
+    );
+    await using screen = await renderElement(
+      <MessagesTimeline
+        {...baseProps()}
+        timelineEntries={[steerEntry("pending") as Entry]}
+        canOperateThread
+      />,
+    );
+    await screen.getByRole("button", { name: "Interrupt & deliver" }).click();
+    await vi.waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "error",
+          title: "Couldn't deliver this steer",
+          description: "Run already ended",
+        }),
+      ),
+    );
+  });
+
+  it.each([
+    { name: "the agent already read it", status: "completed" as const },
+    { name: "Stop reached the run", stopRequested: true },
+    { name: "the server lacks the capability", supported: false },
+    { name: "the viewer cannot operate the thread", canOperateThread: false },
+  ] as const)("hides Interrupt & deliver when $name", async (scenario) => {
+    const stopRequested = "stopRequested" in scenario && scenario.stopRequested === true;
+    const projection = pendingProjection();
+    if (stopRequested)
+      projection.turnItems.unshift({ runId: "active", type: "run_interrupt_request" } as never);
+    withProjection(projection, "supported" in scenario ? scenario.supported : true);
+    const status = "status" in scenario ? scenario.status : "pending";
+    await using screen = await renderElement(
+      <MessagesTimeline
+        {...baseProps()}
+        timelineEntries={[steerEntry(status) as Entry]}
+        canOperateThread={"canOperateThread" in scenario ? scenario.canOperateThread : true}
+      />,
+    );
+    await expect.element(screen.getByText("Change direction")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Interrupt & deliver" }).query()).toBeNull();
+  });
 });

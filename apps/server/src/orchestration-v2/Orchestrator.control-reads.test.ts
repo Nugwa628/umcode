@@ -1,6 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
 
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import {
   CommandId,
   MessageId,
@@ -52,6 +52,7 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeAgentPolicy } from "@t3tools/provider-core/server/agentPolicy";
@@ -1425,6 +1426,454 @@ it.effect("keeps delegated child pull-request links independent of the parent", 
     const parentAfterChildLink = yield* projections.getThreadProjection(parentThreadId);
     assert.deepEqual(parentAfterChildLink.thread.linkedPullRequest, parentPullRequest);
     assert.deepEqual(parentAfterChildLink.thread.pullRequests, parent.thread.pullRequests);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "queues a user start_immediately send with deliveryIntent auto while a turn is running",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const threadId = ThreadId.make("thread:user-auto-queues");
+        const now = yield* DateTime.now;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-user-auto-queues"),
+          threadId,
+          projectId: ProjectId.make("project:user-auto-queues"),
+          title: "User auto queues",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("user-auto-queues:start"),
+          threadId,
+          messageId: MessageId.make("message:user-auto-queues:1"),
+          text: "First turn",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const initial = yield* projections.getThreadProjection(threadId);
+        const firstRun = initial.runs[0]!;
+        const providerThread = initial.providerThreads.find(
+          (candidate) => candidate.id === firstRun.providerThreadId,
+        )!;
+        const sessionId = ProviderSessionId.make("session:user-auto-queues");
+        const providerSession = {
+          id: sessionId,
+          driver: adapter.driver,
+          providerInstanceId: instanceId,
+          status: "ready" as const,
+          cwd: "/repo",
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        };
+        yield* eventSink.write({
+          commandId: CommandId.make("command:runtime-reconcile:user-auto-queues"),
+          events: [
+            {
+              id: EventId.make("event:user-auto-queues:session"),
+              type: "provider-session.attached",
+              threadId,
+              occurredAt: now,
+              payload: providerSession,
+            },
+            {
+              id: EventId.make("event:user-auto-queues:provider-thread"),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: now,
+              payload: { ...providerThread, providerSessionId: sessionId, status: "active" },
+            },
+            {
+              id: EventId.make("event:user-auto-queues:run-running"),
+              type: "run.updated",
+              threadId,
+              runId: firstRun.id,
+              occurredAt: now,
+              payload: { ...firstRun, status: "running", startedAt: now },
+            },
+            {
+              id: EventId.make("event:user-auto-queues:turn-running"),
+              type: "provider-turn.updated",
+              threadId,
+              runId: firstRun.id,
+              occurredAt: now,
+              payload: {
+                id: ProviderTurnId.make("provider-turn:user-auto-queues:1"),
+                providerThreadId: providerThread.id,
+                nodeId: firstRun.rootNodeId!,
+                runAttemptId: firstRun.activeAttemptId!,
+                nativeTurnRef: {
+                  driver: adapter.driver,
+                  nativeId: "native:user-auto-queues:1",
+                  strength: "strong",
+                },
+                ordinal: 1,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+          ],
+        });
+        const sessionSpy = vi.spyOn(sessions, "get").mockReturnValue(
+          Effect.succeedSome({
+            providerSession,
+          } as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => sessionSpy.mockRestore()));
+
+        const followUpMessageId = MessageId.make("message:user-auto-queues:2");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("user-auto-queues:second"),
+          threadId,
+          messageId: followUpMessageId,
+          text: "Idle-era auto send",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: "auto",
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const after = yield* projections.getThreadProjection(threadId);
+        const queuedRun = after.runs.find((run) => run.userMessageId === followUpMessageId);
+        assert.equal(queuedRun?.status, "queued");
+        assert.isFalse(
+          after.turnItems.some(
+            (item) => item.type === "user_message" && item.inputIntent === "steer",
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("gates server-sent subagent follow-ups on continuesDelegatedWork", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const createSubagent = Effect.fnUntraced(function* (key: string) {
+      const parentThreadId = ThreadId.make(`thread:${key}:parent`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create-${key}-parent`),
+        threadId: parentThreadId,
+        projectId: ProjectId.make(`project:${key}`),
+        title: `Parent ${key}`,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`start-${key}-parent`),
+        threadId: parentThreadId,
+        messageId: MessageId.make(`message:${key}:parent`),
+        text: "Delegate work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const parentRun = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`delegate-${key}`),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: `Task ${key}`,
+        completionWake: "always",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const task = (yield* projections.getThreadProjection(parentThreadId)).subagents[0]!;
+      const childThreadId = task.childThreadId!;
+      const childRun = (yield* projections.getThreadRecords(childThreadId, ["runs"])).runs[0]!;
+      return { parentThreadId, task, childThreadId, childRun };
+    });
+
+    const settled = yield* createSubagent("continues-settled");
+    yield* eventSink.write({
+      commandId: CommandId.make("command:runtime-reconcile:continues-settled"),
+      events: [
+        {
+          id: EventId.make("event:continues-settled:child-completed"),
+          type: "run.updated",
+          threadId: settled.childThreadId,
+          runId: settled.childRun.id,
+          occurredAt: now,
+          payload: { ...settled.childRun, status: "completed", completedAt: now },
+        },
+        {
+          id: EventId.make("event:continues-settled:task-completed"),
+          type: "subagent.updated",
+          threadId: settled.parentThreadId,
+          occurredAt: now,
+          payload: {
+            ...settled.task,
+            status: "completed",
+            result: "Initial result.",
+            completedAt: now,
+          },
+        },
+      ],
+    });
+
+    const adminMessageId = MessageId.make("message:continues-settled:admin");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("continues-settled:admin"),
+      threadId: settled.childThreadId,
+      messageId: adminMessageId,
+      text: "Admin note without flag",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "server",
+    });
+    const afterAdminParent = yield* projections.getThreadRecords(settled.parentThreadId, [
+      "subagents",
+    ]);
+    assert.lengthOf(afterAdminParent.subagents, 1);
+    const adminRun = (yield* projections.getThreadRecords(settled.childThreadId, [
+      "runs",
+    ])).runs.find((run) => run.userMessageId === adminMessageId)!;
+    assert.isUndefined(adminRun.delegatedTaskId);
+    yield* eventSink.write({
+      commandId: CommandId.make("command:runtime-reconcile:continues-admin-completed"),
+      events: [
+        {
+          id: EventId.make("event:continues-settled:admin-completed"),
+          type: "run.updated",
+          threadId: settled.childThreadId,
+          runId: adminRun.id,
+          occurredAt: now,
+          payload: { ...adminRun, status: "completed", completedAt: now },
+        },
+      ],
+    });
+
+    const resumeOneMessageId = MessageId.make("message:continues-settled:resume-1");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("continues-settled:resume-1"),
+      threadId: settled.childThreadId,
+      messageId: resumeOneMessageId,
+      text: "Resume delegated task",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "server",
+      continuesDelegatedWork: true,
+    });
+    const afterFirstResumeParent = yield* projections.getThreadRecords(settled.parentThreadId, [
+      "subagents",
+    ]);
+    assert.lengthOf(afterFirstResumeParent.subagents, 2);
+    const followupTask = afterFirstResumeParent.subagents.find(
+      (candidate) => candidate.id !== settled.task.id,
+    )!;
+    assert.equal(followupTask.origin, "app_owned");
+    assert.equal(followupTask.childThreadId, settled.childThreadId);
+    const resumeOneRun = (yield* projections.getThreadRecords(settled.childThreadId, [
+      "runs",
+    ])).runs.find((run) => run.userMessageId === resumeOneMessageId)!;
+    assert.equal(resumeOneRun.delegatedTaskId, followupTask.id);
+
+    const resumeTwoMessageId = MessageId.make("message:continues-settled:resume-2");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("continues-settled:resume-2"),
+      threadId: settled.childThreadId,
+      messageId: resumeTwoMessageId,
+      text: "Second resume while follow-up is open",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "server",
+      continuesDelegatedWork: true,
+    });
+    const afterSecondResumeParent = yield* projections.getThreadRecords(settled.parentThreadId, [
+      "subagents",
+    ]);
+    assert.lengthOf(afterSecondResumeParent.subagents, 2);
+    const childRunsAfterSecond = (yield* projections.getThreadRecords(settled.childThreadId, [
+      "runs",
+    ])).runs;
+    const resumeTwoRun = childRunsAfterSecond.find(
+      (run) => run.userMessageId === resumeTwoMessageId,
+    )!;
+    assert.equal(resumeOneRun.delegatedTaskId, followupTask.id);
+    assert.equal(resumeTwoRun.delegatedTaskId, followupTask.id);
+
+    const unsettled = yield* createSubagent("continues-unsettled");
+    const unsettledResumeMessageId = MessageId.make("message:continues-unsettled:resume");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("continues-unsettled:resume"),
+      threadId: unsettled.childThreadId,
+      messageId: unsettledResumeMessageId,
+      text: "Continue before original settled",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "server",
+      continuesDelegatedWork: true,
+    });
+    assert.lengthOf(
+      (yield* projections.getThreadRecords(unsettled.parentThreadId, ["subagents"])).subagents,
+      1,
+    );
+    const unsettledResumeRun = (yield* projections.getThreadRecords(unsettled.childThreadId, [
+      "runs",
+    ])).runs.find((run) => run.userMessageId === unsettledResumeMessageId)!;
+    assert.isUndefined(unsettledResumeRun.delegatedTaskId);
+    yield* eventSink.write({
+      commandId: CommandId.make("command:runtime-reconcile:continues-unsettled"),
+      events: [
+        {
+          id: EventId.make("event:continues-unsettled:first-reply"),
+          type: "message.updated",
+          threadId: unsettled.childThreadId,
+          runId: unsettled.childRun.id,
+          occurredAt: now,
+          payload: {
+            id: MessageId.make("message:continues-unsettled:first-reply"),
+            threadId: unsettled.childThreadId,
+            runId: unsettled.childRun.id,
+            nodeId: unsettled.childRun.rootNodeId!,
+            createdBy: "agent",
+            creationSource: "server",
+            role: "assistant",
+            text: "First attempt draft.",
+            attachments: [],
+            streaming: false,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make("event:continues-unsettled:first-completed"),
+          type: "run.updated",
+          threadId: unsettled.childThreadId,
+          runId: unsettled.childRun.id,
+          occurredAt: now,
+          payload: { ...unsettled.childRun, status: "completed", startedAt: now, completedAt: now },
+        },
+        {
+          id: EventId.make("event:continues-unsettled:resume-reply"),
+          type: "message.updated",
+          threadId: unsettled.childThreadId,
+          runId: unsettledResumeRun.id,
+          occurredAt: now,
+          payload: {
+            id: MessageId.make("message:continues-unsettled:resume-reply"),
+            threadId: unsettled.childThreadId,
+            runId: unsettledResumeRun.id,
+            nodeId: unsettledResumeRun.rootNodeId!,
+            createdBy: "agent",
+            creationSource: "server",
+            role: "assistant",
+            text: "Settled from resumed run.",
+            attachments: [],
+            streaming: false,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make("event:continues-unsettled:resume-completed"),
+          type: "run.updated",
+          threadId: unsettled.childThreadId,
+          runId: unsettledResumeRun.id,
+          occurredAt: now,
+          payload: {
+            ...unsettledResumeRun,
+            status: "completed",
+            startedAt: now,
+            completedAt: now,
+          },
+        },
+      ],
+    });
+    yield* orchestrator.recoverDelegatedTasks;
+    const settledFromResume = (yield* projections.getThreadRecords(unsettled.parentThreadId, [
+      "subagents",
+    ])).subagents;
+    assert.lengthOf(settledFromResume, 1);
+    assert.equal(settledFromResume[0]?.status, "completed");
+    assert.include(settledFromResume[0]?.result ?? "", "Settled from resumed run.");
+
+    const held = yield* createSubagent("continues-held-queue");
+    const queuedUserMessageId = MessageId.make("message:continues-held-queue:queued");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("continues-held-queue:queue"),
+      threadId: held.childThreadId,
+      messageId: queuedUserMessageId,
+      text: "Queued before stop",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "run.interrupt",
+      commandId: CommandId.make("continues-held-queue:stop"),
+      threadId: held.childThreadId,
+      runId: held.childRun.id,
+      holdQueue: true,
+    });
+    const heldBefore = (yield* projections.getThreadRecords(held.childThreadId, [
+      "runs",
+    ])).runs.find((run) => run.userMessageId === queuedUserMessageId)!;
+    assert.equal(heldBefore.status, "queued");
+    assert.equal(heldBefore.queueHeld, true);
+
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("continues-held-queue:outbox"),
+      threadId: held.childThreadId,
+      messageId: MessageId.make("message:continues-held-queue:outbox"),
+      text: "Outbox resume with user actor",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "server",
+      continuesDelegatedWork: true,
+    });
+    const heldAfter = (yield* projections.getThreadRecords(held.childThreadId, ["runs"])).runs.find(
+      (run) => run.userMessageId === queuedUserMessageId,
+    )!;
+    assert.equal(heldAfter.status, "queued");
+    assert.equal(heldAfter.queueHeld, true);
   }).pipe(Effect.provide(layerTest)),
 );
 

@@ -135,6 +135,11 @@ const TIERS = {
   workerN: policyFor("worker", 3),
 } as const;
 
+const FANOUT = makeAgentPolicy({
+  ...policyFor("lead", 1),
+  workerPart: "mechanical-implementer",
+});
+
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 const sha256 = async (text: string) =>
   Array.from(
@@ -161,17 +166,17 @@ const proxyLine = (policy?: AgentPolicy) => {
   return prompt.slice(start, prompt.indexOf("\n", start));
 };
 
-// sha256 and byte length of each section on main (5803e48ca5), without and with nativeSubagents.
+// sha256 and byte length of each section on main (5803e48ca5) plus the Umcode thread link, process-lifetime and `threadId` wording, without and with nativeSubagents.
 const MAIN_SECTIONS: Array<[number, string]> = [
-  [1197, "44b89045ef7b3a961f05077ef3764896e264d56cea607e4cd21bbd23e4d5302e"],
-  [1752, "74c059dc589f2ae262039aad71fe9c5fa014368dad39f5202e774031248bb5e7"],
+  [1226, "805b2ab1e9f83c47e79359fcdeef7c83ecef33254314019ef5fe08a7d52d39ba"],
+  [2153, "3052f7a853e9a99592836a47b312595338f625da80919d53a76ebb445794a6ac"],
   [867, "ac7bb65afd9126b9de59b27c3cf4643f702f3b0cbe65b99af149014fe6ec7597"],
 ];
 const MAIN_NATIVE_FIRST: [number, string] = [
-  1508,
-  "30987e5b81dd7b078848180c7e80c439a03c6ef7eb03c12410fcc6142a28b478",
+  1537,
+  "9c045da56d3d607613fa3e0f09f51f0487884c212358be51f15947bf5b371a61",
 ];
-const MAIN_FULL = "80def8505d5217e1606fe5ef54802df85e90a6a6d96205f1d9c7a35cd54bf1a9";
+const MAIN_FULL = "9c34ab38f225ee27a607c81dcd51ca3af3a58b4e0afa6b20db42d34aaaa64626";
 const MAIN_PROXY =
   "Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.";
 
@@ -216,13 +221,96 @@ describe("T3 orchestration instructions by agent policy", () => {
     assert.equal(proxyLine(TIERS.root), MAIN_PROXY);
   });
 
+  it("tells every tier to paste thread links as plain Markdown, never in backticks", () => {
+    for (const policy of [undefined, ...Object.values(TIERS), FANOUT]) {
+      assert.include(textOf(policy), "never wrap it in backticks");
+    }
+  });
+
+  it("tells every tier a server restart stops its processes and not to escape with systemd-run", () => {
+    for (const policy of [undefined, ...Object.values(TIERS), FANOUT]) {
+      const sections = sectionsOf(policy).filter((section) =>
+        section.includes("A T3 Code server restart or update stops every process you started"),
+      );
+      assert.lengthOf(sections, 1);
+      assert.include(
+        sections[0],
+        "Never escape that with systemd-run, tmux, screen or a user service: the process leaks and runs in the desktop session. Make long runs resumable (write progress and output to files) and restart them after a resume.",
+      );
+      assert.isBelow(bytes(sections[0]!), 4000);
+    }
+  });
+
   it("keeps every section of every tier under Codex's 4,000-byte entry limit", () => {
-    for (const policy of [undefined, ...Object.values(TIERS)]) {
+    const fanout2 = makeAgentPolicy({
+      ...policyFor("lead", 2),
+      workerPart: "mechanical-implementer",
+    });
+    const fanoutMax2 = makeAgentPolicy({ ...FANOUT, maxDepth: 2 });
+    const policies = [undefined, ...Object.values(TIERS), FANOUT, fanout2, fanoutMax2];
+    for (const policy of policies) {
       for (const section of sectionsOf(policy)) {
-        assert.isAtMost(bytes(section), 4000);
+        assert.isBelow(bytes(section), 4000);
       }
     }
-    for (const section of sectionsOf(TIERS.root)) assert.isAtMost(bytes(section), 3200);
+  });
+
+  it("tells root and leads to pick a role by the kind of work, and a fan-out to use its worker part", () => {
+    for (const tier of [TIERS.root, TIERS.lead1, TIERS.leadN]) {
+      const [section] = sectionsOf(tier);
+      assert.include(section, "- Pick by the kind of work, not its size. **Mechanical**:");
+      assert.include(section, "Delegate it to `fanout-orchestrator` with the recipe");
+      assert.include(section, "**Mixed**: land one instance with `implementer`");
+      assert.notInclude(section, "You are a fan-out");
+    }
+    const [fanout] = sectionsOf(FANOUT);
+    assert.include(
+      fanout,
+      "- You are a fan-out: send each mechanical lane to your worker part `mechanical-implementer`, `implementer` only for a lane that needs a per-site decision; for a very large wave, shard it into a few `fanout-orchestrator` children with disjoint file sets, each running its own workers. Launch the whole wave in one turn and end it: results reach you together in one wake; a child's question still wakes you at once.",
+    );
+    assert.notInclude(fanout, "Pick by the kind of work");
+    for (const tier of [TIERS.worker1, TIERS.workerN]) {
+      const [section] = sectionsOf(tier);
+      assert.notInclude(section, "Pick by the kind of work");
+      assert.notInclude(section, "You are a fan-out");
+    }
+  });
+
+  it("lets only a depth-1 fan-out with room below it shard a very large wave", () => {
+    const fanoutAt = (depth: number, maxDepth: number) =>
+      makeAgentPolicy({
+        ...policyFor("lead", depth),
+        maxDepth,
+        workerPart: "mechanical-implementer",
+      });
+    const shard = "shard it into a few `fanout-orchestrator` children with disjoint file sets";
+    assert.include(sectionsOf(fanoutAt(1, 3))[0], shard);
+    assert.notInclude(sectionsOf(fanoutAt(1, 3))[0], "never another fan-out");
+    for (const [depth, maxDepth] of [
+      [2, 3],
+      [1, 2],
+    ] as const) {
+      const [section] = sectionsOf(fanoutAt(depth, maxDepth));
+      assert.include(
+        section,
+        "`implementer` only for a lane that needs a per-site decision, never another fan-out.",
+      );
+      assert.notInclude(section, "fanout-orchestrator");
+    }
+  });
+
+  it("tells root and leads, never workers, that a restart notice does not cover Umcode delegates", () => {
+    const restartNotice =
+      "After a restart, a provider notice that your subagents or background tasks were stopped covers only your own shells and native subagents.";
+    for (const [name, tier] of Object.entries(TIERS)) {
+      const [, tools] = sectionsOf(tier);
+      assert.equal(tools!.includes(restartNotice), tier.kind !== "worker", name);
+      assert.equal(textOf(tier).includes("`Tree holds`"), tier.kind !== "worker", name);
+    }
+    assert.include(sectionsOf(TIERS.root)[1], "check there before relaunching any.");
+    assert.notInclude(sectionsOf(TIERS.root)[0], restartNotice);
+    assert.include(sectionsOf(FANOUT)[1], restartNotice);
+    assert.notInclude(textOf(undefined), restartNotice);
   });
 
   it("offers t3_orch_guidelines to the root and to delegating leads, never to workers", () => {
@@ -295,14 +383,14 @@ describe("T3 orchestration instructions by agent policy", () => {
     const [section] = sectionsOf(TIERS.root);
     for (const part of [
       "Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`)",
-      "large read-only audit/research sweeps (>3 parallel auditors)",
+      "including large read-only audit/research sweeps",
       "delegate straight to a worker role only for one small, single-area task",
       "quick reads and triage yourself",
       "`delegate_task` only for a specific model or a linked environment",
       "Native subagent and Workflow tools are off",
       "Message your own agents only with `t3_orch_send`: prefer your direct children",
       "`t3_thread_send` is only for threads outside your tree",
-      "with `t3_orch_send` on its `childThreadId`",
+      "with `t3_orch_send` `threadId` set to the delegate result's `childThreadId`",
       "`freshReview` with a `reason`",
       "`task_cancel`",
       "end your turn while delegates run",
@@ -314,6 +402,32 @@ describe("T3 orchestration instructions by agent policy", () => {
       assert.include(section, part);
     }
     assert.notInclude(section, "ask_parent");
+  });
+
+  it("sends mid-to-large tasks to a lead from root and slices them or gives a sub-lead from a lead, under the byte limit", () => {
+    const [root] = sectionsOf(TIERS.root);
+    for (const part of [
+      "A mid-to-large task (about 5+ files, several modules or layers, several steps or review rounds, or >3 parallel workers or auditors",
+      "MUST go to its own `lead`",
+      "never hand it whole to one worker (`implementer`, `high-reasoning-implementer`)",
+      "never fan out many workers from root",
+      "(about 1-4 files, one lane)",
+    ]) {
+      assert.include(root, part);
+    }
+    for (const lead of [TIERS.lead1, TIERS.leadN]) {
+      const [section] = sectionsOf(lead);
+      for (const part of [
+        "never hand a mid-to-large task (about 5+ files or across layers) whole to one implementer",
+        "narrow disjoint lanes (1-4 files each)",
+        "give a mid-to-large multi-part sub-track its own sub-`lead`",
+      ]) {
+        assert.include(section, part);
+      }
+    }
+    for (const tier of [TIERS.root, TIERS.lead1, TIERS.leadN]) {
+      for (const section of sectionsOf(tier)) assert.isBelow(bytes(section), 4000);
+    }
   });
 
   it("drops the contradicting generic bullets for every policy kind", () => {
@@ -339,10 +453,10 @@ describe("T3 orchestration instructions by agent policy", () => {
         "Slice before you delegate",
         "`t3_orch_plan`",
         '`plan_init` `workspace:{mode:"shared"}`',
-        "Never hand a whole feature to one implementer",
+        "never hand a mid-to-large task (about 5+ files or across layers) whole to one implementer",
         "`t3_orch_delegate`",
         "Message your own agents only with `t3_orch_send`, preferably your direct children",
-        "with `t3_orch_send` on its `childThreadId`",
+        "with `t3_orch_send` `threadId` set to the delegate result's `childThreadId`",
         "`t3_orch_question answer`",
         "`t3_orch_question escalate`",
         "`t3_orch_ask_parent`",
@@ -459,5 +573,6 @@ describe("T3 orchestration instructions by agent policy", () => {
     assert.isTrue(policyFor("root", 0).canAskUser);
     assert.match(base.key, /^v2:lead:1\/3:s1:t0:u1$/);
     assert.isFalse(base.nativeSubagents);
+    assert.equal(FANOUT.key, "v2:lead:1/3:s1:t0:u1:w:mechanical-implementer");
   });
 });

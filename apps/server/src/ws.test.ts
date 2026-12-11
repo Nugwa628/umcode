@@ -69,7 +69,12 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
 import * as Ws from "./ws.ts";
-import { RpcGroup, RpcMessage, RpcServer } from "effect/rpc";
+import {
+  FORK_ORCH_WS_METHODS,
+  type ForkOrchStreamItem,
+} from "@t3tools/contracts/fork/orchestrationStream";
+import { RpcClient, RpcGroup, RpcMessage, RpcSerialization, RpcServer } from "effect/rpc";
+import * as Socket from "effect/socket/Socket";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
@@ -197,6 +202,8 @@ import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
+import * as ForkFrontsStore from "./fork/fronts/store.ts";
+import * as ForkOrchHub from "./fork/orchestration/opsHub.ts";
 import {
   layerWsRpc,
   resolveOpenDiscoveryForConfig,
@@ -545,17 +552,17 @@ it.effect("shell groups read distinct threads once and keep each event's own seq
         ),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           listActiveSubagentThreadIds: () => Effect.succeed([]),
-          getShellSnapshot: (options?: { readonly threadIds?: ReadonlyArray<string> }) =>
+          getThreadShells: (threadIds: ReadonlyArray<string>) =>
             Effect.suspend(() => {
-              shellReads.push(options?.threadIds);
+              shellReads.push(threadIds);
               return batchFails
                 ? Effect.fail("batch failed")
-                : Effect.succeed({
-                    schemaVersion: 1,
-                    snapshotSequence: Number.MAX_SAFE_INTEGER,
-                    threads: [shell("thread:active")],
-                    archivedThreads: [shell("thread:archived", now)],
-                  });
+                : Effect.succeed(
+                    new Map([
+                      ["thread:active", shell("thread:active")],
+                      ["thread:archived", shell("thread:archived", now)],
+                    ]),
+                  );
             }),
           getThreadShell: (threadId: string) =>
             Effect.sync(() => {
@@ -1071,6 +1078,8 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(LayoutCommandApprovalWrites.LayoutCommandApprovalWrites)({}),
   Layer.mock(WorkspaceFileSystem.WorkspaceFileSystem)({}),
   Layer.mock(WorktreeSetupTracker.WorktreeSetupTracker)({}),
+  Layer.mock(ForkOrchHub.ForkOrchHub)({}),
+  Layer.mock(ForkFrontsStore.FrontsStore)({}),
   FeatureFlags.layerTest(),
 );
 
@@ -3419,4 +3428,136 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
     );
     assert.deepEqual(calls, []);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+it.live("routes fork.orchestration.subscribe through Ws.layer over a real WebSocket", () =>
+  Effect.gen(function* () {
+    const rootId = ThreadId.make("thread:ws-fork-root");
+    const liveDelta = yield* Queue.unbounded<ForkOrchStreamItem>();
+    const services = Layer.mergeAll(
+      layerUnusedConfigRpcServices,
+      Layer.mock(ServerBrowser.ServerBrowser)({
+        profileReporter: Effect.succeed(() => Effect.void),
+      }),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        authenticateWebSocketUpgrade: () =>
+          Effect.succeed({
+            sessionId: AuthSessionId.make("fork-ws-registration"),
+            subject: "one-time-token",
+            method: "bearer-access-token",
+            scopes: [AuthOrchestrationReadScope],
+          }),
+      }),
+      Layer.mock(SessionStore.SessionStore)({
+        cookieName: "fork-ws-test",
+        legacyCookieName: undefined,
+        markConnected: () => Effect.void,
+        markDisconnected: () => Effect.void,
+        awaitInvalidation: () => Effect.never,
+      }),
+      Layer.mock(AnalyticsService.AnalyticsService)({
+        record: () => Effect.succeed(true),
+        recordOwners: () => Effect.void,
+      }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: process.cwd() }),
+      Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (id) =>
+          Effect.succeed(
+            id === rootId ? ({ id: rootId, deletedAt: null } as OrchestrationV2ThreadShell) : null,
+          ),
+      }),
+      Layer.mock(ForkOrchHub.ForkOrchHub)({
+        subscribe: () =>
+          Stream.concat(
+            Stream.fromIterable<ForkOrchStreamItem>([
+              { _tag: "bound", threadId: rootId, rootThreadId: rootId },
+              { _tag: "snapshot", rootThreadId: rootId, rev: 1, sections: {} },
+            ]),
+            Stream.fromQueue(liveDelta),
+          ),
+      }),
+      Layer.mock(ForkFrontsStore.FrontsStore)({
+        changes: () => Stream.make(3),
+      }),
+      Layer.mock(VcsProcess.VcsProcess)({
+        run: (input) =>
+          Effect.fail(
+            new VcsProcessSpawnError({
+              operation: input.operation,
+              command: input.command,
+              cwd: input.cwd,
+              cause: "No VCS commands in fork WS registration test",
+            }),
+          ),
+      }),
+      ProviderInstallationGate.layer,
+      FetchHttpClient.layer,
+    );
+    const serverContext = yield* Layer.build(
+      HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+        Layer.provideMerge(
+          NodeHttpServer.layer(NodeHttp.createServer, {
+            host: "127.0.0.1",
+            port: 0,
+            websocket: { perMessageDeflate: false },
+          }),
+        ),
+        Layer.provide(services),
+        Layer.provide(layerConfigSources),
+      ),
+    );
+    const httpServer = Context.get(serverContext, HttpServer.HttpServer);
+    const wsUrl = `${HttpServer.formatAddress(httpServer.address).replace(/^http/, "ws")}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`;
+    const wsCtorLayer = Layer.succeed(
+      Socket.WebSocketConstructor,
+      (url) =>
+        new WebSocket(url, {
+          origin: "t3code://app",
+        }) as unknown as globalThis.WebSocket,
+    );
+    const protocolContext = yield* Layer.build(
+      RpcClient.layerProtocolSocket().pipe(
+        Layer.provide(
+          Socket.layerWebSocket(wsUrl, { openTimeout: "10 seconds" }).pipe(
+            Layer.provide(wsCtorLayer),
+          ),
+        ),
+        Layer.provide(RpcSerialization.layerJson),
+      ),
+    );
+    const client = yield* RpcClient.make(WsRpcGroup).pipe(Effect.provide(protocolContext));
+    const received = yield* Queue.unbounded<ForkOrchStreamItem>();
+    const consumer = yield* Effect.forkScoped(
+      Stream.runForEach(
+        client[FORK_ORCH_WS_METHODS.subscribe]({
+          roots: [{ threadId: rootId, interests: ["todos"] }],
+          modes: false,
+          frontsThreadIds: [rootId],
+        }),
+        (item) => Queue.offer(received, item),
+      ),
+    );
+    const initial = [
+      yield* Queue.take(received),
+      yield* Queue.take(received),
+      yield* Queue.take(received),
+    ];
+    assert.isTrue(initial.some((item) => item._tag === "bound" && item.rootThreadId === rootId));
+    assert.isTrue(initial.some((item) => item._tag === "snapshot" && item.rev === 1));
+    assert.isTrue(
+      initial.some(
+        (item) => item._tag === "fronts" && item.threadId === rootId && item.revision === 3,
+      ),
+    );
+    yield* Queue.offer(liveDelta, { _tag: "resync", rootThreadId: rootId });
+    assert.deepEqual(yield* Queue.take(received), { _tag: "resync", rootThreadId: rootId });
+    yield* Fiber.interrupt(consumer);
+  }).pipe(Effect.scoped),
 );

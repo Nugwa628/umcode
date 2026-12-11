@@ -8,6 +8,9 @@ import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { liveDelegation } from "./agentPolicy.ts";
 import { requireMember } from "./gate.ts";
+import { adoptPlanRun } from "./planAdopt.ts";
+import { compactPlan } from "./planCompact.ts";
+import { getPlanFindings } from "./planFindings.ts";
 import {
   addPlanDecision,
   addPlanFinding,
@@ -19,6 +22,7 @@ import {
   getPlanTree,
   getPlanValidate,
   initPlan,
+  mutatePlan,
   removePlanNode,
   updatePlanFinding,
   updatePlanNode,
@@ -40,6 +44,7 @@ import { orchestrationMembersOnly, refusalText } from "./visibility.ts";
 const READ_ACTIONS: ReadonlySet<PlanToolAction> = new Set([
   "plan_tree",
   "plan_full",
+  "plan_findings",
   "plan_ready",
   "plan_validate",
   "plan_brief",
@@ -50,6 +55,7 @@ const READ_ACTIONS: ReadonlySet<PlanToolAction> = new Set([
 const REVIEWER_ACTIONS: ReadonlySet<PlanToolAction> = new Set([
   "plan_tree",
   "plan_full",
+  "plan_findings",
   "plan_brief",
   "plan_validate",
   "plan_ready",
@@ -62,11 +68,43 @@ const REVIEWER_ACTIONS: ReadonlySet<PlanToolAction> = new Set([
 const REVIEWER_ONLY_TEXT =
   "As a spec-reviewer you can read the plan (plan_tree, plan_full, plan_brief, …) and record a verdict with plan_approve or plan_reject; put problems in the plan_reject note.";
 
+const WORKER_ACTIONS: ReadonlySet<PlanToolAction> = new Set([...READ_ACTIONS, "finding_add"]);
+
+export const WORKER_ONLY_TEXT =
+  "You can read the plan (plan_tree, plan_full, plan_brief, …) and record findings with finding_add; ask your parent with t3_orch_ask_parent for anything else.";
+
 const isReadAction = (input: PlanToolInput): boolean => READ_ACTIONS.has(input.action);
+
+const PLAN_MUTATE_DISALLOWED_FIELDS = [
+  "nodeId",
+  "title",
+  "kind",
+  "status",
+  "dependsOn",
+  "gates",
+  "ownedFiles",
+  "produces",
+  "consumes",
+  "allowEmpty",
+  "artifactPath",
+  "notes",
+  "spec",
+  "sortKey",
+  "reviewSlot",
+  "exclusiveResource",
+  "threadId",
+  "baseRef",
+  "attestedSha",
+  "nodes",
+  "includeDone",
+  "statuses",
+  "nodeIds",
+  "carryOverActive",
+] as const satisfies ReadonlyArray<keyof PlanToolInput>;
 
 const PlanTool = Tool.make("t3_orch_plan", {
   description:
-    'The orchestration plan for this tree: a DAG of nodes (seam, lane, build, review, decision) with owned files, interfaces, findings and owner decisions. Read: plan_tree (live tree, open-front counts and review state), plan_full (every node with its stored fields, paged by cursor), plan_ready, plan_validate (Gate-1), plan_brief, plan_coverage, plan_decisions. Coordinator only: plan_init, plan_add_node, plan_update_node, plan_remove_node, plan_policy, plan_verify_lane (marks file-owning nodes done), finding_update. Put reviewed plan instructions in spec (notes is the runtime log). Review gate: t3_orch_delegate a "spec-reviewer", plan_request_review {threadId} assigns it, then t3_orch_send it the assignment; work-node launches need an approved plan (review nodes are never gated), and a structural edit makes the plan unreviewed again. The owner can also approve in the Plan tab. The assigned spec-reviewer reads with plan_full and records plan_approve or plan_reject {planId, reviewRevision, reviewGeneration, note} using the values from its plan_full result. Anyone: finding_add (on work or review nodes). Root and depth-1 leads: decision_add (optional context and supersedesDecisionId). Only the owner resolves decisions or defers findings, in the Ops dock. Launch a ready node with t3_orch_delegate planNodeId. Workspace: plan_init `workspace:{mode:"shared",path}` runs every lane in one existing checkout instead of a worktree each; verify then diffs content snapshots, ignores gitignored files, and reports siblings\' concurrent edits as foreign (informational, non-blocking: launch all disjoint ready lanes in parallel; only strays fail verify). `ambientFiles` (shared only) are globs such as lockfiles that any lane may touch. Direct completion: plan_init nodes may start `status:"done"`, and plan_update_node moves pending to done once prerequisites are done and no findings are open; file-owning nodes need notes and no launch history (adopted work), `attestedSha` names a commit that exists in the workspace. `reviewSlot` on a review node names one persistent reviewer that later review nodes of the slot reuse; one running node per slot.',
+    'Plan DAG. Node kinds: seam, lane, build, review, decision, hotfix (urgent fix, never waits for review; order it with nodes sharing ownedFiles). Read: plan_tree (hides done; includeDone:true expands), plan_full (statuses filter, cursor), plan_findings (open+assigned default; filters status, nodeId, severity), plan_ready, plan_validate, plan_brief, plan_decisions. Coordinator: plan_init (replace:true + carryOverActive:true replans in place keeping active nodes/findings), plan_add_node, plan_update_node, plan_remove_node, plan_mutate, plan_compact (folds done nodes into a milestone while running), plan_adopt_run (binds an ad-hoc child thread), plan_policy, plan_verify_lane, finding_update. expectedRevision: planRevision for plan_mutate, plan_compact; node revision for plan_update_node, plan_adopt_run. spec holds reviewed instructions; notes is the runtime log. Review: t3_orch_delegate a spec-reviewer, plan_request_review {threadId}, t3_orch_send it; it reads plan_full, then plan_approve or plan_reject {planId, reviewRevision, reviewGeneration, note}. Adding/editing work nodes marks only those pending review; approved unchanged nodes stay launchable. Adding a dependency needs no review; review and hotfix nodes are never gated. finding_add: anyone. decision_add: root and depth-1 leads. The owner resolves decisions and defers findings in the Ops dock. Launch ready nodes with t3_orch_delegate planNodeId. attestedSha accepts short SHAs (7-64 hex). Shared workspace (workspace:{mode:"shared",path}): disjoint lanes run in parallel, foreign sibling edits are informational, ambientFiles allowed for all lanes. reviewSlot: one reviewer reused for at most 3 reviews (1 + 2 re-checks). exclusiveResource: one running holder.',
   parameters: PlanToolInput,
   success: PlanToolResult,
   failure: OrchestratorMcpFailure,
@@ -132,13 +170,10 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
       row.deletedAt === null &&
       row.rootThreadId === rootThreadId &&
       row.roleSlug === "spec-reviewer";
-    if (!live.canDelegate && !isReviewer) {
-      return yield* invalid(
-        "t3_orch_plan is for the coordinator, leads and assigned spec-reviewers. Ask your parent with t3_orch_ask_parent.",
-      );
-    }
-    if (isReviewer && !REVIEWER_ACTIONS.has(input.action)) {
-      return yield* invalid(REVIEWER_ONLY_TEXT);
+    if (isReviewer) {
+      if (!REVIEWER_ACTIONS.has(input.action)) return yield* invalid(REVIEWER_ONLY_TEXT);
+    } else if (!live.canDelegate && !WORKER_ACTIONS.has(input.action)) {
+      return yield* invalid(WORKER_ONLY_TEXT);
     }
   }
 
@@ -153,7 +188,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
     case "plan_init": {
       yield* requireRoot(callerKind, input.action);
       const title = yield* needs(input.title, "plan_init requires title.");
-      const view = yield* initPlan({
+      const { warning, ...view } = yield* initPlan({
         rootThreadId,
         callerId,
         title,
@@ -163,6 +198,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         nodes: input.nodes,
         workspace: input.workspace,
         ambientFiles: input.ambientFiles,
+        carryOverActive: input.carryOverActive,
       });
       return {
         action: "plan_init",
@@ -171,6 +207,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         view,
         gate: view.gate,
         counts: view.counts,
+        ...(warning === undefined ? {} : { warning }),
       } satisfies PlanToolResult;
     }
 
@@ -184,6 +221,9 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
       }
       if (input.reviewSlot === null) {
         return yield* invalid("plan_add_node reviewSlot cannot be null.");
+      }
+      if (input.exclusiveResource === null) {
+        return yield* invalid("plan_add_node exclusiveResource cannot be null.");
       }
       const added = yield* addPlanNode({
         rootThreadId,
@@ -203,6 +243,9 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
           ...(input.spec === undefined ? {} : { spec: input.spec }),
           ...(input.sortKey === undefined ? {} : { sortKey: input.sortKey }),
           ...(input.reviewSlot === undefined ? {} : { reviewSlot: input.reviewSlot }),
+          ...(input.exclusiveResource === undefined
+            ? {}
+            : { exclusiveResource: input.exclusiveResource }),
         },
       });
       return {
@@ -212,6 +255,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         node: added.node,
         gate: added.view.gate,
         counts: added.view.counts,
+        ...(added.warning === undefined ? {} : { warning: added.warning }),
       } satisfies PlanToolResult;
     }
 
@@ -247,6 +291,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         baseRef: input.baseRef,
         attestedSha: input.attestedSha,
         reviewSlot: input.reviewSlot,
+        exclusiveResource: input.exclusiveResource,
       });
       return {
         action: "plan_update_node",
@@ -255,6 +300,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         node: updated.node,
         gate: updated.view.gate,
         counts: updated.view.counts,
+        ...(updated.warning !== undefined ? { warning: updated.warning } : {}),
       } satisfies PlanToolResult;
     }
 
@@ -277,6 +323,39 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
       } satisfies PlanToolResult;
     }
 
+    case "plan_mutate": {
+      yield* requireRoot(callerKind, input.action);
+      const extraFields = PLAN_MUTATE_DISALLOWED_FIELDS.filter(
+        (field) => input[field] !== undefined,
+      );
+      if (extraFields.length > 0) {
+        return yield* invalid(
+          `plan_mutate takes ops instead of top-level node fields (${extraFields.join(", ")}).`,
+        );
+      }
+      const ops = yield* needs(input.ops, "plan_mutate requires ops.");
+      const expectedRevision = yield* needs(
+        input.expectedRevision,
+        "plan_mutate requires expectedRevision (planRevision).",
+      );
+      const mutated = yield* mutatePlan({
+        rootThreadId,
+        planId: input.planId,
+        expectedRevision,
+        ops,
+      });
+      return {
+        action: "plan_mutate",
+        planId: mutated.planId,
+        planRevision: mutated.planRevision,
+        nodes: mutated.nodes,
+        removedNodeIds: mutated.removedNodeIds,
+        gate: mutated.view.gate,
+        counts: mutated.view.counts,
+        ...(mutated.warning === undefined ? {} : { warning: mutated.warning }),
+      } satisfies PlanToolResult;
+    }
+
     case "plan_policy": {
       yield* requireRoot(callerKind, input.action);
       const policy = yield* needs(input.policy, "plan_policy requires policy.");
@@ -292,11 +371,14 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         planRevision: updated.planRevision,
         policy: updated.policy,
         policyRevision: updated.policyRevision,
+        ...(updated.warning !== undefined ? { warning: updated.warning } : {}),
       } satisfies PlanToolResult;
     }
 
     case "plan_tree": {
-      const res = yield* getPlanTree(rootThreadId, input.planId);
+      const res = yield* getPlanTree(rootThreadId, input.planId, {
+        includeDone: input.includeDone,
+      });
       return {
         action: "plan_tree",
         planId: res.planId,
@@ -314,6 +396,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         planId: input.planId,
         cursor: input.cursor,
         limit: input.limit,
+        statuses: input.statuses,
       });
       return res satisfies PlanToolResult;
     }
@@ -363,6 +446,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         planId: res.planId,
         ...(res.planRevision === undefined ? {} : { planRevision: res.planRevision }),
         ready: res.ready,
+        held: res.held,
         gate: res.view.gate,
         counts: res.view.counts,
       } satisfies PlanToolResult;
@@ -454,6 +538,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         planRevision: res.planRevision,
         finding: res.finding,
         counts: res.view.counts,
+        ...(res.warning !== undefined ? { warning: res.warning } : {}),
       } satisfies PlanToolResult;
     }
 
@@ -485,6 +570,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         planRevision: res.planRevision,
         finding: res.finding,
         counts: res.view.counts,
+        ...(res.warning !== undefined ? { warning: res.warning } : {}),
       } satisfies PlanToolResult;
     }
 
@@ -522,6 +608,81 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         node: res.node,
         counts: res.view.counts,
         ...(res.warning === undefined ? {} : { warning: res.warning }),
+      } satisfies PlanToolResult;
+    }
+
+    case "plan_compact": {
+      yield* requireRoot(callerKind, input.action);
+      const expectedRevision = yield* needs(
+        input.expectedRevision,
+        "plan_compact requires expectedRevision (planRevision).",
+      );
+      const res = yield* compactPlan({
+        rootThreadId,
+        callerId,
+        planId: input.planId,
+        expectedRevision,
+        nodeIds: input.nodeIds,
+        note: input.note ?? undefined,
+      });
+      return {
+        action: "plan_compact",
+        planId: res.planId,
+        planRevision: res.planRevision,
+        ...(res.node ? { node: res.node } : {}),
+        ...("warning" in res ? { warning: res.warning } : {}),
+      } satisfies PlanToolResult;
+    }
+
+    case "plan_findings": {
+      if (input.status !== undefined && !isFindingStatus(input.status)) {
+        return yield* invalid(
+          `Invalid finding status "${input.status}"; expected open, assigned, or verified_closed.`,
+        );
+      }
+      const res = yield* getPlanFindings({
+        rootThreadId,
+        planId: input.planId,
+        status: input.status,
+        nodeId: input.nodeId,
+        severity: input.severity,
+        cursor: input.cursor,
+        limit: input.limit,
+      });
+      return {
+        action: "plan_findings",
+        planId: res.planId,
+        ...(res.planRevision === undefined ? {} : { planRevision: res.planRevision }),
+        findings: res.findings,
+        ...(res.nextCursor === undefined ? {} : { nextCursor: res.nextCursor }),
+        findingCounts: res.counts,
+      } satisfies PlanToolResult;
+    }
+
+    case "plan_adopt_run": {
+      yield* requireRoot(callerKind, input.action);
+      const nodeId = yield* needs(input.nodeId, "plan_adopt_run requires nodeId.");
+      const threadId = yield* needs(input.threadId, "plan_adopt_run requires threadId.");
+      const expectedRevision = yield* needs(
+        input.expectedRevision,
+        "plan_adopt_run requires expectedRevision (node revision).",
+      );
+      const res = yield* adoptPlanRun({
+        rootThreadId,
+        callerId,
+        nodeId,
+        threadId,
+        expectedRevision,
+        ...(input.planId === undefined ? {} : { planId: input.planId }),
+        ...(input.baseRef === undefined ? {} : { baseRef: input.baseRef }),
+        ...(input.notes == null ? {} : { notes: input.notes }),
+      });
+      return {
+        action: "plan_adopt_run",
+        planId: res.planId,
+        planRevision: res.planRevision,
+        node: res.node,
+        ...(res.warning ? { warning: res.warning } : {}),
       } satisfies PlanToolResult;
     }
   }

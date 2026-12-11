@@ -19,8 +19,10 @@ import {
   barrierOver,
   raiseBarrier,
   reconcile,
+  releaseRefusedSlot,
   releaseSlot,
   reserveSlot,
+  resourceHeldText,
   scriptRequestKey,
   sweep,
   whileDispatching,
@@ -30,7 +32,7 @@ import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
 import { layerFile, OrchStore, OrchStoreError } from "./store.ts";
 import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
-import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
+import { loadRoles, resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
 import { resolveWorkerTerminalState } from "./workerTerminal.ts";
 import {
   WorkflowInputError,
@@ -96,6 +98,87 @@ it.effect("answers a replayed key with the same reservation, and counts it once"
     expect(yield* store.activeCount("root")).toBe(1);
   }).pipe(Effect.provide(env())),
 );
+
+it.effect("refuses a held exclusive resource and admits it again once released", () =>
+  Effect.gen(function* () {
+    const gpu = { exclusiveResource: "gpu-0" };
+    const first = yield* reserveSlot({ ...request("first"), ...gpu });
+    if (first._tag !== "Reserved") return expect.unreachable("expected a reserved slot");
+    expect(first.row.exclusiveResource).toBe("gpu-0");
+    expect(yield* reserveSlot({ ...request("first"), ...gpu })).toMatchObject({
+      _tag: "Reserved",
+      replay: true,
+    });
+    expect(yield* reserveSlot({ ...request("second"), ...gpu })).toEqual({
+      _tag: "ResourceHeld",
+      resource: "gpu-0",
+      holder: { kind: "delegate", threadId: null },
+    });
+    expect(yield* reserveSlot({ ...request("other"), exclusiveResource: "gpu-1" })).toMatchObject({
+      _tag: "Reserved",
+    });
+    yield* releaseSlot(first.row, "terminal");
+    expect(yield* reserveSlot({ ...request("second"), ...gpu })).toMatchObject({
+      _tag: "Reserved",
+      replay: false,
+    });
+  }).pipe(Effect.provide(env())),
+);
+
+it.effect("lets a routed failover attempt re-reserve the resource its refused attempt held", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const origin = "command:mcp:ns:delegate-task:routed-gpu";
+    const retry = `${origin}~1`;
+    const gpu = { exclusiveResource: "gpu-0" };
+    const attempt0 = yield* reserveSlot({ ...request(origin), ...gpu });
+    if (attempt0._tag !== "Reserved") return expect.unreachable("expected a reserved slot");
+    yield* store.claimRoute(
+      {
+        originCommandId: origin,
+        rootThreadId: "root",
+        activeAttempt: 0,
+        activeClientRequestId: origin,
+        activeCommandId: origin,
+        activeReservationId: attempt0.row.id,
+        targetJson: "null",
+        routeJson: "{}",
+      },
+      null,
+    );
+    expect(yield* reserveSlot({ ...request(retry), ...gpu })).toMatchObject({
+      _tag: "ResourceHeld",
+    });
+    expect(yield* store.refuseRoute(origin, 0, "[]")).toBe(true);
+    yield* releaseRefusedSlot(origin);
+    expect(yield* store.getReservation(attempt0.row.id)).toMatchObject({
+      state: "released",
+      releaseReason: "refused",
+    });
+    expect(yield* reserveSlot({ ...request(retry), ...gpu })).toMatchObject({
+      _tag: "Reserved",
+      row: { exclusiveResource: "gpu-0" },
+    });
+  }).pipe(Effect.provide(env())),
+);
+
+it("names the holding delegation or plan node in the resource refusal", () => {
+  const link = (threadId: string) => `[t](${threadId})`;
+  expect(resourceHeldText("gpu-0", { kind: "delegate", threadId: "child-1" }, link)).toBe(
+    'The resource "gpu-0" is held by delegation [t](child-1); wait until it finishes, then delegate again.',
+  );
+  expect(resourceHeldText("gpu-0", { kind: "delegate", threadId: null }, link)).toBe(
+    'The resource "gpu-0" is held by another delegation that is still starting; wait until it finishes, then delegate again.',
+  );
+  expect(
+    resourceHeldText("db.main", { kind: "node", nodeId: "bench", threadId: "node-t" }, link),
+  ).toBe(
+    'The resource "db.main" is held by running plan node "bench" ([t](node-t)); wait until it finishes, then delegate again.',
+  );
+  expect(resourceHeldText("db.main", { kind: "node", nodeId: "bench", threadId: null }, link)).toBe(
+    'The resource "db.main" is held by running plan node "bench"; wait until it finishes, then delegate again.',
+  );
+});
 
 it.effect("holds a linked reservation under a two hour lease", () =>
   Effect.gen(function* () {
@@ -646,6 +729,36 @@ it.effect("tells the dock when a lease expires on a sweep", () =>
   }).pipe(Effect.provide(env())),
 );
 
+it.effect("sweeps a route away only once its released reservation is pruned", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const key = "command:mcp:ns:delegate-task:routed";
+    const slot = yield* reserveSlot(request(key));
+    if (slot._tag !== "Reserved") return expect.unreachable("expected a reserved slot");
+    yield* store.claimRoute(
+      {
+        originCommandId: key,
+        rootThreadId: "root",
+        activeAttempt: 0,
+        activeClientRequestId: key,
+        activeCommandId: key,
+        activeReservationId: slot.row.id,
+        targetJson: "null",
+        routeJson: "{}",
+      },
+      null,
+    );
+    yield* releaseSlot(slot.row, "terminal");
+    yield* TestClock.adjust("1 day");
+    yield* sweep();
+    expect(yield* store.getRoute(key)).not.toBeNull();
+    yield* TestClock.adjust("7 days");
+    yield* sweep();
+    expect(yield* store.getReservation(slot.row.id)).toBeNull();
+    expect(yield* store.getRoute(key)).toBeNull();
+  }).pipe(Effect.provide(env())),
+);
+
 it.effect("tells the dock when a sweep abandons a receipt-less local reservation", () =>
   Effect.gen(function* () {
     const store = yield* OrchStore;
@@ -999,4 +1112,182 @@ it.effect("endWorkerOf publishes ops ['plan'] only when the root has an active p
     yield* Fiber.interrupt(collector);
     installScriptHooks(undefined);
   }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+const workerRequest = (key: string) => ({
+  ...request(key),
+  roleSlug: "mechanical-implementer",
+  roleSource: "delegate_role",
+});
+
+const normalRequest = (key: string, roleSlug: string) => ({
+  ...request(key),
+  roleSlug,
+  roleSource: "delegate_role",
+});
+
+const limitTree = Effect.gen(function* () {
+  const store = yield* OrchStore;
+  yield* Layer.build(admissionLayer);
+  yield* loadRoles();
+  const mode = yield* store.putMode("root", { enabled: true, maxActive: 2, source: "owner" }, 1);
+  const { applyMode } = yield* Effect.promise(() => import("./membership.ts"));
+  applyMode(mode);
+  return store;
+});
+
+it.effect("admits owned worker parts past a full tree and keeps their slots off the cap", () =>
+  Effect.gen(function* () {
+    const store = yield* limitTree;
+    expect(yield* reserveSlot(normalRequest("lead", "lead"))).toMatchObject({ _tag: "Reserved" });
+    expect(yield* reserveSlot(normalRequest("impl", "implementer"))).toMatchObject({
+      _tag: "Reserved",
+    });
+    expect(yield* reserveSlot(normalRequest("more", "reviewer"))).toMatchObject({ _tag: "Full" });
+    const workers = yield* Effect.forEach(
+      Array.from({ length: 10 }, (_, index) => `w${index}`),
+      (key) => reserveSlot(workerRequest(key)),
+    );
+    expect(workers.every((slot) => slot._tag === "Reserved")).toBe(true);
+    expect(yield* store.activeCount("root")).toBe(12);
+    yield* releaseSlot((yield* store.reservationByKey("local_delegate", "impl"))!, "terminal");
+    expect(yield* reserveSlot(normalRequest("again", "implementer"))).toMatchObject({
+      _tag: "Reserved",
+    });
+    resetRolesSnapshotForTests();
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.effect("reports the tree-capped count, without owned workers, when a role is full", () =>
+  Effect.gen(function* () {
+    yield* limitTree;
+    for (let index = 0; index < 5; index++) yield* reserveSlot(workerRequest(`w${index}`));
+    yield* reserveSlot(normalRequest("lead", "lead"));
+    yield* reserveSlot(normalRequest("impl", "implementer"));
+    expect(yield* reserveSlot(normalRequest("more", "reviewer"))).toEqual({
+      _tag: "Full",
+      active: 2,
+      limit: 2,
+    });
+    resetRolesSnapshotForTests();
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.effect("still holds an owned worker part to its own maxConcurrent", () =>
+  Effect.gen(function* () {
+    const store = yield* limitTree;
+    const worker = (yield* store.listRoles()).find(
+      (role) => role.slug === "mechanical-implementer",
+    )!;
+    yield* saveRole("mechanical-implementer", {
+      chain: [],
+      maxConcurrent: 3,
+      expectedRevision: worker.revision,
+    });
+    const slots = yield* Effect.forEach(
+      Array.from({ length: 5 }, (_, index) => `w${index}`),
+      (key) => reserveSlot(workerRequest(key)),
+    );
+    expect(slots.map((slot) => slot._tag)).toEqual([
+      "Reserved",
+      "Reserved",
+      "Reserved",
+      "RoleFull",
+      "RoleFull",
+    ]);
+    expect(yield* reserveSlot(normalRequest("lead", "lead"))).toMatchObject({ _tag: "Reserved" });
+    resetRolesSnapshotForTests();
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.effect(
+  "enforces part launch gates and visibility on workflow script route and admit hooks",
+  () =>
+    Effect.gen(function* () {
+      resetRolesSnapshotForTests();
+      yield* Layer.build(admissionLayer);
+      const { putMember } = yield* Effect.promise(() => import("./membershipCache.ts"));
+      putMember("fanout", {
+        rootThreadId: "root",
+        parentThreadId: "root",
+        kind: "subagent",
+        depth: 1,
+        roleSlug: "fanout-orchestrator",
+      });
+      const route = (callerThreadId: string, roleSlug: string) =>
+        scriptHooks.route({
+          callerThreadId,
+          projectId: "p",
+          runtimeMode: "full-access",
+          roleSlug,
+          excludeModels: [],
+          inherited: null,
+        });
+
+      expect(yield* route("root", "mechanical-implementer")).toMatchObject({
+        kind: "refused",
+        message: expect.stringContaining("is the worker part of `fanout-orchestrator`"),
+      });
+      expect(yield* route("root", "fanout-orchestrator")).toMatchObject({
+        kind: "refused",
+        message: expect.stringContaining("cannot delegate"),
+      });
+      const unknownRoot = yield* route("root", "nonexistent-role");
+      expect(unknownRoot).toMatchObject({ kind: "refused" });
+      if (unknownRoot.kind === "refused") {
+        expect(unknownRoot.message).not.toContain("mechanical-implementer");
+      }
+      const unknownFanout = yield* route("fanout", "nonexistent-role");
+      expect(unknownFanout).toMatchObject({ kind: "refused" });
+      if (unknownFanout.kind === "refused") {
+        expect(unknownFanout.message).toContain("mechanical-implementer");
+      }
+      expect(yield* route("fanout", "mechanical-implementer")).toMatchObject({
+        kind: "routed",
+      });
+
+      expect(
+        yield* scriptHooks.admit({
+          callerThreadId: "root",
+          scriptRunId: "run",
+          attemptKey: "worker-from-root",
+          roleSlug: "mechanical-implementer",
+        }),
+      ).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining("is the worker part of `fanout-orchestrator`"),
+      });
+      expect(
+        yield* scriptHooks.admit({
+          callerThreadId: "root",
+          scriptRunId: "run",
+          attemptKey: "owner-from-root",
+          roleSlug: "fanout-orchestrator",
+        }),
+      ).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining("cannot delegate"),
+      });
+      expect(
+        yield* scriptHooks.admit({
+          callerThreadId: "fanout",
+          scriptRunId: "run",
+          attemptKey: "worker-from-fanout",
+          roleSlug: "mechanical-implementer",
+        }),
+      ).toMatchObject({ ok: true });
+
+      installScriptHooks(undefined);
+      resetRolesSnapshotForTests();
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          env(),
+          new FakeRouting([
+            fakeProvider({ instanceId: "codex", driver: "codex", models: ["gpt-5"] }),
+          ]).layer(),
+        ),
+      ),
+    ),
 );

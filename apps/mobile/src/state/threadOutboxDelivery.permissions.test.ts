@@ -12,7 +12,11 @@ import * as Effect from "effect/Effect";
 import * as Cause from "effect/Cause";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { threadOutboxRetryDelayMs, type QueuedThreadMessage } from "./thread-outbox-model";
+import {
+  decodeQueuedThreadMessage,
+  threadOutboxRetryDelayMs,
+  type QueuedThreadMessage,
+} from "./thread-outbox-model";
 
 const state = vi.hoisted(() => ({
   draftText: "Keep this draft separate",
@@ -629,6 +633,25 @@ describe("queued task whose launch reply is lost", () => {
     const [first, resent] = state.start.mock.calls.map(([call]) => call.input);
     expect(resent.bootstrap.createThread.worktreePath).toBe("/repo/.t3/worktrees/pr-123");
     expect(resent.bootstrap).toEqual(first.bootstrap);
+    expect(remaining()).toEqual([]);
+  });
+});
+
+describe("legacy persisted dispatch mode", () => {
+  it("delivers a row persisted with dispatchMode auto as start", async () => {
+    setOperateGrant("secondary", true);
+    const queued = decodeQueuedThreadMessage({
+      ...message(),
+      schemaVersion: 4,
+      dispatchMode: "auto",
+    });
+    await state.manager.enqueue(queued);
+    await runDrain();
+    expect(state.start).toHaveBeenCalledOnce();
+    expect(state.start.mock.calls[0]?.[0].input).toMatchObject({
+      commandId: "command",
+      dispatchMode: "start",
+    });
     expect(remaining()).toEqual([]);
   });
 });

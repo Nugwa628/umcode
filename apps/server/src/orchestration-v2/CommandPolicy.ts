@@ -55,10 +55,11 @@ export class CommandPolicyCapabilityUnsupportedError extends Schema.TaggedError<
 export const CommandPolicyV2Error = Schema.Union([CommandPolicyCapabilityUnsupportedError]);
 export type CommandPolicyV2Error = typeof CommandPolicyV2Error.Type;
 
-type MessageDispatchMode = Extract<
+type MessageDispatchCommand = Extract<
   OrchestrationV2Command,
   { readonly type: "message.dispatch" }
->["dispatchMode"];
+>;
+type MessageDispatchMode = MessageDispatchCommand["dispatchMode"];
 
 /**
  * A message that signs a provider account out at turn start, as `providerAuthLogout` does.
@@ -102,17 +103,26 @@ export function goalCommandStopsActiveRun(
   }
 }
 
+/** A client's "auto" is a pre-steering-era idle send; only agents may let the server pick steering. */
+export function effectiveDeliveryIntent(
+  command: Pick<MessageDispatchCommand, "createdBy" | "deliveryIntent">,
+): MessageDispatchCommand["deliveryIntent"] {
+  return command.createdBy === "user" && command.deliveryIntent === "auto"
+    ? undefined
+    : command.deliveryIntent;
+}
+
 export function resolveMessageDispatch(
   projection: OrchestrationV2ThreadProjection,
   message: Pick<
-    Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
-    "dispatchMode" | "deliveryIntent" | "text" | "attachments"
+    MessageDispatchCommand,
+    "createdBy" | "dispatchMode" | "deliveryIntent" | "text" | "attachments"
   >,
 ): MessageDispatchMode {
   const mode = resolveMessageDispatchIntent(
     projection,
     message.dispatchMode,
-    message.deliveryIntent,
+    effectiveDeliveryIntent(message),
   );
   // A provider runs a steered command in place of the turn's task, so commands wait.
   return mode.type === "steer_active" && isSlashCommand(message)
@@ -184,6 +194,32 @@ export function providerSwitchWaitsForTurn(
   return (
     turns.supportsQueuedMessages &&
     !(turns.supportsInterrupt && turns.supportsSteeringByInterruptRestart)
+  );
+}
+
+/** A steer whose attachments the running turn cannot take restarts the turn instead. */
+export function steerAttachmentsNeedRestart(
+  turns: OrchestrationV2ProviderCapabilities["turns"],
+  attachments: ReadonlyArray<ChatAttachment>,
+): boolean {
+  return attachments.length > 0 && turns.activeSteeringAcceptsAttachments === false;
+}
+
+/**
+ * Whether a restart can instead steer and cut the current step natively, keeping the turn's
+ * subagents and background work. Anything that needs a new turn still restarts.
+ */
+export function steersUrgently(input: {
+  readonly turns: OrchestrationV2ProviderCapabilities["turns"];
+  readonly message: { readonly text: string; readonly attachments: ReadonlyArray<ChatAttachment> };
+  readonly selectionMustApplyNow: boolean;
+}): boolean {
+  return (
+    input.turns.supportsUrgentSteer === true &&
+    input.turns.supportsActiveSteering &&
+    !isSlashCommand(input.message) &&
+    !input.selectionMustApplyNow &&
+    !steerAttachmentsNeedRestart(input.turns, input.message.attachments)
   );
 }
 

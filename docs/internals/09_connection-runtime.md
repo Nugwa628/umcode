@@ -49,3 +49,6 @@ active connections stay manageable without extending the credential's lifetime.
   cache.
 - Durable subscriptions follow replacement sessions automatically. Reconnection never auto-replays
   mutations—retry and idempotency belong to each operation.
+- The fork ops stream ([`opsTransport.ts`](../../apps/web/src/fork/orchestration/opsTransport.ts))
+  is one durable `subscribeDynamicWithInput` subscription per environment. Interest changes and
+  gaps resubscribe with fresh cursors; the store never runs its own retry loop.

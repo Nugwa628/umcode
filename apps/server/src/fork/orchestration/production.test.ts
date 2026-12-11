@@ -15,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -66,11 +67,14 @@ import {
   planDelegateNamespace,
   resetPlanRuntimeForTests,
 } from "./plan.ts";
+import { layer as forkOrchHubLayer } from "./opsHub.ts";
 import { layerFile, OrchStore, storeLayer as orchStoreLayer } from "./store.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
 import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
 import { layerFile as workflowsLayerFile, WorkflowsJobStore } from "../workflows/store.ts";
+
+const hubLayer = forkOrchHubLayer.pipe(Layer.provide(orchStoreLayer));
 
 const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
   getThreadShell: (id) => {
@@ -200,6 +204,7 @@ it.live(
           disableListenLog: true,
           disableLogger: true,
         }).pipe(
+          Layer.provide(hubLayer),
           Layer.provide(
             Layer.mergeAll(
               handlerServices,
@@ -291,6 +296,7 @@ it.live(
           disableListenLog: true,
           disableLogger: true,
         }).pipe(
+          Layer.provide(hubLayer),
           Layer.provide(
             Layer.mergeAll(
               handlerServices,
@@ -373,9 +379,24 @@ it.live(
             query: "orchestration tree",
           })).result.structuredContent.tools.map((tool: any) => tool.name),
         ).toContain("t3_orch_tree");
-        expect(
-          (yield* leadSession.call("t3_orch_tree", {})).result.structuredContent,
-        ).toMatchObject({ rootThreadId: "thread-lead" });
+        const quietSince = (yield* Clock.currentTimeMillis) - 540_000;
+        yield* OrchStore.use((store) =>
+          store.todos.raiseFlag({
+            threadId: "thread-deep",
+            kind: "quiet",
+            episode: String(quietSince),
+            detail: {},
+          }),
+        ).pipe(Effect.provide(orchStoreLayer));
+        const leadTree = (yield* leadSession.call("t3_orch_tree", {})).result.structuredContent;
+        expect(leadTree).toMatchObject({ rootThreadId: "thread-lead" });
+        const quietFlags = leadTree.nodes.find(
+          (node: any) => node.threadId === "thread-deep",
+        )?.flags;
+        expect(quietFlags).toHaveLength(1);
+        expect(quietFlags[0]).toMatchObject({ kind: "quiet" });
+        expect(quietFlags[0].sinceMs).toBeGreaterThanOrEqual(540_000);
+        expect(quietFlags[0]).not.toHaveProperty("sinceAt");
 
         const switchedOff = yield* OrchStore.use((store) =>
           store.putMode("thread-lead", { enabled: false, source: "owner" }, leadOn.revision),
@@ -664,6 +685,7 @@ it.live("rejects an issued guest share token at /mcp and with 401 on every fork 
         disableListenLog: true,
         disableLogger: true,
       }).pipe(
+        Layer.provide(hubLayer),
         Layer.provide(Layer.mergeAll(handlerServices, MilestoneHub.layer, threads, runningScript)),
         Layer.provide(ServerSettings.layerTest()),
         Layer.build,
@@ -1054,6 +1076,7 @@ it.live("t3_orch_delegate starts a task that upstream task_status reads through 
         disableListenLog: true,
         disableLogger: true,
       }).pipe(
+        Layer.provide(hubLayer),
         Layer.provide(
           Layer.mergeAll(
             handlerServices,
@@ -1165,6 +1188,7 @@ it.live(
           disableListenLog: true,
           disableLogger: true,
         }).pipe(
+          Layer.provide(hubLayer),
           Layer.provide(
             Layer.mergeAll(handlerServices, MilestoneHub.layer, threads, runningScript),
           ),
@@ -1415,6 +1439,7 @@ it.live(
           disableListenLog: true,
           disableLogger: true,
         }).pipe(
+          Layer.provide(hubLayer),
           Layer.provide(
             Layer.mergeAll(
               handlerServices,
@@ -1560,6 +1585,7 @@ it.live(
             disableListenLog: true,
             disableLogger: true,
           }).pipe(
+            Layer.provide(hubLayer),
             Layer.provide(
               Layer.mergeAll(
                 handlerServices,
@@ -1651,6 +1677,7 @@ it.live("scopes MCP tools to the caller's role through list, call, proxy and sea
         disableListenLog: true,
         disableLogger: true,
       }).pipe(
+        Layer.provide(hubLayer),
         Layer.provide(
           Layer.mergeAll(
             handlerServices,
@@ -1799,6 +1826,7 @@ it.live(
           disableListenLog: true,
           disableLogger: true,
         }).pipe(
+          Layer.provide(hubLayer),
           Layer.provide(Layer.mergeAll(handlerServices, MilestoneHub.layer, batchThreads)),
           Layer.provide(ServerSettings.layerTest()),
           Layer.build,

@@ -1865,7 +1865,9 @@ const make = Effect.gen(function* () {
 });
 
 export const layerFile = (filename: string) =>
-  Layer.effect(WorkflowsJobStore, make).pipe(Layer.provide(NodeSqliteClient.layer({ filename })));
+  Layer.effect(WorkflowsJobStore, make).pipe(
+    Layer.provide(NodeSqliteClient.layer({ filename, spanAttributes: { "db.name": "workflows" } })),
+  );
 
 export const layerMemory = layerFile(":memory:");
 

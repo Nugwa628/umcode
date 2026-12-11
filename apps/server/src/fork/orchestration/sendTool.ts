@@ -1,4 +1,8 @@
-import { OrchestratorMcpFailure, OrchestratorMcpThreadSendResult } from "@t3tools/contracts";
+import {
+  OrchestratorMcpFailure,
+  OrchestratorMcpThreadSendResult,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
@@ -11,6 +15,7 @@ import { delegationRefusal, liveDelegation } from "./agentPolicy.ts";
 import { linkOf } from "./context.ts";
 import { requireMember } from "./gate.ts";
 import { resolveMembership } from "./membership.ts";
+import { isReviewRole, MAX_REVIEWER_USES, reviewerUses } from "./reviewContinuity.ts";
 import { OrchStore } from "./store.ts";
 import { isDescendantOf } from "./tree.ts";
 import { canStartScripts, orchestrationMembersOnly, refusalText } from "./visibility.ts";
@@ -18,7 +23,7 @@ import { OrchSendInput } from "./wire.ts";
 
 const SendTool = Tool.make("t3_orch_send", {
   description:
-    "Send a message to an agent below you in this orchestration tree (`threadId` from a delegate result, `t3_orch_tree` or a note). `mode:'auto'` starts an idle agent, steers a running turn, or queues. `queue`: new turn. `steer`/`restart` need a running turn. Prefer your direct children: their finished work resumes as a new task that reports back to you; a deeper agent's result goes to its own parent. `clientRequestId`: reuse only to retry the same send. Name the agent by its `link`.",
+    "Send a message to an agent below you in this orchestration tree (`threadId` from a delegate result, `t3_orch_tree` or a note). `mode:'auto'` starts an idle agent, steers a running turn, or queues. `queue`: new turn. `steer`/`restart` need a running turn. Prefer your direct children: their finished work resumes as a new task that reports back to you; a deeper agent's result goes to its own parent. Reviewers: re-check through the same reviewer at most 3 reviews in all (1 review + 2 related re-checks), and only for work related to its previous review; later or unrelated reviews go to a fresh `t3_orch_delegate` reviewer (steering a running review stays allowed). `clientRequestId`: reuse only to retry the same send. Name the agent by its `link`.",
   parameters: OrchSendInput,
   success: OrchestratorMcpThreadSendResult,
   failure: OrchestratorMcpFailure,
@@ -88,6 +93,22 @@ const handle = Effect.fn("orchestration.send")(
           ? "That agent is above you. Ask it with t3_orch_ask_parent, or answer its question with t3_orch_question answer."
           : "That agent is not below you; only its parent messages it. Tell your parent with t3_orch_ask_parent if it needs to know.",
       );
+    }
+    if (isReviewRole(targetMembership.roleSlug)) {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const idle =
+        (yield* threads
+          .getThreadShell(ThreadId.make(target))
+          .pipe(Effect.orElseSucceed(() => null)))?.activeRunId == null;
+      const startsReview =
+        input.freshContext === true ||
+        input.mode === "queue" ||
+        ((input.mode === undefined || input.mode === "auto") && idle);
+      if (startsReview && (yield* reviewerUses(target)) >= MAX_REVIEWER_USES) {
+        return yield* refuse(
+          `${linkOf(target)} has reached the ${MAX_REVIEWER_USES}-review reuse limit (1 review + 2 related re-checks). Delegate a fresh reviewer with t3_orch_delegate; steering its running review stays possible.`,
+        );
+      }
     }
     const service = yield* OrchestratorMcpService.OrchestratorMcpService;
     return yield* service.sendToThread(scope, {

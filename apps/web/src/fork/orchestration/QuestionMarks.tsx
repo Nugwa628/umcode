@@ -1,13 +1,14 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { formatRelativeTime } from "./deckState";
+import { QUESTION_MARK_CLASS } from "./questionTone";
 import { isWaitingOnParent, oldestAskerOf, questionChipLabel } from "./questionsLogic";
 import type { TreeNode } from "./wire";
 
 const CHIP_CLASS =
   "shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-3xs leading-none text-muted-foreground";
 
-/** A quiet `?` on a node that is waiting on its parent; never red or amber, never animated. */
+/** A `?` on a node that is waiting on its parent, in the awaiting-question purple; never animated. */
 export function WaitingOnParentMark({
   node,
   titleOf,
@@ -28,7 +29,7 @@ export function WaitingOnParentMark({
           role="img"
           aria-label={label}
           data-umcode-waiting-on-parent
-          className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-full border border-info/50 font-semibold text-3xs text-info leading-none"
+          className={`inline-flex size-3.5 shrink-0 items-center justify-center rounded-full border font-semibold text-3xs leading-none ${QUESTION_MARK_CLASS}`}
         />
       }
       side="top"

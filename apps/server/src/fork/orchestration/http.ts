@@ -6,7 +6,12 @@ import {
   NodeId,
   ThreadId,
 } from "@t3tools/contracts";
+import type {
+  ForkOrchDelta,
+  ForkOrchStreamItem,
+} from "@t3tools/contracts/fork/orchestrationStream";
 import * as ByteSize from "effect/ByteSize";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -30,19 +35,30 @@ import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegist
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../../serverSettings.ts";
 import { resolveIdentity } from "../achat/identities.ts";
-import { clearListenerBlockPersistent, listenerStatusOf } from "../achat/listener.ts";
+import { clearListenerBlockPersistent } from "../achat/listener.ts";
 import { ACHAT_IDENTITY_PATTERN } from "../achat/wire.ts";
 import { publicNotifyError } from "../fronts/notify.ts";
-import { WorkflowsJobStore, storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
-import { num } from "./bloat.ts";
+import { storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
 import * as Bus from "./bus.ts";
 import { cancelTaskAsThread } from "./cancel.ts";
 import { resumeTreeMember } from "./resume.ts";
 import { stopAllUnderRoot } from "./stopAll.ts";
-import { computeHolds } from "./holds.ts";
 import { daemonsLayer } from "./mcp.ts";
 import { deliver } from "./outbox.ts";
-import { detailOf, viewOf } from "./questions.ts";
+import {
+  ForkOrchHub,
+  type ForkOrchHubError,
+  type ForkOrchNotMemberError,
+  isForkOrchNotMemberError,
+} from "./opsHub.ts";
+import {
+  bindingInfoOf,
+  OPS_SECTIONS,
+  toModeView,
+  toPromotionView,
+  withLegacySinceMs,
+} from "./opsSections.ts";
+import { detailOf } from "./questions.ts";
 import { raiseBarrier } from "./admission.ts";
 import { applyMode, bootScan, resolveMembership, shellFacts } from "./membership.ts";
 import { cachedMembership, isTopLevel } from "./membershipCache.ts";
@@ -51,35 +67,22 @@ import { kickPromotion, promotionBarrierToken } from "./promotion.ts";
 import { clearCooldown, cooldownView, ownerCooldown, putCooldown } from "./roles/cooldowns.ts";
 import { providerSnapshot } from "./roles/cache.ts";
 import { ALL_ROLES, roleGuidelinesPreview } from "./roles/guidelines.ts";
-import { computeRootRoles, liveRolesLayer, rootLaunchOf } from "./roles/live.ts";
+import { liveRolesLayer, rootLaunchOf } from "./roles/live.ts";
 import {
   deleteRole,
   liveRoleView,
   loadRoles,
   reorderRoles,
   saveRoleGuideline,
-  roleViewOf,
   saveRole,
   setRootOverride,
 } from "./roles/store.ts";
-import {
-  type AChatBindingRow,
-  type OrchStale,
-  OrchStore,
-  storeLayer,
-  type ModeRow,
-  type OutboxRow,
-  type PromotionRow,
-} from "./store.ts";
-import type { FlagRow, TodoRow } from "./todoStore.ts";
+import { type OrchStale, OrchStore, storeLayer, type OutboxRow } from "./store.ts";
 import { ownerTodoAction, publishTodoChange, recheckSet, todoView } from "./todos.ts";
-import { buildTree } from "./tree.ts";
-import { burnLayer, treeBurn } from "./usage/burn.ts";
+import { burnLayer } from "./usage/burn.ts";
 import {
-  type AChatBindingInfo,
   CooldownRequest,
   FlagKind,
-  MODES_MEMBER_LIMIT,
   ModesEvent,
   OpsEvent,
   ORCH_API_VERSION,
@@ -93,20 +96,16 @@ import {
   SetModeRequest,
   TODO_ID_PATTERN,
   TodoActionRequest,
-  type UndeliveredUnpark,
   type CooldownView,
   type FlagDismissResponse,
-  type FlagView,
   type MemberResponse,
   type ModeResponse,
   type ModesResponse,
-  type ModeView,
   type OpsPartialResponse,
+  type OpsSection,
   type OpsResponse,
   type OrchErrorResponse,
-  type PromotionView,
   type QuestionDetailResponse,
-  QUESTION_OPEN_PER_ROOT,
   type RoleConfigView,
   type RoleGuidelinesPreviewResponse,
   type RoleGuidelinesSaveResponse,
@@ -114,15 +113,11 @@ import {
   ResumeRequest,
   StopAllRequest,
   type StopAllResponse,
-  type Summary,
   type TodoActionResponse,
 } from "./wire.ts";
 
 const BODY_LIMIT_BYTES = 16 * 1024;
 const NO_STORE = { "cache-control": "no-store" };
-const SUMMARY_COALESCE = Duration.seconds(1);
-const OPS_TODO_LIMIT = 500;
-const OPS_CLOSED_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const OPS_COALESCE = Duration.millis(250);
 
 const fail = (
@@ -261,81 +256,8 @@ const roleFailure = (action: string) => (error: RoleFailure) => {
   }
 };
 
-const toModeView = (mode: ModeRow): ModeView => ({
-  threadId: ThreadId.make(mode.threadId),
-  enabled: mode.enabled,
-  maxDepth: mode.maxDepth,
-  maxActive: mode.maxActive,
-  scriptsForLeads: mode.scriptsForLeads,
-  unassignedCanDelegate: mode.unassignedCanDelegate,
-  requireReviewedPlan: mode.requireReviewedPlan,
-  quietAfterMs: mode.quietAfterMs,
-  source: mode.source,
-  revision: mode.revision,
-});
-
-const toPromotionView = (row: PromotionRow): PromotionView => ({
-  state: row.state,
-  updatedAt: row.updatedAt,
-});
-
-const summaryOf = Effect.fn("orchestration.http.summary")(function* (rootThreadId: string) {
-  const store = yield* OrchStore;
-  const jobs = yield* Effect.serviceOption(WorkflowsJobStore);
-  const active = yield* store.activeCount(rootThreadId);
-  let activeScripts = 0;
-  if (Option.isSome(jobs)) {
-    const open = yield* jobs.value.openJobs();
-    for (const job of open) {
-      if (cachedMembership(job.callerThreadId)?.rootThreadId === rootThreadId) activeScripts += 1;
-    }
-  }
-  const holds = yield* computeHolds(rootThreadId).pipe(
-    Effect.map((view) => view.total),
-    Effect.orElseSucceed(() => undefined),
-  );
-  const binding = yield* store.getAChatBinding(rootThreadId);
-  const listener = binding === null ? undefined : listenerStatusOf(binding).state;
-  return {
-    active,
-    activeScripts,
-    ...(holds === undefined ? {} : { holds }),
-    ...(listener === undefined ? {} : { listener }),
-  } satisfies Summary;
-});
-
-const modesOf = Effect.fn("orchestration.http.modes")(function* () {
-  const store = yield* OrchStore;
-  const roots = (yield* store.listModes()).filter(
-    (mode) => mode.enabled && mode.deletedAt === null,
-  );
-  const rows = (yield* Effect.forEach(roots, (root) =>
-    store.membersOfRoot(root.threadId, { limit: MODES_MEMBER_LIMIT + 1 }),
-  )).flat();
-  rows.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
-  const members = rows.slice(0, MODES_MEMBER_LIMIT);
-  const summaries = yield* Effect.forEach(roots, (root) => summaryOf(root.threadId));
-  const roles = yield* loadRoles();
-  return {
-    version: ORCH_API_VERSION,
-    roots: roots.map((root, index) => ({
-      threadId: ThreadId.make(root.threadId),
-      maxDepth: root.maxDepth,
-      maxActive: root.maxActive,
-      revision: root.revision,
-      summary: summaries[index]!,
-    })),
-    members: members.map((row) => ({
-      threadId: ThreadId.make(row.threadId),
-      rootThreadId: ThreadId.make(row.rootThreadId),
-      roleSlug: row.roleSlug,
-    })),
-    roles: roles.map(roleViewOf),
-    truncated: rows.length > MODES_MEMBER_LIMIT,
-  } satisfies ModesResponse;
-});
-
 type RouteServices =
+  | ForkOrchHub
   | OrchStore
   | ThreadManagementService.ThreadManagementService
   | ProviderRegistry.ProviderRegistry
@@ -358,10 +280,17 @@ const guarded =
       Effect.catch((response) => Effect.succeed(response)),
     );
 
+const hubFailure = (message: string) => (error: ForkOrchNotMemberError | ForkOrchHubError) =>
+  isForkOrchNotMemberError(error)
+    ? fail(404, "member_not_found", error.message)
+    : fail(500, "internal", message);
+
 const rootOf = Effect.fn("orchestration.http.rootOf")(function* (threadId: string) {
-  const membership = yield* resolveMembership(threadId).pipe(
-    Effect.mapError(internal("Could not read the thread.")),
-  );
+  const membership =
+    cachedMembership(threadId) ??
+    (yield* resolveMembership(threadId).pipe(
+      Effect.mapError(internal("Could not read the thread.")),
+    ));
   return membership === null
     ? yield* Effect.fail(fail(404, "member_not_found", "That thread is not in an orchestration."))
     : membership;
@@ -374,7 +303,10 @@ const modesRoute = (services: Services) =>
     guarded(services)(
       Effect.gen(function* () {
         yield* authorize(AuthOrchestrationReadScope);
-        return ok(yield* modesOf().pipe(Effect.mapError(internal("Could not read modes."))));
+        const hub = yield* ForkOrchHub;
+        return ok(
+          yield* hub.modesSnapshot.pipe(Effect.mapError(internal("Could not read modes."))),
+        );
       }),
     ),
   );
@@ -540,123 +472,10 @@ const modeRoute = (services: Services) =>
     ),
   );
 
-const OPS_SECTIONS: ReadonlyArray<
-  | "mode"
-  | "summary"
-  | "tree"
-  | "roles"
-  | "burn"
-  | "todos"
-  | "holds"
-  | "flags"
-  | "achat"
-  | "plan"
-  | "questions"
-> = [
-  "mode",
-  "summary",
-  "tree",
-  "roles",
-  "burn",
-  "todos",
-  "holds",
-  "flags",
-  "achat",
-  "plan",
-  "questions",
-];
-
 const STORAGE_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 const MAX_STORAGE_HOSTS = 32;
 
-const bindingInfoOf = (binding: AChatBindingRow, api: string | null): AChatBindingInfo => {
-  const status = listenerStatusOf(binding);
-  return {
-    identity: binding.identity,
-    api,
-    listenerEnabled: binding.listenerEnabled,
-    listenerState: status.state,
-    blockedDetail: status.blockedDetail,
-    storageHosts: [...binding.storageHosts],
-    revision: binding.revision,
-    boundAt: binding.boundAt,
-  };
-};
-
-const readAChatInfo = Effect.fn("orchestration.http.achatInfo")(function* (rootThreadId: string) {
-  const store = yield* OrchStore;
-  const binding = yield* store.getAChatBinding(rootThreadId);
-  if (binding === null) return null;
-  const resolved = yield* Effect.promise(() => resolveIdentity(binding.identity).catch(() => null));
-  return bindingInfoOf(binding, resolved?.api ?? null);
-});
-
-const flagViewOf = (flag: FlagRow, nowMs: number): FlagView => {
-  const since = flag.kind === "quiet" ? Number(flag.episode) : Date.parse(flag.raisedAt);
-  const tokens = num(flag.detail.tokens);
-  const items = num(flag.detail.items);
-  return {
-    threadId: ThreadId.make(flag.threadId),
-    kind: flag.kind,
-    episode: flag.episode,
-    detail: {
-      ...(Number.isFinite(since) ? { sinceMs: Math.max(0, nowMs - since) } : {}),
-      ...(flag.detail.bgUnknown === true ? { bgUnknown: true as const } : {}),
-      ...(flag.detail.count === undefined ? {} : { count: flag.detail.count }),
-      ...(flag.detail.todoId === undefined ? {} : { todoId: flag.detail.todoId }),
-      ...(flag.detail.message === undefined ? {} : { message: flag.detail.message }),
-      ...(tokens === undefined ? {} : { tokens }),
-      ...(items === undefined ? {} : { items }),
-    },
-    raisedAt: flag.raisedAt,
-  };
-};
-
-/** Todos of every list in the tree (recently closed ones too, for reopen), never cutting the requested or root list, plus open flags and undelivered unpark notes. */
-const todosAndFlags = Effect.fn("orchestration.http.todosAndFlags")(function* (
-  rootThreadId: string,
-  threadId: string,
-) {
-  const store = yield* OrchStore;
-  const members = yield* store.membersOfRoot(rootThreadId);
-  const listIds = [rootThreadId, ...members.map((row) => row.threadId)];
-  const now = yield* DateTime.now;
-  const nowMs = DateTime.toEpochMillis(now);
-  const closedSince = DateTime.formatIso(
-    DateTime.subtract(now, { milliseconds: OPS_CLOSED_WINDOW_MS }),
-  );
-  const flags = yield* store.todos.openFlags(listIds);
-  const recheck = recheckSet(flags);
-  const rows = new Map<string, TodoRow>();
-  for (const listId of new Set([threadId, rootThreadId])) {
-    for (const row of yield* store.todos.listForThreads([listId], closedSince, OPS_TODO_LIMIT)) {
-      rows.set(`${row.threadId}\u0000${row.id}`, row);
-    }
-  }
-  for (const row of yield* store.todos.listForThreads(listIds, closedSince, OPS_TODO_LIMIT)) {
-    const key = `${row.threadId}\u0000${row.id}`;
-    if (!rows.has(key)) rows.set(key, row);
-  }
-  const undelivered: Array<UndeliveredUnpark> = [];
-  for (const listId of listIds) {
-    for (const row of yield* store.todos.pendingUnparks(listId)) {
-      if (row.subjectId === null || row.title === null || row.fromRevision === null) continue;
-      undelivered.push({
-        threadId: ThreadId.make(row.threadId),
-        todoId: row.subjectId,
-        title: row.title,
-        fromRevision: row.fromRevision,
-        attempts: row.attempts,
-        error: publicNotifyError(row.lastError),
-      });
-    }
-  }
-  return {
-    todos: [...rows.values()].map((row) => todoView(row, recheck)),
-    undelivered,
-    flags: flags.map((flag) => flagViewOf(flag, nowMs)),
-  };
-});
+const OPT_IN_SECTIONS: ReadonlySet<string> = new Set(["plan", "questions"]);
 
 const requestedSections = Effect.fn("orchestration.http.sections")(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
@@ -683,90 +502,17 @@ const opsRoute = (services: Services) =>
         yield* authorize(AuthOrchestrationReadScope);
         const threadId = yield* pathThreadId();
         const sections = yield* requestedSections();
-        const membership = yield* rootOf(threadId);
-        const store = yield* OrchStore;
-        const mode = yield* store
-          .getMode(membership.rootThreadId)
-          .pipe(Effect.mapError(internal("Could not read the mode.")));
-        if (mode === null) {
-          return yield* Effect.fail(
-            fail(404, "member_not_found", "That thread is not in an orchestration."),
-          );
-        }
-        const wants = (name: (typeof OPS_SECTIONS)[number]) =>
-          name === "plan" || name === "questions"
-            ? sections !== undefined && sections.has(name)
-            : sections === undefined || sections.has(name);
-        const tree = wants("tree")
-          ? yield* buildTree({
-              rootThreadId: membership.rootThreadId,
-              scopeThreadId: membership.rootThreadId,
-              focus: "all",
-              progress: true,
-            }).pipe(Effect.mapError(internal("Could not read the tree.")))
-          : undefined;
-        const summary = wants("summary")
-          ? yield* summaryOf(membership.rootThreadId).pipe(
-              Effect.mapError(internal("Could not read the summary.")),
-            )
-          : undefined;
-        const roles = wants("roles")
-          ? yield* computeRootRoles(membership.rootThreadId).pipe(
-              Effect.mapError(internal("Could not read the roles.")),
-            )
-          : undefined;
-        const burn = wants("burn")
-          ? yield* treeBurn(membership.rootThreadId).pipe(
-              Effect.mapError(internal("Could not read the burn.")),
-            )
-          : undefined;
-        const lists =
-          wants("todos") || wants("flags")
-            ? yield* todosAndFlags(membership.rootThreadId, threadId).pipe(
-                Effect.mapError(internal("Could not read the todos.")),
-              )
-            : undefined;
-        const holds = wants("holds")
-          ? yield* computeHolds(membership.rootThreadId).pipe(
-              Effect.mapError(internal("Could not read the holds.")),
-            )
-          : undefined;
-        const achat = wants("achat")
-          ? yield* readAChatInfo(membership.rootThreadId).pipe(
-              Effect.mapError(internal("Could not read the Agent Chat binding.")),
-            )
-          : undefined;
-        const plan = wants("plan")
-          ? yield* store.plans
-              .getPlanView(membership.rootThreadId)
-              .pipe(Effect.mapError(internal("Could not read the plan.")))
-          : undefined;
-        const questions = wants("questions")
-          ? (yield* store.questions
-              .openForRoot(membership.rootThreadId, QUESTION_OPEN_PER_ROOT)
-              .pipe(Effect.mapError(internal("Could not read the questions.")))).map(viewOf)
-          : undefined;
-        const promotion = wants("mode")
-          ? yield* store
-              .getPromotion(membership.rootThreadId)
-              .pipe(Effect.mapError(internal("Could not read the promotion.")))
-          : null;
+        const hub = yield* ForkOrchHub;
+        const wanted = OPS_SECTIONS.filter((name) =>
+          sections === undefined ? !OPT_IN_SECTIONS.has(name) : sections.has(name),
+        );
+        const snapshot = yield* hub
+          .snapshot(threadId, wanted)
+          .pipe(Effect.mapError(hubFailure("Could not read the orchestration.")));
+        const nowMs = yield* Clock.currentTimeMillis;
         return ok({
           version: ORCH_API_VERSION,
-          ...(wants("mode") ? { mode: toModeView(mode) } : {}),
-          ...(promotion === null ? {} : { promotion: toPromotionView(promotion) }),
-          ...(summary === undefined ? {} : { summary }),
-          ...(tree === undefined ? {} : { tree: tree.nodes }),
-          ...(roles === undefined ? {} : { roles }),
-          ...(burn === undefined ? {} : { burn }),
-          ...(lists !== undefined && wants("todos")
-            ? { todos: lists.todos, undelivered: lists.undelivered }
-            : {}),
-          ...(holds === undefined ? {} : { holds }),
-          ...(lists !== undefined && wants("flags") ? { flags: lists.flags } : {}),
-          ...(wants("achat") ? { achat: achat ?? null } : {}),
-          ...(plan === undefined ? {} : { plan }),
-          ...(questions === undefined ? {} : { questions }),
+          ...withLegacySinceMs(snapshot.sections, nowMs),
         } as OpsPartialResponse);
       }),
     ),
@@ -993,6 +739,98 @@ const memberResumeRoute = (services: Services) =>
     ),
   );
 
+/** Legacy `modes/events` frames, derived from the hub's modes stream. */
+const modesEventsOf = () => {
+  let ready = false;
+  const rootOfMember = new Map<ThreadId, ThreadId>();
+  return (item: ForkOrchStreamItem): ReadonlyArray<ModesEvent> => {
+    if (item._tag === "modesSnapshot") {
+      rootOfMember.clear();
+      for (const member of item.members) rootOfMember.set(member.threadId, member.rootThreadId);
+      if (ready) return [{ type: "roles" }];
+      ready = true;
+      return [{ type: "ready" }];
+    }
+    if (item._tag !== "modes") return [];
+    const events: Array<ModesEvent> = [];
+    let refetch =
+      item.roles !== undefined || item.cooldowns !== undefined || item.truncated !== undefined;
+    for (const root of item.roots?.upsert ?? []) {
+      events.push({ type: "changed", threadId: root.threadId, enabled: true });
+    }
+    for (const threadId of item.roots?.remove ?? []) {
+      events.push({ type: "changed", threadId, enabled: false });
+    }
+    const touched = new Map<ThreadId, Array<ThreadId>>();
+    const touch = (rootThreadId: ThreadId, threadId: ThreadId) => {
+      const ids = touched.get(rootThreadId);
+      if (ids === undefined) touched.set(rootThreadId, [threadId]);
+      else ids.push(threadId);
+    };
+    for (const member of item.members?.upsert ?? []) {
+      rootOfMember.set(member.threadId, member.rootThreadId);
+      touch(member.rootThreadId, member.threadId);
+    }
+    for (const threadId of item.members?.remove ?? []) {
+      const rootThreadId = rootOfMember.get(threadId);
+      rootOfMember.delete(threadId);
+      if (rootThreadId === undefined) refetch = true;
+      else touch(rootThreadId, threadId);
+    }
+    for (const [rootThreadId, threadIds] of touched) {
+      events.push({ type: "members", rootThreadId, threadIds });
+    }
+    for (const { threadId, summary } of item.summaries ?? []) {
+      events.push({ type: "summary", threadId, summary });
+    }
+    // The old clients refetch modes on `roles`; a resync or an unattributable removal has no finer hint.
+    if (refetch) events.push({ type: "roles" });
+    return events;
+  };
+};
+
+const deltaSectionsOf = (delta: ForkOrchDelta): ReadonlyArray<OpsSection> =>
+  OPS_SECTIONS.filter((name) => {
+    switch (name) {
+      case "mode":
+        return delta.mode !== undefined || delta.promotion !== undefined;
+      case "todos":
+        return delta.todos !== undefined || delta.undelivered !== undefined;
+      default:
+        return delta[name] !== undefined;
+    }
+  });
+
+/** Legacy `ops/events` hints: the sections each hub delta changed, after one `ready`. */
+const opsHintOf = () => {
+  let ready = false;
+  return (item: ForkOrchStreamItem): ReadonlyArray<OpsSection | "ready"> => {
+    if (item._tag === "snapshot") {
+      if (ready) return OPS_SECTIONS;
+      ready = true;
+      return ["ready"];
+    }
+    return item._tag === "delta" ? deltaSectionsOf(item) : [];
+  };
+};
+
+// Plan and questions travel alone so decoders that predate them keep the other frames.
+export const opsFramesOf = (
+  batch: ReadonlyArray<OpsSection | "ready">,
+): ReadonlyArray<OpsEvent> => {
+  const unique = [...new Set(batch)];
+  const frames: Array<OpsEvent> = unique.includes("ready") ? [{ type: "ready" }] : [];
+  const shared = unique.filter(
+    (section): section is Exclude<OpsSection, "plan" | "questions"> =>
+      section !== "ready" && section !== "plan" && section !== "questions",
+  );
+  if (shared.length > 0) frames.push({ type: "changed", sections: shared });
+  for (const alone of ["plan", "questions"] as const) {
+    if (unique.includes(alone)) frames.push({ type: "changed", sections: [alone] });
+  }
+  return frames;
+};
+
 const modesEventsRoute = (services: Services) =>
   HttpRouter.add(
     "GET",
@@ -1004,57 +842,15 @@ const modesEventsRoute = (services: Services) =>
         const revoked = sessions
           .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
           .pipe(Effect.ignore);
+        const hub = yield* ForkOrchHub;
         const events = Stream.unwrap(
-          Effect.gen(function* () {
-            const direct = yield* Bus.subscribe;
-            const summaries = yield* Bus.subscribe;
-            const immediate: Stream.Stream<ModesEvent> = direct.pipe(
-              Stream.flatMap((event) => {
-                if (event.type === "mode") {
-                  return Stream.make<[ModesEvent]>({
-                    type: "changed",
-                    threadId: ThreadId.make(event.threadId),
-                    enabled: event.enabled,
-                  });
-                }
-                if (event.type === "members") {
-                  return Stream.make<[ModesEvent]>({
-                    type: "members",
-                    rootThreadId: ThreadId.make(event.rootThreadId),
-                    threadIds: event.threadIds.map((id) => ThreadId.make(id)),
-                  });
-                }
-                if (event.type === "roles" && event.rootThreadId === undefined) {
-                  return Stream.make<[ModesEvent]>({ type: "roles" });
-                }
-                return Stream.empty;
-              }),
-            );
-            const coalesced: Stream.Stream<ModesEvent> = summaries.pipe(
-              Stream.flatMap((event) =>
-                event.type === "summary" ? Stream.make(event.rootThreadId) : Stream.empty,
-              ),
-              Stream.groupedWithin(64, SUMMARY_COALESCE),
-              Stream.mapEffect((roots) =>
-                Effect.forEach([...new Set(roots)], (root) =>
-                  summaryOf(root).pipe(
-                    Effect.provideContext(services),
-                    Effect.map((summary): ModesEvent => ({
-                      type: "summary",
-                      threadId: ThreadId.make(root),
-                      summary,
-                    })),
-                  ),
-                ),
-              ),
-              Stream.flattenIterable,
-              Stream.catchCause(() => Stream.empty),
-            );
-            return Stream.make<[ModesEvent]>({ type: "ready" }).pipe(
-              Stream.concat(Stream.merge(immediate, coalesced)),
-            );
+          Effect.sync(() => {
+            const toEvents = modesEventsOf();
+            return hub
+              .subscribe({ roots: [], modes: true })
+              .pipe(Stream.flatMap((item) => Stream.fromIterable(toEvents(item))));
           }),
-        );
+        ).pipe(Stream.catchCause(() => Stream.empty));
         return eventStreamResponse(events.pipe(Stream.interruptWhen(revoked)), encodeModesEvent);
       }),
     ),
@@ -1068,53 +864,25 @@ const opsEventsRoute = (services: Services) =>
       Effect.gen(function* () {
         const session = yield* authorize(AuthOrchestrationReadScope);
         const threadId = yield* pathThreadId();
-        const membership = yield* rootOf(threadId);
-        const root = membership.rootThreadId;
+        yield* rootOf(threadId);
+        const hub = yield* ForkOrchHub;
         const sessions = yield* SessionStore.SessionStore;
         const revoked = sessions
           .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
           .pipe(Effect.ignore);
         const events = Stream.unwrap(
-          Effect.gen(function* () {
-            const feed = yield* Bus.subscribe;
-            const changed = feed.pipe(
-              Stream.flatMap((event) => {
-                if (event.type === "mode") {
-                  return event.threadId === root ? Stream.make(["mode" as const]) : Stream.empty;
-                }
-                if (event.type === "roles") {
-                  return event.rootThreadId === undefined || event.rootThreadId === root
-                    ? Stream.make(["roles" as const, "tree" as const])
-                    : Stream.empty;
-                }
-                if (event.rootThreadId !== root) return Stream.empty;
-                if (event.type === "summary") return Stream.make(["summary" as const]);
-                if (event.type === "members") return Stream.make(["tree" as const]);
-                if (event.type === "achat_revoked") {
-                  return Stream.make(["achat" as const, "summary" as const]);
-                }
-                return Stream.make(event.sections);
-              }),
-              Stream.groupedWithin(256, OPS_COALESCE),
-              Stream.map((batches): ReadonlyArray<OpsEvent> => {
-                const unique = [...new Set(batches.flat())];
-                const shared = unique.filter(
-                  (section) => section !== "plan" && section !== "questions",
-                );
-                const frames: Array<OpsEvent> = [];
-                if (shared.length > 0) {
-                  frames.push({ type: "changed", sections: shared as never });
-                }
-                for (const alone of ["plan", "questions"] as const) {
-                  if (unique.includes(alone)) frames.push({ type: "changed", sections: [alone] });
-                }
-                return frames;
-              }),
-              Stream.flattenIterable,
-            );
-            return Stream.make<[OpsEvent]>({ type: "ready" }).pipe(Stream.concat(changed));
+          Effect.sync(() => {
+            const toHint = opsHintOf();
+            return hub
+              .subscribe({ roots: [{ threadId, interests: OPS_SECTIONS }], modes: false })
+              .pipe(
+                Stream.flatMap((item) => Stream.fromIterable(toHint(item))),
+                Stream.groupedWithin(256, OPS_COALESCE),
+                Stream.map(opsFramesOf),
+                Stream.flattenIterable,
+              );
           }),
-        );
+        ).pipe(Stream.catchCause(() => Stream.empty));
         return eventStreamResponse(events.pipe(Stream.interruptWhen(revoked)), encodeOpsEvent);
       }),
     ),

@@ -551,7 +551,53 @@ describe("planGate budget, performance, and readySet", () => {
     const closed = readySet(nodes, edges, corruptedGate);
     expect(closed.dpCellsUsed).toBe(0);
     expect(closed.ready).toEqual(["next-b"]);
-    expect(closed.withheld).toEqual([{ nodeId: "next-a", runningNodeId: "run" }]);
+    expect(closed.withheld).toEqual([{ nodeId: "next-a", runningNodeId: "run", reason: "files" }]);
+  });
+
+  it("withholds a pending node whose exclusiveResource is held by a running node", () => {
+    const nodes: GateNodeInput[] = [
+      makeNode("p4", { status: "running", exclusiveResource: "gpu", sortKey: 1 }),
+      makeNode("p5", { exclusiveResource: "gpu", sortKey: 2 }),
+      makeNode("p6", { sortKey: 3 }),
+    ];
+    const result = readySet(nodes, [], validatePlanGate1(nodes, []));
+    expect(result.ready).toEqual(["p6"]);
+    expect(result.withheld).toEqual([
+      { nodeId: "p5", runningNodeId: "p4", reason: "resource", key: "gpu" },
+    ]);
+  });
+
+  it("withholds a pending review whose reviewSlot is held by a running review", () => {
+    const nodes: GateNodeInput[] = [
+      makeNode("r1", { kind: "review", status: "running", reviewSlot: "main", sortKey: 1 }),
+      makeNode("r2", { kind: "review", reviewSlot: "main", sortKey: 2 }),
+      makeNode("r3", { kind: "review", reviewSlot: "other", sortKey: 3 }),
+    ];
+    const result = readySet(nodes, [], validatePlanGate1(nodes, []));
+    expect(result.ready).toEqual(["r3"]);
+    expect(result.withheld).toEqual([
+      { nodeId: "r2", runningNodeId: "r1", reason: "slot", key: "main" },
+    ]);
+  });
+
+  it("keeps nodes with different exclusiveResource tokens ready together", () => {
+    const nodes: GateNodeInput[] = [
+      makeNode("a", { exclusiveResource: "gpu", sortKey: 1 }),
+      makeNode("b", { exclusiveResource: "db", sortKey: 2 }),
+    ];
+    const result = readySet(nodes, [], validatePlanGate1(nodes, []));
+    expect(result.ready).toEqual(["a", "b"]);
+    expect(result.withheld).toEqual([]);
+  });
+
+  it("releases a resource-held node once the holder is done", () => {
+    const nodes: GateNodeInput[] = [
+      makeNode("p4", { status: "done", exclusiveResource: "gpu", sortKey: 1 }),
+      makeNode("p5", { exclusiveResource: "gpu", sortKey: 2 }),
+    ];
+    const result = readySet(nodes, [], validatePlanGate1(nodes, []));
+    expect(result.ready).toEqual(["p5"]);
+    expect(result.withheld).toEqual([]);
   });
 
   it("gates downstream nodes on transitive prerequisites behind resolved decision nodes", () => {
@@ -767,5 +813,96 @@ describe("planGate ambient overlaps", () => {
     expect(
       collisions(validatePlanGate1(wider, [], [], { ambientFiles: ["src/x.ts"] })),
     ).toHaveLength(1);
+  });
+});
+
+describe("planGate landed interfaces", () => {
+  it("lets a landed interface satisfy consumers without a live producer", () => {
+    const nodes = [makeNode("c", { interfacesConsumed: ["Landed"] }), makeNode("other")];
+    const bare = validatePlanGate1(nodes);
+    expect(bare.errorKeys.has("interface_no_producer|Landed|c")).toBe(true);
+
+    for (const landedInterfaces of [["Landed"], new Set(["Landed"])]) {
+      const res = validatePlanGate1(nodes, [], [], { landedInterfaces });
+      expect(res.valid).toBe(true);
+      expect([...res.errorKeys]).toEqual([]);
+    }
+  });
+
+  it("never counts landed producers toward multiple-producer or downstream checks", () => {
+    const nodes = [
+      makeNode("p", { interfacesProduced: ["Api"] }),
+      makeNode("c", { interfacesConsumed: ["Api"] }),
+    ];
+    const edges: GateEdgeInput[] = [{ nodeId: "c", dependsOn: "p" }];
+    const res = validatePlanGate1(nodes, edges, [], { landedInterfaces: ["Api"] });
+    expect(res.valid).toBe(true);
+    expect([...res.errorKeys].some((k) => k.startsWith("interface_multiple_producers"))).toBe(
+      false,
+    );
+
+    const unordered = validatePlanGate1(nodes, [], [], { landedInterfaces: ["Api"] });
+    expect([...unordered.errorKeys]).toEqual(["interface_consumer_not_downstream|Api|c|p"]);
+
+    const landedOnly = validatePlanGate1(
+      [
+        makeNode("c1", { interfacesConsumed: ["Api"] }),
+        makeNode("c2", { interfacesConsumed: ["Api"] }),
+      ],
+      [],
+      [],
+      { landedInterfaces: ["Api"] },
+    );
+    expect(landedOnly.valid).toBe(true);
+    expect(landedOnly.warningKeys.has("interface_unused|Api")).toBe(false);
+  });
+
+  it("rejects a live producer of an interface a compacted node already produced", () => {
+    const res = validatePlanGate1([makeNode("p2", { interfacesProduced: ["X"] })], [], [], {
+      landedProducers: new Map([["X", ["p1"]]]),
+    });
+    expect(res.valid).toBe(false);
+    expect([...res.errorKeys]).toEqual(["interface_multiple_producers|X|p1|p2"]);
+    const issue = res.errors.find((e) => e.code === "interface_multiple_producers");
+    expect(issue?.nodeIds).toEqual(["p1", "p2"]);
+    expect(issue?.interface).toBe("X");
+  });
+
+  it("lets live consumers use a compacted producer's interface", () => {
+    const res = validatePlanGate1([makeNode("c1", { interfacesConsumed: ["X"] })], [], [], {
+      landedProducers: new Map([["X", ["p1"]]]),
+    });
+    expect(res.valid).toBe(true);
+    expect([...res.errorKeys]).toEqual([]);
+  });
+});
+
+describe("planGate hotfix and milestone kinds", () => {
+  it("checks hotfix file overlaps like lanes and accepts them once ordered", () => {
+    const nodes = [
+      makeNode("hot", { kind: "hotfix", ownedFiles: ["src/a.ts"] }),
+      makeNode("lane", { ownedFiles: ["src/**"] }),
+    ];
+    const unordered = validatePlanGate1(nodes);
+    expect([...unordered.errorKeys]).toEqual(["file_collision|hot|lane"]);
+    expect(unordered.pairOverlaps.get("hot\0lane")).toBe(true);
+
+    const ordered = validatePlanGate1(nodes, [{ nodeId: "lane", dependsOn: "hot" }]);
+    expect(ordered.valid).toBe(true);
+  });
+
+  it("skips isolated warnings for hotfix and milestone and forbids milestone files", () => {
+    const res = validatePlanGate1([
+      makeNode("lane"),
+      makeNode("hot", { kind: "hotfix" }),
+      makeNode("ms", { kind: "milestone", status: "done" }),
+    ]);
+    expect([...res.warningKeys]).toEqual(["isolated|lane"]);
+    expect(res.valid).toBe(true);
+
+    const owning = validatePlanGate1([
+      makeNode("ms", { kind: "milestone", status: "done", ownedFiles: ["src/a.ts"] }),
+    ]);
+    expect([...owning.errorKeys]).toEqual(["kind_owns_files|ms"]);
   });
 });

@@ -93,6 +93,7 @@ import {
   type AcpAdapterV2RuntimeInput,
   type AcpAdapterV2SubagentUpdate,
 } from "@t3tools/provider-acp/server/adapter";
+import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 
 import { appendUserInputAttachmentPaths } from "../../provider/userInputAttachments.ts";
 
@@ -626,6 +627,11 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
   readonly cancelled?: Deferred.Deferred<void>;
   readonly followAgentWorkState?: boolean;
   readonly sessionScope?: Scope.Scope;
+  /** Holds silent `execute` tools for 30 minutes (or a custom duration), as Antigravity does. */
+  readonly commandHold?: boolean | Duration.Input;
+  readonly replyEndsWithUsageUpdate?: boolean;
+  readonly extractSubagentUpdate?: AcpAdapterV2Flavor["extractSubagentUpdate"];
+  readonly subagentsOutlivingPrompt?: AcpAdapterV2Flavor["subagentsOutlivingPrompt"];
 }) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const natives: Array<AcpSessionRuntime.AcpSessionRuntime["Service"]> = [];
@@ -640,6 +646,21 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
         ? {}
         : { watchPromptOutcome: input.watchPromptOutcome }),
       ...(input.followAgentWorkState === true ? { followAgentWorkState: true } : {}),
+      ...(input.replyEndsWithUsageUpdate === true ? { replyEndsWithUsageUpdate: true } : {}),
+      ...(input.extractSubagentUpdate === undefined
+        ? {}
+        : { extractSubagentUpdate: input.extractSubagentUpdate }),
+      ...(input.subagentsOutlivingPrompt === undefined
+        ? {}
+        : { subagentsOutlivingPrompt: input.subagentsOutlivingPrompt }),
+      ...(input.commandHold !== undefined && input.commandHold !== false
+        ? {
+            postSettleCommandHold: {
+              timeout: input.commandHold === true ? "30 minutes" : input.commandHold,
+              isCommand: (tool: AcpToolCallState) => tool.kind === "execute",
+            },
+          }
+        : {}),
       makeRuntime: makeMockRuntime({
         childProcessSpawner,
         mockAgentPath: yield* bundledMockAgentPath,
@@ -679,13 +700,33 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
     ? opened
     : opened.pipe(Effect.provideService(Scope.Scope, input.sessionScope));
   const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
-  const startTurn = (ordinal: number) =>
+  const startTurn = (ordinal: number, options?: { readonly delegatedChild?: boolean }) =>
     DateTime.now.pipe(
-      Effect.flatMap((now) =>
-        runtime.startTurn(
-          makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal }),
-        ),
-      ),
+      Effect.flatMap((now) => {
+        const turn = makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal,
+        });
+        return runtime.startTurn(
+          options?.delegatedChild === true
+            ? {
+                ...turn,
+                appThread: {
+                  ...turn.appThread,
+                  lineage: {
+                    parentThreadId: ThreadId.make("thread-acp-prompt-inactivity-parent"),
+                    relationshipToParent: "subagent",
+                    rootThreadId: ThreadId.make("thread-acp-prompt-inactivity-parent"),
+                  },
+                },
+              }
+            : turn,
+        );
+      }),
     );
   return {
     runtime,
@@ -719,6 +760,218 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
       ),
   };
 });
+
+const outcomeResumeNotFound = {
+  class: "provider_error",
+  message: "Requested entity was not found.",
+  code: "NOT_FOUND",
+  retryable: true,
+} as const;
+
+const makeOutcomeResumeHarness = Effect.fnUntraced(function* (input: {
+  readonly failsCheck: (check: number) => boolean;
+  readonly toolCompletesOnPrompt?: (prompt: number) => boolean;
+  readonly toolCallId?: (prompt: number) => string;
+  readonly terminalExitsOnPrompt?: (prompt: number) => boolean;
+  readonly onPrompt?: (
+    prompt: number,
+    notify: (notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>,
+  ) => Effect.Effect<void>;
+  readonly holdPrompt?: (prompt: number) => Effect.Effect<void> | undefined;
+  readonly holdOutcomeCheck?: (check: number) => Effect.Effect<void> | undefined;
+  readonly onCancel?: Effect.Effect<void>;
+  readonly backoff?: Duration.Input;
+  readonly afterPromptCallback?: Effect.Effect<void>;
+}) {
+  const instanceId = ProviderInstanceId.make("acp-test-prompt-resume");
+  const threadId = ThreadId.make("thread-acp-prompt-resume");
+  const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const promptTexts: Array<string> = [];
+  const watchedChecks: Array<unknown> = [];
+  const turnStarts: Array<unknown> = [];
+  const runtimeOrdinals: Array<number> = [];
+  let checks = 0;
+  let cancelCount = 0;
+  let terminate: AcpAdapterV2RuntimeInput["onTermination"] | undefined;
+  let notify: Parameters<
+    AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]
+  >[0] = () => Effect.void;
+  const baseMakeRuntime = makeMockRuntime({
+    childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+    mockAgentPath: yield* bundledMockAgentPath,
+    wrapRuntime: (runtime, runtimeOrdinal) => ({
+      ...runtime,
+      cancel: Effect.sync(() => {
+        cancelCount += 1;
+      }).pipe(Effect.andThen(input.onCancel ?? Effect.void), Effect.andThen(runtime.cancel)),
+      handleSessionUpdate: (handler) =>
+        Effect.sync(() => {
+          notify = handler;
+          runtimeOrdinals.push(runtimeOrdinal);
+        }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+      prompt: (payload, promptOptions) =>
+        Effect.gen(function* () {
+          if (promptOptions?.dispatched !== undefined) {
+            yield* Deferred.succeed(promptOptions.dispatched, undefined);
+          }
+          promptTexts.push(
+            payload.prompt
+              .flatMap((block) => (block.type === "text" ? [block.text] : []))
+              .join("\n"),
+          );
+          if (input.toolCompletesOnPrompt?.(promptTexts.length) === true) {
+            yield* notify({
+              sessionId: "mock-session-1",
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: input.toolCallId?.(promptTexts.length) ?? `tool-${promptTexts.length}`,
+                kind: "execute",
+                title: "Run command",
+                status: "completed",
+              },
+            });
+          }
+          yield* (
+            input.onPrompt?.(promptTexts.length, (notification) =>
+              notify(notification).pipe(Effect.orDie),
+            ) ?? Effect.void
+          );
+          yield* input.holdPrompt?.(promptTexts.length) ?? Effect.void;
+          if (input.terminalExitsOnPrompt?.(promptTexts.length) === true) {
+            yield* notify({
+              sessionId: "mock-session-1",
+              update: {
+                sessionUpdate: "terminal_update",
+                terminalId: "term-resume",
+                command: "pnpm test",
+                exitStatus: { exitCode: 0 },
+              },
+            });
+          }
+          return { stopReason: "end_turn" as const };
+        }),
+    }),
+  });
+  const adapter = yield* makeAcpAdapterV2({
+    instanceId,
+    selfInvocation: yield* resolveSelfInvocation(),
+    ...(input.afterPromptCallback === undefined
+      ? {}
+      : { testHooks: { afterPromptCallback: () => input.afterPromptCallback! } }),
+    flavor: {
+      driver: ACP_TEST_DRIVER,
+      capabilities: AcpProviderCapabilitiesV2,
+      steersWithPrompt: () => true,
+      preserveRuntimeOnSettledInterrupt: true,
+      ...(input.backoff === undefined ? {} : { outcomeResumeBackoff: input.backoff }),
+      watchPromptOutcome: (_sessionId, turnStart) =>
+        Effect.sync(() => {
+          checks += 1;
+          const checkNumber = checks;
+          const outcome = input.failsCheck(checkNumber)
+            ? {
+                failure: outcomeResumeNotFound,
+                threadDisposition: "reusable" as const,
+                resumeWith: "continue",
+              }
+            : undefined;
+          const check = () =>
+            (input.holdOutcomeCheck?.(checkNumber) ?? Effect.void).pipe(Effect.as(outcome));
+          watchedChecks.push(check);
+          turnStarts.push(turnStart);
+          return check;
+        }),
+      makeRuntime: (runtimeInput) => {
+        terminate = runtimeInput.onTermination;
+        return baseMakeRuntime(runtimeInput);
+      },
+    },
+  });
+  const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    cwd: process.cwd(),
+  });
+  const modelSelection = { instanceId, model: "default" } as const;
+  const runtime = yield* adapter.openSession({
+    threadId,
+    providerSessionId: ProviderSessionId.make("provider-session-acp-prompt-resume"),
+    modelSelection,
+    runtimePolicy,
+  });
+  const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+  const startTurn = (ordinal: number) =>
+    DateTime.now.pipe(
+      Effect.flatMap((now) =>
+        runtime.startTurn(
+          makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal }),
+        ),
+      ),
+    );
+  const terminal = runtime.events.pipe(
+    Stream.takeUntil((event) => event.type === "turn.terminal"),
+    Stream.runCollect,
+    Effect.map((events) => Array.from(events)),
+  );
+  const providerTurnId = (ordinal: number) =>
+    idAllocator.derive.providerTurn({
+      driver: ACP_TEST_DRIVER,
+      nativeTurnId: acpScopedNativeId(instanceId, `mock-session-1:turn:${ordinal}`),
+    });
+  return {
+    runtime,
+    providerThread,
+    promptTexts,
+    watchedChecks,
+    turnStarts,
+    startTurn,
+    terminal,
+    runTurn: (ordinal: number) => startTurn(ordinal).pipe(Effect.andThen(terminal)),
+    runtimeOrdinals,
+    cancels: () => cancelCount,
+    runtimeDies: Effect.suspend(
+      () =>
+        terminate?.(
+          new EffectAcpErrors.AcpTransportError({ detail: "agent exited", cause: "exit" }),
+        ) ?? Effect.void,
+    ),
+    interrupt: (ordinal: number, requestRuntimeRestart?: boolean) =>
+      runtime.interruptTurn({
+        providerThread,
+        providerTurnId: providerTurnId(ordinal),
+        ...(requestRuntimeRestart === true ? { requestRuntimeRestart } : {}),
+      }),
+    steer: (ordinal: number, text: string) =>
+      runtime.steerTurn({
+        threadId,
+        runId: RunId.make(`run:${threadId}:${ordinal}`),
+        providerThread,
+        providerTurnId: providerTurnId(ordinal),
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make(`steer-${text}`),
+          text,
+          attachments: [],
+        },
+      }),
+  };
+});
+
+const outcomeResumeRetryTitles = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
+  events.flatMap((event) =>
+    event.type === "turn_item.updated" &&
+    event.turnItem.type === "error" &&
+    event.turnItem.retry !== undefined
+      ? [event.turnItem.title]
+      : [],
+  );
+
+const outcomeResumeTerminal = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) => {
+  const terminal = events.at(-1);
+  if (terminal?.type !== "turn.terminal") throw new Error("Expected a turn terminal");
+  return terminal;
+};
 
 function rawProtocolMethod(event: EffectAcpProtocol.AcpProtocolLogEvent): string | undefined {
   if (event.stage !== "raw" || typeof event.payload !== "string") return undefined;
@@ -1538,123 +1791,400 @@ describe("AcpAdapterV2", () => {
       );
     }).pipe(Effect.provide(layerTest)),
   );
-  it.live("resends a resumable outcome failure's prompt once before failing the turn", () =>
+
+  it.live("resumes a resumable outcome failure's turn and starts the next turn over", () =>
     Effect.gen(function* () {
-      const instanceId = ProviderInstanceId.make("acp-test-prompt-resume");
-      const threadId = ThreadId.make("thread-acp-prompt-resume");
-      const notFound = {
-        class: "provider_error",
-        message: "Requested entity was not found.",
-        code: "NOT_FOUND",
-        retryable: true,
-      } as const;
-      const promptTexts: Array<string> = [];
-      // Checks 1, 3 and 4 fail: turn 1 resumes and completes, turn 2 fails after one resume.
-      let checks = 0;
-      const watchedChecks: Array<unknown> = [];
-      const turnStarts: Array<unknown> = [];
-      const adapter = yield* makeAcpAdapterV2({
-        instanceId,
-        selfInvocation: yield* resolveSelfInvocation(),
-        flavor: {
-          driver: ACP_TEST_DRIVER,
-          capabilities: AcpProviderCapabilitiesV2,
-          steersWithPrompt: () => true,
-          watchPromptOutcome: (_sessionId, turnStart) =>
-            Effect.sync(() => {
-              checks += 1;
-              const outcome =
-                checks === 2
-                  ? undefined
-                  : {
-                      failure: notFound,
-                      threadDisposition: "reusable" as const,
-                      resumeWith: "continue",
-                    };
-              const check = () => Effect.succeed(outcome);
-              watchedChecks.push(check);
-              turnStarts.push(turnStart);
-              return check;
-            }),
-          makeRuntime: makeMockRuntime({
-            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            mockAgentPath: yield* bundledMockAgentPath,
-            wrapRuntime: (runtime) => ({
-              ...runtime,
-              prompt: (payload) =>
-                Effect.sync(() => {
-                  promptTexts.push(
-                    payload.prompt
-                      .flatMap((block) => (block.type === "text" ? [block.text] : []))
-                      .join("\n"),
-                  );
-                  return { stopReason: "end_turn" as const };
-                }),
-            }),
-          }),
-        },
+      // Turn 1 resumes once and completes; turn 2 is out of resumes and fails.
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: (check) => check !== 2,
+        backoff: "1 millis",
       });
-      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        cwd: process.cwd(),
+
+      const resumed = yield* harness.runTurn(1);
+      assert.equal(outcomeResumeTerminal(resumed).status, "completed");
+      assert.deepEqual(harness.promptTexts.slice(1), ["continue"]);
+      assert.deepEqual(outcomeResumeRetryTitles(resumed), ["Provider retry", "Provider recovered"]);
+
+      const failedEvents = yield* harness.runTurn(2);
+      const failed = outcomeResumeTerminal(failedEvents);
+      assert.equal(failed.status, "failed");
+      assert.deepEqual(failed.failure, outcomeResumeNotFound);
+      assert.deepEqual(
+        harness.promptTexts.slice(2).filter((text) => text === "continue"),
+        ["continue", "continue", "continue"],
+      );
+      // The resume reads evidence from its whole turn, and a new turn starts over.
+      const [first, , second] = harness.watchedChecks;
+      assert.deepEqual(harness.turnStarts, [undefined, first, undefined, second, second, second]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("recovers from consecutive transient outcome failures within the resume cap", () =>
+    Effect.gen(function* () {
+      // Prompts 1-3 fail, so the turn resumes three times and prompt 4 completes it.
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: (check) => check <= 3,
+        backoff: "1 millis",
       });
-      const modelSelection = { instanceId, model: "default" } as const;
-      const runtime = yield* adapter.openSession({
-        threadId,
-        providerSessionId: ProviderSessionId.make("provider-session-acp-prompt-resume"),
-        modelSelection,
-        runtimePolicy,
+      const events = yield* harness.runTurn(1);
+      assert.equal(outcomeResumeTerminal(events).status, "completed");
+      assert.deepEqual(harness.promptTexts.slice(1), ["continue", "continue", "continue"]);
+      assert.deepEqual(outcomeResumeRetryTitles(events).at(-1), "Provider recovered");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("fails the turn once consecutive outcome failures pass the consecutive cap", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: (check) => check <= 4,
+        backoff: "1 millis",
       });
-      const providerThread = yield* runtime.ensureThread({
-        threadId,
-        modelSelection,
-        runtimePolicy,
+      const events = yield* harness.runTurn(1);
+      const terminal = outcomeResumeTerminal(events);
+      assert.equal(terminal.status, "failed");
+      assert.deepEqual(terminal.failure, outcomeResumeNotFound);
+      assert.lengthOf(harness.promptTexts, 4);
+      assert.deepEqual(harness.promptTexts.slice(1), ["continue", "continue", "continue"]);
+      assert.lengthOf(harness.runtimeOrdinals, 1);
+
+      const next = yield* harness.runTurn(2);
+      assert.equal(outcomeResumeTerminal(next).status, "completed");
+      assert.deepEqual([...new Set(harness.runtimeOrdinals)], [1, 2], "the agent was replaced");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("counts only failures since the last finished tool toward the consecutive cap", () =>
+    Effect.gen(function* () {
+      // Prompts 1-4 fail and prompt 3 finishes a tool: without the reset, prompt 4 would be the fourth.
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: (check) => check <= 4,
+        toolCompletesOnPrompt: (prompt) => prompt === 3,
+        backoff: "1 millis",
       });
-      const runTurn = (ordinal: number) =>
-        Effect.gen(function* () {
-          yield* runtime.startTurn(
-            makeTurnInput({
-              threadId,
-              providerThread,
-              instanceId,
-              runtimePolicy,
-              now: yield* DateTime.now,
-              ordinal,
-            }),
-          );
-          return Array.from(
-            yield* runtime.events.pipe(
-              Stream.takeUntil((event) => event.type === "turn.terminal"),
-              Stream.runCollect,
-            ),
-          );
+      const events = yield* harness.runTurn(1);
+      assert.equal(outcomeResumeTerminal(events).status, "completed");
+      assert.deepEqual(harness.promptTexts.slice(1), [
+        "continue",
+        "continue",
+        "continue",
+        "continue",
+      ]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("caps a turn's total outcome resumes even when every prompt finishes a tool", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: () => true,
+        toolCompletesOnPrompt: () => true,
+        backoff: "1 millis",
+      });
+      const events = yield* harness.runTurn(1);
+      assert.equal(outcomeResumeTerminal(events).status, "failed");
+      assert.lengthOf(harness.promptTexts, 7);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("sends no resume prompt when Stop arrives during the backoff", () =>
+    Effect.gen(function* () {
+      const backingOff = yield* Deferred.make<void>();
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: () => true,
+        afterPromptCallback: Deferred.succeed(backingOff, undefined).pipe(Effect.asVoid),
+      });
+      yield* harness.startTurn(1);
+      yield* Deferred.await(backingOff);
+      const stop = yield* Effect.forkChild(harness.interrupt(1));
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(stop);
+      const events = yield* harness.terminal;
+      assert.equal(outcomeResumeTerminal(events).status, "interrupted");
+      assert.lengthOf(harness.promptTexts, 1);
+      assert.equal(harness.cancels(), 0);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "settles a turn as interrupted and sends native cancel when Force stop arrives during the backoff",
+    () =>
+      Effect.gen(function* () {
+        const backingOff = yield* Deferred.make<void>();
+        const harness = yield* makeOutcomeResumeHarness({
+          failsCheck: () => true,
+          afterPromptCallback: Deferred.succeed(backingOff, undefined).pipe(Effect.asVoid),
         });
-      const retryTitles = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
-        events.flatMap((event) =>
+        yield* harness.startTurn(1);
+        yield* Deferred.await(backingOff);
+        // The clock never moves, so only the Stop itself can settle the turn.
+        yield* harness.interrupt(1, true);
+        const events = yield* harness.terminal;
+        assert.equal(outcomeResumeTerminal(events).status, "interrupted");
+        assert.equal(harness.cancels(), 1);
+        yield* TestClock.adjust("10 seconds");
+        assert.lengthOf(harness.promptTexts, 1);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "settles a turn cleanly if Force stop arrives while outcome checking is in progress",
+    () =>
+      Effect.gen(function* () {
+        const checking = yield* Deferred.make<void>();
+        const cancelled = yield* Deferred.make<void>();
+        const releaseCheck = yield* Deferred.make<void>();
+        const harness = yield* makeOutcomeResumeHarness({
+          failsCheck: (check) => check === 1,
+          onPrompt: (prompt, notify) =>
+            prompt !== 1
+              ? Effect.void
+              : notify({
+                  sessionId: "mock-session-1",
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId: "tool-open-during-stop",
+                    kind: "execute",
+                    title: "Open command",
+                    status: "in_progress",
+                  },
+                }),
+          onCancel: Deferred.succeed(cancelled, undefined).pipe(Effect.asVoid),
+          holdOutcomeCheck: (check) =>
+            check === 1
+              ? Deferred.succeed(checking, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseCheck)),
+                )
+              : undefined,
+        });
+        yield* harness.startTurn(1);
+        yield* Deferred.await(checking);
+        const stopFiber = yield* Effect.forkChild(harness.interrupt(1, true));
+        yield* Deferred.await(cancelled);
+        yield* Deferred.succeed(releaseCheck, undefined);
+        yield* Fiber.join(stopFiber);
+        const events = yield* harness.terminal;
+        assert.equal(outcomeResumeTerminal(events).status, "interrupted");
+        assert.equal(harness.cancels(), 1);
+        const openToolStatuses = events.flatMap((event) =>
           event.type === "turn_item.updated" &&
-          event.turnItem.type === "error" &&
-          event.turnItem.retry !== undefined
-            ? [event.turnItem.title]
+          event.turnItem.type === "command_execution" &&
+          event.turnItem.nativeItemRef?.nativeId?.includes("tool-open-during-stop") === true
+            ? [event.turnItem.status]
             : [],
         );
+        assert.deepEqual(openToolStatuses, ["running", "interrupted"]);
+        yield* TestClock.adjust("10 seconds");
+        assert.lengthOf(harness.promptTexts, 1);
 
-      const resumed = yield* runTurn(1);
-      const completed = resumed.at(-1);
-      assert.equal(completed?.type === "turn.terminal" ? completed.status : null, "completed");
-      assert.deepEqual(promptTexts.slice(1), ["continue"]);
-      assert.deepEqual(retryTitles(resumed), ["Provider retry", "Provider recovered"]);
+        const next = yield* harness.runTurn(2);
+        assert.equal(outcomeResumeTerminal(next).status, "completed");
+        assert.deepEqual([...new Set(harness.runtimeOrdinals)], [1]);
+      }).pipe(Effect.provide(layerTest)),
+  );
 
-      const failedEvents = yield* runTurn(2);
-      const failed = failedEvents.at(-1);
-      if (failed?.type !== "turn.terminal" || failed.status !== "failed") {
-        return assert.fail("expected a failed terminal");
-      }
-      assert.deepEqual(failed.failure, notFound);
-      assert.deepEqual(promptTexts.slice(3), ["continue"], "a turn resumes only once");
-      // The resume reads evidence from its whole turn, and a new turn starts over.
-      assert.deepEqual(turnStarts, [undefined, watchedChecks[0], undefined, watchedChecks[2]]);
+  it.live(
+    "settles a pending resume on runtime exit during backoff so the next turn can start",
+    () =>
+      Effect.gen(function* () {
+        const backingOff = yield* Deferred.make<void>();
+        const harness = yield* makeOutcomeResumeHarness({
+          failsCheck: (check) => check === 1,
+          backoff: "30 seconds",
+          afterPromptCallback: Deferred.succeed(backingOff, undefined).pipe(Effect.asVoid),
+        });
+        yield* harness.startTurn(1);
+        yield* Deferred.await(backingOff);
+        yield* harness.runtimeDies;
+        const failed = yield* harness.terminal;
+        assert.equal(outcomeResumeTerminal(failed).status, "failed");
+        assert.lengthOf(harness.promptTexts, 1);
+
+        const next = yield* harness.runTurn(2);
+        assert.equal(outcomeResumeTerminal(next).status, "completed");
+        assert.deepEqual([...new Set(harness.runtimeOrdinals)], [1, 2]);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("settles a turn cleanly if the runtime exits while outcome checking is in progress", () =>
+    Effect.gen(function* () {
+      const checking = yield* Deferred.make<void>();
+      const releaseCheck = yield* Deferred.make<void>();
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: (check) => check === 1,
+        backoff: "30 seconds",
+        holdOutcomeCheck: (check) =>
+          check === 1
+            ? Deferred.succeed(checking, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseCheck)),
+              )
+            : undefined,
+      });
+      yield* harness.startTurn(1);
+      yield* Deferred.await(checking);
+      // Runtime exit arrives on its own watcher fiber while outcome checking holds the callback permit.
+      const exitFiber = yield* Effect.forkChild(harness.runtimeDies);
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(releaseCheck, undefined);
+      yield* Fiber.join(exitFiber);
+      const failed = yield* harness.terminal;
+      assert.equal(outcomeResumeTerminal(failed).status, "failed");
+      assert.lengthOf(harness.promptTexts, 1);
+
+      const next = yield* harness.runTurn(2);
+      assert.equal(outcomeResumeTerminal(next).status, "completed");
+      assert.deepEqual([...new Set(harness.runtimeOrdinals)], [1, 2]);
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps a user steer sent during the backoff and drops the resume", () =>
+    Effect.gen(function* () {
+      const backoffs = yield* Queue.unbounded<void>();
+      const steerRunning = yield* Deferred.make<void>();
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: (check) => check === 1,
+        afterPromptCallback: Queue.offer(backoffs, undefined).pipe(Effect.asVoid),
+        holdPrompt: (prompt) => (prompt === 2 ? Deferred.await(steerRunning) : undefined),
+      });
+      yield* harness.startTurn(1);
+      yield* Queue.take(backoffs);
+      yield* harness.steer(1, "User steer");
+      // The steer's prompt is still running when the stale resume's backoff ends.
+      yield* TestClock.adjust("10 seconds");
+      assert.deepEqual(harness.promptTexts.slice(1), ["User steer"]);
+      yield* Deferred.succeed(steerRunning, undefined);
+      const events = yield* harness.terminal;
+      assert.equal(outcomeResumeTerminal(events).status, "completed");
+      assert.deepEqual(harness.promptTexts.slice(1), ["User steer"]);
+      assert.lengthOf(harness.runtimeOrdinals, 1);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("charges a resume's budgets only once its prompt is admitted", () =>
+    Effect.gen(function* () {
+      const backoffs = yield* Queue.unbounded<void>();
+      // Three user steers each displace a pending resume, then the turn still gets three resumes.
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: (check) => check <= 6,
+        afterPromptCallback: Queue.offer(backoffs, undefined).pipe(Effect.asVoid),
+      });
+      yield* harness.startTurn(1);
+      for (const text of ["steer 1", "steer 2", "steer 3"]) {
+        yield* Queue.take(backoffs);
+        yield* harness.steer(1, text);
+      }
+      for (let resume = 0; resume < 3; resume += 1) {
+        yield* Queue.take(backoffs);
+        yield* TestClock.adjust("10 seconds");
+      }
+      const events = yield* harness.terminal;
+      assert.equal(outcomeResumeTerminal(events).status, "completed");
+      assert.deepEqual(harness.promptTexts.slice(1), [
+        "steer 1",
+        "steer 2",
+        "steer 3",
+        "continue",
+        "continue",
+        "continue",
+      ]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("does not count a replayed tool completion as new progress", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: () => true,
+        toolCompletesOnPrompt: () => true,
+        toolCallId: () => "tool-replayed",
+        backoff: "1 millis",
+      });
+      const events = yield* harness.runTurn(1);
+      assert.equal(outcomeResumeTerminal(events).status, "failed");
+      assert.lengthOf(harness.promptTexts, 4);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("counts a command's first exit through terminal_update as progress, once", () =>
+    Effect.gen(function* () {
+      // The exit lands on prompt 3 and replays on every later prompt, so it resets the count once.
+      const harness = yield* makeOutcomeResumeHarness({
+        failsCheck: (check) => check <= 6,
+        terminalExitsOnPrompt: (prompt) => prompt >= 3,
+        backoff: "1 millis",
+      });
+      const events = yield* harness.runTurn(1);
+      assert.equal(outcomeResumeTerminal(events).status, "failed");
+      assert.lengthOf(harness.promptTexts, 6);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "ignores a prior turn's completed tool when replayed after retries on the next turn",
+    () =>
+      Effect.gen(function* () {
+        // Turn 1 completes tool-prior on prompt 1; Turn 2 replays tool-prior on prompt 4 (after 2 retries,
+        // when consecutiveOutcomeResumes is 2) so per-turn deduplication cannot mask a cross-turn reset.
+        const harness = yield* makeOutcomeResumeHarness({
+          failsCheck: (check) => check >= 2,
+          toolCompletesOnPrompt: (prompt) => prompt === 1 || prompt === 4,
+          toolCallId: () => "tool-prior",
+          backoff: "1 millis",
+        });
+        const turn1 = yield* harness.runTurn(1);
+        assert.equal(outcomeResumeTerminal(turn1).status, "completed");
+        const turn2 = yield* harness.runTurn(2);
+        assert.equal(outcomeResumeTerminal(turn2).status, "failed");
+        assert.lengthOf(harness.promptTexts, 5);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "counts a linked terminal's exit as progress while keeping the tool's projected status",
+    () =>
+      Effect.gen(function* () {
+        // Prompt 3 starts an in_progress tool linked to term-linked, then exits term-linked:
+        // the exit resets consecutive resumes once so prompt 5 completes the turn.
+        const harness = yield* makeOutcomeResumeHarness({
+          failsCheck: (check) => check <= 4,
+          onPrompt: (prompt, notify) =>
+            prompt !== 3
+              ? Effect.void
+              : notify({
+                  sessionId: "mock-session-1",
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId: "tool-linked",
+                    kind: "execute",
+                    title: "Run linked command",
+                    status: "in_progress",
+                    content: [{ type: "terminal", terminalId: "term-linked" }],
+                  },
+                }).pipe(
+                  Effect.andThen(
+                    notify({
+                      sessionId: "mock-session-1",
+                      update: {
+                        sessionUpdate: "terminal_update",
+                        terminalId: "term-linked",
+                        command: "pnpm test",
+                        exitStatus: { exitCode: 0 },
+                      },
+                    }),
+                  ),
+                ),
+          backoff: "1 millis",
+        });
+        const events = yield* harness.runTurn(1);
+        assert.equal(outcomeResumeTerminal(events).status, "completed");
+        assert.lengthOf(harness.promptTexts, 5);
+        // The linked terminal_update must keep the tool running until the turn itself finishes.
+        const linkedStatuses = events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "command_execution" &&
+          event.turnItem.nativeItemRef?.nativeId?.includes("tool-linked") === true
+            ? [event.turnItem.status]
+            : [],
+        );
+        assert.deepEqual(linkedStatuses.slice(0, 2), ["running", "running"]);
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.live("pairs responses to concurrent same-method requests in request order", () =>
@@ -6814,6 +7344,353 @@ describe("AcpAdapterV2", () => {
         assert.equal(next?.status, "completed");
       }).pipe(Effect.provide(layerTest)),
   );
+
+  describe("silent command on an open prompt", () => {
+    const commandUpdate = (
+      toolCallId: string,
+      fields: { readonly kind?: "execute" | "other"; readonly output?: string } = {},
+    ): EffectAcpSchema.SessionNotification => ({
+      sessionId: "mock-session-1",
+      update:
+        fields.output === undefined
+          ? {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              title: fields.kind === "other" ? "Run schedule" : "spirv-dis",
+              kind: fields.kind ?? "execute",
+              status: "in_progress",
+              rawInput: { command: "spirv-dis" },
+            }
+          : {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              status: "in_progress",
+              content: [{ type: "content", content: { type: "text", text: fields.output } }],
+            },
+    });
+    type Harness = Effect.Success<ReturnType<typeof makePromptInactivityHarness>>;
+    const isToolItem = (event: ProviderAdapter.ProviderAdapterV2Event, toolCallId: string) =>
+      event.type === "turn_item.updated" && event.turnItem.nativeItemRef?.nativeId === toolCallId;
+    // The events stream is a queue with one reader, so wait on the update after sending it.
+    const emitAndAwait = Effect.fnUntraced(function* (
+      harness: Harness,
+      toolCallId: string,
+      notification: EffectAcpSchema.SessionNotification,
+    ) {
+      yield* harness.emitUpdate(notification);
+      yield* harness.runtime.events.pipe(
+        Stream.filter((event) => isToolItem(event, toolCallId)),
+        Stream.runHead,
+      );
+    });
+
+    it.effect.each([
+      { label: "a root thread", delegatedChild: false },
+      { label: "a delegated child", delegatedChild: true },
+    ] as const)(
+      "retires $label held only by a silent command after the command hold, not as completed",
+      ({ delegatedChild }) =>
+        Effect.gen(function* () {
+          const harness = yield* makePromptInactivityHarness({
+            commandHold: true,
+            environment: (runtimeOrdinal) =>
+              runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+            // The agent's log already shows a finished reply; the command it awaits never ended.
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, options) =>
+                Effect.succeed(options?.retired === true ? ("completed" as const) : undefined),
+              ),
+          });
+          yield* harness.startTurn(1, { delegatedChild });
+          yield* emitAndAwait(harness, "hung-command", commandUpdate("hung-command"));
+          // Past the plain inactivity timeout, still inside the command hold.
+          yield* TestClock.adjust(Duration.millis(30 * 60_000 - 1));
+          assert.isTrue(yield* harness.nextTurnRejected(2));
+          assert.lengthOf(harness.natives, 1);
+
+          yield* TestClock.adjust("1 millis");
+          yield* harness.startTurn(2);
+          let terminalCount = 0;
+          const events = Array.from(
+            yield* harness.runtime.events.pipe(
+              Stream.filter(
+                (event) => event.type === "turn.terminal" || isToolItem(event, "hung-command"),
+              ),
+              Stream.takeUntil((event) => event.type === "turn.terminal" && ++terminalCount === 2),
+              Stream.runCollect,
+            ),
+          );
+          const [silent, next] = events.flatMap((event) =>
+            event.type === "turn.terminal" ? [event] : [],
+          );
+          assert.equal(silent?.status, "failed");
+          assert.include(silent?.failure?.message, "command");
+          assert.include(silent?.failure?.message, "30 minutes");
+          const commandStatuses = events.flatMap((event) =>
+            event.type === "turn_item.updated" ? [event.turnItem.status] : [],
+          );
+          assert.deepEqual(commandStatuses, ["failed"]);
+          assert.equal(next?.status, "completed");
+          assert.lengthOf(harness.natives, 2);
+        }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("restarts the command hold whenever the command reports output", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        });
+        yield* harness.startTurn(1);
+        yield* emitAndAwait(harness, "long-command", commandUpdate("long-command"));
+        yield* TestClock.adjust("25 minutes");
+        yield* emitAndAwait(
+          harness,
+          "long-command",
+          commandUpdate("long-command", { output: "test 41/200 passed\n" }),
+        );
+        yield* TestClock.adjust("29 minutes");
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        assert.lengthOf(harness.natives, 1);
+
+        yield* TestClock.adjust("1 minute");
+        yield* harness.startTurn(2);
+        const [silent, next] = yield* harness.terminals(2);
+        assert.equal(silent?.status, "failed");
+        assert.include(silent?.failure?.message, "30 minutes");
+        assert.equal(next?.status, "completed");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("falls back to the inactivity timeout once the command ends", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        });
+        yield* harness.startTurn(1);
+        yield* emitAndAwait(harness, "short-command", commandUpdate("short-command"));
+        yield* TestClock.adjust("20 minutes");
+        yield* emitAndAwait(harness, "short-command", {
+          sessionId: "mock-session-1",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "short-command",
+            status: "completed",
+          },
+        });
+        yield* TestClock.adjust(Duration.millis(15 * 60_000 - 1));
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        yield* TestClock.adjust("1 millis");
+        yield* harness.startTurn(2);
+        const [silent, next] = yield* harness.terminals(2);
+        assert.equal(silent?.status, "failed");
+        assert.include(silent?.failure?.message, "15 minutes");
+        assert.equal(next?.status, "completed");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("keeps pausing indefinitely while a non-command tool also runs", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        });
+        yield* harness.startTurn(1);
+        yield* emitAndAwait(harness, "hung-command", commandUpdate("hung-command"));
+        yield* emitAndAwait(harness, "schedule", commandUpdate("schedule", { kind: "other" }));
+        yield* TestClock.adjust("3 hours");
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        assert.lengthOf(harness.natives, 1);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("keeps pausing indefinitely while a running command waits on an approval", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          environment: () => ({ T3_ACP_EMIT_TOOL_CALLS: "1" }),
+          runtimeMode: "approval-required",
+        });
+        yield* harness.startTurn(1);
+        const pending = Option.getOrThrow(
+          yield* harness.runtime.events.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "runtime_request.updated" &&
+                event.runtimeRequest.status === "pending",
+            ),
+            Stream.runHead,
+          ),
+        );
+        if (pending.type !== "runtime_request.updated") {
+          return yield* Effect.die("Expected a pending approval");
+        }
+        // tool-call-1 is a running `execute` command; the approval keeps the prompt open.
+        yield* TestClock.adjust("3 hours");
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        assert.lengthOf(harness.natives, 1);
+
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: pending.runtimeRequest.id,
+          decision: "accept",
+        });
+        const [approved] = yield* harness.terminals(1);
+        assert.equal(approved?.status, "completed");
+        assert.lengthOf(harness.natives, 1);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("lets Stop end a prompt during its command hold without a later retirement", () =>
+      Effect.gen(function* () {
+        const cancelled = yield* Deferred.make<void>();
+        // The agent runs two commands and ends the prompt only once Stop's cancel is released.
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          cancelled,
+          environment: () => ({ T3_ACP_COMPLETE_FIRST_PROMPT_ON_CANCEL: "1" }),
+        });
+        yield* harness.startTurn(1);
+        yield* harness.runtime.events.pipe(
+          Stream.filter((event) => isToolItem(event, "native-failed-tool")),
+          Stream.runHead,
+        );
+        yield* TestClock.adjust(Duration.millis(30 * 60_000 - 5_000));
+        const providerTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(
+            ProviderInstanceId.make("acp-prompt-inactivity"),
+            "mock-session-1:turn:1",
+          ),
+        });
+        const interrupt = yield* harness.runtime
+          .interruptTurn({ providerThread: harness.providerThread, providerTurnId })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(cancelled);
+        // The command hold expires while Stop waits on the agent.
+        yield* TestClock.adjust("9 seconds");
+        yield* harness.natives[0]!.request("_test/finish-cancel", {});
+        const [stopped] = yield* harness.terminals(1);
+        yield* Fiber.join(interrupt);
+        assert.equal(stopped?.status, "interrupted");
+
+        yield* TestClock.adjust("1 hour");
+        yield* harness.startTurn(2);
+        const [next] = yield* harness.terminals(1);
+        assert.equal(next?.status, "completed");
+        assert.lengthOf(harness.natives, 1);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("honors a command hold shorter than the prompt inactivity timeout", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: "5 minutes",
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal <= 2 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        });
+        yield* harness.startTurn(1);
+        yield* emitAndAwait(harness, "short-hold-cmd", commandUpdate("short-hold-cmd"));
+        yield* TestClock.adjust(Duration.millis(5 * 60_000 - 1));
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        yield* TestClock.adjust("1 millis");
+        yield* harness.startTurn(2);
+        // Idle turn (no running command) still waits the full 15m general inactivity timeout.
+        yield* TestClock.adjust("10 minutes");
+        assert.isTrue(yield* harness.nextTurnRejected(3));
+        yield* TestClock.adjust(Duration.millis(5 * 60_000 - 1));
+        assert.isTrue(yield* harness.nextTurnRejected(3));
+        yield* TestClock.adjust("1 millis");
+        yield* harness.startTurn(3);
+        const [cmdTurn, idleTurn, finalTurn] = yield* harness.terminals(3);
+        assert.equal(cmdTurn?.status, "failed");
+        assert.include(cmdTurn?.failure?.message, "5 minutes");
+        assert.equal(idleTurn?.status, "failed");
+        assert.include(idleTurn?.failure?.message, "15 minutes");
+        assert.equal(finalTurn?.status, "completed");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect(
+      "gives a running command its full hold after usage_update idles the last blocking subagent",
+      () =>
+        Effect.gen(function* () {
+          let subagentWorking = true;
+          const harness = yield* makePromptInactivityHarness({
+            commandHold: true,
+            replyEndsWithUsageUpdate: true,
+            extractSubagentUpdate: (toolCall) =>
+              toolCall.toolCallId === "subagent-launch"
+                ? {
+                    nativeTaskId: toolCall.toolCallId,
+                    prompt: "check worker",
+                    title: "Worker",
+                    model: null,
+                    status: "running",
+                    childSessionId: null,
+                    result: null,
+                  }
+                : undefined,
+            subagentsOutlivingPrompt: ({ nativeTaskIds }) =>
+              Effect.succeed(subagentWorking ? [...nativeTaskIds] : []),
+            environment: (runtimeOrdinal) =>
+              runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+          });
+          yield* harness.startTurn(1);
+          yield* emitAndAwait(harness, "hung-command", commandUpdate("hung-command"));
+          yield* harness.emitUpdate({
+            sessionId: "mock-session-1",
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "subagent-launch",
+              title: "Running invoke_subagent",
+              kind: "other",
+              status: "completed",
+            },
+          });
+          yield* harness.runtime.events.pipe(
+            Stream.filter(
+              (event) => event.type === "subagent.updated" && event.subagent.status === "running",
+            ),
+            Stream.runHead,
+          );
+
+          // Minute 40: past the 30m command hold, still held by the running subagent.
+          yield* TestClock.adjust("40 minutes");
+          assert.isTrue(yield* harness.nextTurnRejected(2));
+
+          // Reconciling the subagent to idle via usage_update starts a fresh 30m command hold.
+          subagentWorking = false;
+          yield* harness.emitUpdate({
+            sessionId: "mock-session-1",
+            update: {
+              sessionUpdate: "usage_update",
+              used: 100,
+              size: 1_000,
+            },
+          });
+          yield* harness.runtime.events.pipe(
+            Stream.filter(
+              (event) => event.type === "subagent.updated" && event.subagent.status === "idle",
+            ),
+            Stream.runHead,
+          );
+
+          yield* TestClock.adjust(Duration.millis(30 * 60_000 - 1));
+          assert.isTrue(yield* harness.nextTurnRejected(2));
+
+          yield* TestClock.adjust("1 millis");
+          yield* harness.startTurn(2);
+          const [silent, next] = yield* harness.terminals(2);
+          assert.equal(silent?.status, "failed");
+          assert.include(silent?.failure?.message, "30 minutes");
+          assert.equal(next?.status, "completed");
+        }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+  });
 
   it.effect("delivers a follow-up the agent rejects while it is still processing", () =>
     Effect.gen(function* () {

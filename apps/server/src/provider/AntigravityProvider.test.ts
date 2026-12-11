@@ -142,9 +142,11 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly safe?: boolean;
     readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
+    readonly initialCatalogNeedsRefresh?: boolean;
   } = {},
 ) {
   const savedRuntimeModes = yield* Ref.make<ReadonlyArray<ReadonlyArray<RuntimeMode>>>([]);
+  const catalogRefreshes = yield* Ref.make(0);
   const initialProbe = yield* Deferred.make<EffectAcpSchema.InitializeResponse, ProbeError>();
   const probeCalls = yield* Ref.make(0);
   const safetyCalls = yield* Ref.make(0);
@@ -162,6 +164,8 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
         : {}),
       rememberRuntimeModes: (modes) => Ref.update(savedRuntimeModes, (saved) => [...saved, modes]),
+      ...(options.initialCatalogNeedsRefresh ? { initialCatalogNeedsRefresh: true } : {}),
+      onCatalogNeedsRefresh: Ref.update(catalogRefreshes, (count) => count + 1),
       probe: Ref.update(probeCalls, (count) => count + 1).pipe(
         Effect.andThen(Ref.get(probe)),
         Effect.flatten,
@@ -197,6 +201,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     initialize,
     nextPublish,
     savedRuntimeModes,
+    catalogRefreshes,
   };
 });
 
@@ -758,6 +763,74 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         ).toContain(ANTIGRAVITY_DEFAULT_MODEL);
       }),
   );
+
+  describe("catalog self-heal", () => {
+    const thinking = {
+      id: "thought_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: "high",
+      options: ["low", "medium", "high"].map((value) => ({ value, name: value })),
+    } satisfies EffectAcpSchema.SessionConfigOption;
+    const withThinking = {
+      ...started,
+      sessionSetupResult: {
+        sessionId: "session-resumed",
+        configOptions: [modelConfig, thinking],
+      },
+    } satisfies AcpSessionRuntime.AcpSessionRuntimeStartResult;
+    const resumed = { resumed: true };
+
+    it.effect(
+      "a resumed session after sign-out requests one refresh until a catalog probe lands",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness();
+          yield* harness.initialize;
+          yield* harness.provider.onSessionStarted(withThinking, "/workspace", resumed);
+          expect(yield* Ref.get(harness.catalogRefreshes)).toBe(0);
+
+          for (const clear of [harness.provider.onSignedOut, harness.provider.onAuthRequired]) {
+            yield* Ref.set(harness.catalogRefreshes, 0);
+            yield* clear;
+            yield* harness.provider.onSessionStarted(started, "/workspace", resumed);
+            expect(yield* Ref.get(harness.catalogRefreshes)).toBe(0);
+            yield* harness.provider.onSessionStarted(withThinking, "/workspace", resumed);
+            expect(yield* Ref.get(harness.catalogRefreshes)).toBe(1);
+
+            yield* harness.provider.onSessionStarted(withThinking, undefined, {
+              fromCatalogProbe: true,
+            });
+            yield* harness.provider.onSessionStarted(withThinking, "/workspace", resumed);
+            expect(yield* Ref.get(harness.catalogRefreshes)).toBe(1);
+          }
+        }),
+    );
+
+    it.effect(
+      "an already empty saved catalog requests a refresh only for sessions with levels",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness({ initialCatalogNeedsRefresh: true });
+          yield* harness.initialize;
+          yield* harness.provider.onSessionStarted(started, "/workspace", resumed);
+          expect(yield* Ref.get(harness.catalogRefreshes)).toBe(0);
+          yield* harness.provider.onSessionStarted(withThinking, "/workspace", resumed);
+          expect(yield* Ref.get(harness.catalogRefreshes)).toBe(1);
+        }),
+    );
+
+    it.effect("a healthy catalog never requests a refresh", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        yield* harness.initialize;
+        yield* harness.provider.onSessionStarted(withThinking, "/workspace");
+        yield* harness.provider.onSessionStarted(withThinking, "/workspace", resumed);
+        expect(yield* Ref.get(harness.catalogRefreshes)).toBe(0);
+      }),
+    );
+  });
 
   it.effect("does not guess a version before a custom launcher's first handshake", () =>
     Effect.gen(function* () {

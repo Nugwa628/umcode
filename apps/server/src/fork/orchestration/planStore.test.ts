@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { SqlError } from "effect/sql/SqlError";
 
 import { delegateRequestKey } from "./admission.ts";
 import {
@@ -17,9 +18,16 @@ import {
   V14_TO_V13_STATEMENTS,
   V15_TO_V14_STATEMENTS,
   V17_TO_V16_STATEMENTS,
+  V19_TO_V18_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { planDelegateNamespace } from "./plan.ts";
-import { parsePlanBatchDecisions } from "./planStore.ts";
+import {
+  buildPlanView,
+  isPlanApproved,
+  parsePlanBatchDecisions,
+  planFindingsLimitOf,
+  type ShapeWrite,
+} from "./planStore.ts";
 import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
 import {
   KNOWN_VERSION,
@@ -457,7 +465,7 @@ it.effect(
       const storeSource = yield* fileSystem.readFileString(
         new URL("./store.ts", import.meta.url).pathname,
       );
-      expect(storeSource).toContain("NodeSqliteClient.layer({ filename })");
+      expect(storeSource).toMatch(/NodeSqliteClient\.layer\(\{\s*filename\b/);
       expect(storeSource).not.toContain("readerWorker");
       expect(storeSource).not.toContain("writerWorker");
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -2589,10 +2597,29 @@ it.effect("records immutable attempt windows and closes them on every exit from 
         startedAt: first!.claimedAt,
         endedAt: null,
       });
-      yield* store.plans.updateNode("plan_att", "lane", { ownedFiles: ["src/changed.ts"] });
-      expect((yield* store.plans.listAttempts("plan_att", "lane"))[0]?.ownedFiles).toEqual([
-        "src/a.ts",
+      const missingAmend = yield* Effect.exit(
+        store.plans.updateNode("plan_att", "lane", { ownedFiles: ["src/changed.ts"] }),
+      );
+      expect(missingAmend._tag).toBe("Failure");
+      expect((yield* store.plans.getNode("plan_att", "lane"))?.ownedFiles).toEqual(["src/a.ts"]);
+
+      yield* store.plans.updateNode("plan_att", "lane", {
+        ownedFiles: ["src/changed.ts"],
+        amendAttemptId: "la_1a",
+      });
+      expect((yield* store.plans.getNode("plan_att", "lane"))?.launchAttemptId).toBe("la_1");
+      const amended = yield* store.plans.listAttempts("plan_att", "lane");
+      expect(
+        amended.map((a) => [a.launchAttemptId, a.ownedFiles, a.endedAt === null] as const),
+      ).toEqual([
+        ["la_1", ["src/a.ts"], false],
+        ["la_1a", ["src/changed.ts"], true],
       ]);
+      yield* store.plans.updateNode("plan_att", "lane", {
+        ownedFiles: ["src/changed.ts"],
+        amendAttemptId: "la_unused",
+      });
+      expect(yield* store.plans.listAttempts("plan_att", "lane")).toHaveLength(2);
 
       const reset = yield* store.plans.transitionNodeToPending("plan_att", "lane");
       expect(reset).toMatchObject({
@@ -2605,9 +2632,10 @@ it.effect("records immutable attempt windows and closes them on every exit from 
       const attempts = yield* store.plans.listAttempts("plan_att", "lane");
       expect(attempts.map((a) => [a.launchAttemptId, a.endedAt === null])).toEqual([
         ["la_1", false],
+        ["la_1a", false],
         ["la_2", true],
       ]);
-      expect(attempts[1]?.ownedFiles).toEqual(["src/changed.ts"]);
+      expect(attempts[2]?.ownedFiles).toEqual(["src/changed.ts"]);
 
       yield* store.plans.claimNode("plan_att", "other", claimInput("la_o"));
       yield* store.plans.transitionNodeStatus("plan_att", "other", {
@@ -2627,6 +2655,7 @@ it.effect("records immutable attempt windows and closes them on every exit from 
       expect([...byNode]).toEqual(
         expect.arrayContaining([
           ["lane/la_1", true],
+          ["lane/la_1a", true],
           ["lane/la_2", false],
           ["other/la_o", true],
           ["fo/la_fo", true],
@@ -2639,6 +2668,7 @@ it.effect("records immutable attempt windows and closes them on every exit from 
         rows.map((row) => row.launchAttemptId).toSorted();
       expect(ids(yield* store.plans.listOverlappingAttempts("plan_att", everything))).toEqual([
         "la_1",
+        "la_1a",
         "la_2",
         "la_fo",
         "la_o",
@@ -3621,4 +3651,1631 @@ it.effect(
         state: "pending",
       });
     }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "migrates a populated v18 file to v19 adding exclusive_resource, IX-resource, T-N18, and updated T-N8",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* store.putMode("root-v19-act", { enabled: true, source: "owner" }, null);
+        yield* store.putMode("root-v19-arch", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_v19_act",
+          rootThreadId: "root-v19-act",
+          title: "Active v18 Plan",
+          createdBy: "root-v19-act",
+          nodes: [
+            { nodeId: "n-pend", title: "Pending", kind: "lane" },
+            { nodeId: "n-done", title: "Done", kind: "build" },
+          ],
+        });
+        yield* store.plans.transitionNodeStatus("plan_v19_act", "n-done", {
+          status: "done",
+          doneVia: "direct",
+        });
+        yield* store.plans.addDecision("plan_v19_act", {
+          nodeId: "dec-1",
+          title: "Decision 1",
+          question: "Proceed?",
+          createdBy: "root-v19-act",
+        });
+        yield* store.plans.init({
+          planId: "plan_v19_arch",
+          rootThreadId: "root-v19-arch",
+          title: "Archived v18 Plan",
+          createdBy: "root-v19-arch",
+          nodes: [{ nodeId: "a-pend", title: "Archived Pending", kind: "build" }],
+        });
+        yield* store.plans.archive("plan_v19_arch", "owner_archive");
+      }).pipe(Effect.provide(layerFile(filename)));
+
+      const v18Db = new NodeSqlite.DatabaseSync(filename);
+      try {
+        v18Db.exec("PRAGMA foreign_keys = OFF;");
+        for (const statement of V19_TO_V18_STATEMENTS) v18Db.exec(statement);
+        v18Db.exec("PRAGMA foreign_keys = ON;");
+        expect(
+          (v18Db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+        ).toBe(18);
+        const cols = (
+          v18Db.prepare("PRAGMA table_info(fork_orch_plan_nodes)").all() as Array<{ name: string }>
+        ).map((col) => col.name);
+        expect(cols).not.toContain("exclusive_resource");
+      } finally {
+        v18Db.close();
+      }
+
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const pend = yield* store.plans.getNode("plan_v19_act", "n-pend");
+        expect(pend?.exclusiveResource).toBeNull();
+        const updated = yield* store.plans.updateNode("plan_v19_act", "n-pend", {
+          exclusiveResource: "gpu-0",
+        });
+        expect(updated?.exclusiveResource).toBe("gpu-0");
+        const view = yield* store.plans.getPlanView("root-v19-act");
+        const decoded = yield* decodePlanView(view);
+        expect(decoded.nodes.find((n) => n.nodeId === "n-pend")?.exclusiveResource).toBe("gpu-0");
+        expect(decoded.nodes.find((n) => n.nodeId === "n-done")?.exclusiveResource).toBeNull();
+      }).pipe(Effect.provide(layerFile(filename)));
+
+      const postDb = new NodeSqlite.DatabaseSync(filename);
+      try {
+        postDb.exec("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;");
+        expect(
+          (postDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+        ).toBe(KNOWN_VERSION);
+        expect(postDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expectSqlFailure(
+          postDb,
+          nodeSql("plan_v19_act", "n-done", "exclusive_resource = 'gpu-0'"),
+          "T-N8",
+        );
+        expectSqlFailure(
+          postDb,
+          nodeSql("plan_v19_act", "dec-1", "exclusive_resource = 'gpu-0'"),
+          "T-N18",
+        );
+        expectSqlFailure(
+          postDb,
+          nodeSql("plan_v19_arch", "a-pend", "exclusive_resource = 'gpu-0'"),
+          "T-C1",
+        );
+      } finally {
+        postDb.close();
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "enforces exclusive_resource CHECK, per-plan running uniqueness, T-N18 on decisions, T-N8 on done nodes, and structural revision bumps",
+  () =>
+    withRawFile((_filename, store, db) =>
+      Effect.gen(function* () {
+        yield* store.putMode("root-res-a", { enabled: true, source: "owner" }, null);
+        yield* store.putMode("root-res-b", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_res_a",
+          rootThreadId: "root-res-a",
+          title: "Resources A",
+          createdBy: "root-res-a",
+          nodes: [
+            { nodeId: "n-seam", title: "Seam", kind: "seam", exclusiveResource: "gpu" },
+            { nodeId: "n-lane", title: "Lane", kind: "lane", exclusiveResource: "gpu" },
+            { nodeId: "n-build", title: "Build", kind: "build", exclusiveResource: "db" },
+            {
+              nodeId: "n-rev",
+              title: "Review",
+              kind: "review",
+              reviewSlot: "rev-a",
+              exclusiveResource: "gpu",
+            },
+          ],
+        });
+        yield* store.plans.init({
+          planId: "plan_res_b",
+          rootThreadId: "root-res-b",
+          title: "Resources B",
+          createdBy: "root-res-b",
+          nodes: [{ nodeId: "b-lane", title: "Other GPU", kind: "lane", exclusiveResource: "gpu" }],
+        });
+        yield* store.plans.addDecision("plan_res_a", {
+          nodeId: "dec-res",
+          title: "Dec",
+          question: "Ship?",
+          createdBy: "root-res-a",
+        });
+
+        expect((yield* store.plans.getNode("plan_res_a", "n-seam"))?.exclusiveResource).toBe("gpu");
+        expect((yield* store.plans.getNode("plan_res_a", "n-rev"))?.exclusiveResource).toBe("gpu");
+
+        // CHECK rejects empty, uppercase, spaces, and >48 chars.
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-build", "exclusive_resource = ''"),
+          "CHECK constraint",
+        );
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-build", "exclusive_resource = 'GPU'"),
+          "CHECK constraint",
+        );
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-build", "exclusive_resource = 'gpu 1'"),
+          "CHECK constraint",
+        );
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-build", `exclusive_resource = '${"r".repeat(49)}'`),
+          "CHECK constraint",
+        );
+
+        // T-N18 rejects exclusive_resource on decision nodes (insert and update).
+        expectSqlFailure(
+          db,
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, exclusive_resource, sort_key, revision, created_at, updated_at)
+          VALUES ('plan_res_a', 'dec-bad', 'Bad', 'decision', 'pending', 'gpu', 9, 1, 'x', 'x')`,
+          "T-N18",
+        );
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "dec-res", "exclusive_resource = 'gpu'"),
+          "T-N18",
+        );
+        const badDecAdd = yield* Effect.flip(
+          store.plans.addNode("plan_res_a", {
+            nodeId: "dec-bad-2",
+            title: "Bad 2",
+            kind: "decision",
+            exclusiveResource: "gpu",
+          }),
+        );
+        expect(badDecAdd._tag).toBe("OrchStoreError");
+        const badDecUpd = yield* Effect.flip(
+          store.plans.updateNode("plan_res_a", "dec-res", { exclusiveResource: "gpu" }),
+        );
+        expect(badDecUpd._tag).toBe("OrchStoreError");
+
+        // Changing exclusiveResource via updateNode is structural.
+        const beforePatch = (yield* store.plans.get("plan_res_a"))!;
+        const patched = yield* store.plans.updateNode("plan_res_a", "n-build", {
+          exclusiveResource: "cache:1",
+        });
+        expect(patched?.exclusiveResource).toBe("cache:1");
+        const afterPatch = (yield* store.plans.get("plan_res_a"))!;
+        expect(afterPatch.structuralRevision).toBe(beforePatch.structuralRevision + 1);
+        const cleared = yield* store.plans.updateNode("plan_res_a", "n-build", {
+          exclusiveResource: null,
+        });
+        expect(cleared?.exclusiveResource).toBeNull();
+        expect((yield* store.plans.get("plan_res_a"))!.structuralRevision).toBe(
+          afterPatch.structuralRevision + 1,
+        );
+
+        // Partial unique index enforces one running holder per plan, while another plan is independent.
+        yield* store.plans.claimNode("plan_res_a", "n-seam", claimInput("la_res_1"));
+        yield* store.plans.claimNode("plan_res_b", "b-lane", claimInput("la_res_b"));
+        expectSqlFailure(
+          db,
+          rawRunning("plan_res_a", "n-lane", "la_res_2"),
+          "UNIQUE constraint failed",
+        );
+        const raced = yield* Effect.flip(
+          store.plans.claimNode("plan_res_a", "n-lane", claimInput("la_res_2")),
+        );
+        expect(raced._tag).toBe("OrchStoreError");
+
+        // Completing the holder releases the resource for the next node; T-N8 freezes exclusive_resource on done.
+        yield* store.plans.transitionNodeStatus("plan_res_a", "n-seam", {
+          status: "done",
+          doneVia: "report",
+        });
+        expectSqlFailure(db, nodeSql("plan_res_a", "n-seam", "exclusive_resource = NULL"), "T-N8");
+        expectSqlFailure(
+          db,
+          nodeSql("plan_res_a", "n-seam", "exclusive_resource = 'other'"),
+          "T-N8",
+        );
+        const doneNotes = yield* store.plans.updateNode("plan_res_a", "n-seam", {
+          notes: "still editable",
+        });
+        expect(doneNotes?.exclusiveResource).toBe("gpu");
+
+        const secondClaimed = yield* store.plans.claimNode(
+          "plan_res_a",
+          "n-lane",
+          claimInput("la_res_3"),
+        );
+        expect(secondClaimed?.status).toBe("running");
+      }),
+    ),
+);
+
+it.effect(
+  "applyShape executes ordered writes atomically with a single revision bump (structural vs non-structural) and prefixes trigger errors",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-shape", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_shape",
+        rootThreadId: "root-shape",
+        title: "Shape Plan",
+        createdBy: "root-shape",
+        nodes: [
+          { nodeId: "keep", title: "Keep", kind: "lane", notes: "v0" },
+          { nodeId: "gate", title: "Gate", kind: "build" },
+          { nodeId: "drop", title: "Drop", kind: "lane" },
+        ],
+        edges: [{ nodeId: "gate", dependsOn: "drop" }],
+      });
+      yield* store.plans.addDecision("plan_shape", {
+        nodeId: "dec-s",
+        title: "Dec",
+        question: "Go?",
+        createdBy: "root-shape",
+      });
+
+      const approve = () =>
+        Effect.gen(function* () {
+          const plan = (yield* store.plans.get("plan_shape"))!;
+          yield* store.plans.transitionReview("plan_shape", {
+            from: ["unreviewed", "in_review", "approved", "owner_approved"],
+            generation: plan.reviewGeneration,
+            structuralRevision: plan.structuralRevision,
+            to: "owner_approved",
+            reason: null,
+            note: null,
+            reviewedAt: "now",
+          });
+        });
+
+      // Empty writes are a no-op.
+      const beforeEmpty = (yield* store.plans.get("plan_shape"))!;
+      yield* store.plans.applyShape("plan_shape", { writes: [], structural: false });
+      expect((yield* store.plans.get("plan_shape"))!.revision).toBe(beforeEmpty.revision);
+
+      // Non-structural batch bumps plan.revision once, keeps structuralRevision & approval intact.
+      yield* approve();
+      const beforeNonStruct = (yield* store.plans.get("plan_shape"))!;
+      const keepBefore = (yield* store.plans.getNode("plan_shape", "keep"))!;
+      const gateBefore = (yield* store.plans.getNode("plan_shape", "gate"))!;
+      yield* store.plans.applyShape("plan_shape", {
+        structural: false,
+        writes: [
+          { kind: "patchNode", nodeId: "keep", patch: { notes: "note 1" }, opIndex: 0 },
+          { kind: "patchNode", nodeId: "gate", patch: { notes: "note 2" }, opIndex: 1 },
+        ],
+      });
+      const afterNonStruct = (yield* store.plans.get("plan_shape"))!;
+      expect(afterNonStruct.revision).toBe(beforeNonStruct.revision + 1);
+      expect(afterNonStruct.structuralRevision).toBe(beforeNonStruct.structuralRevision);
+      expect(afterNonStruct.reviewState).toBe("owner_approved");
+      expect(afterNonStruct.reviewGeneration).toBe(beforeNonStruct.reviewGeneration);
+      expect(yield* store.plans.getNode("plan_shape", "keep")).toMatchObject({
+        notes: "note 1",
+        revision: keepBefore.revision + 1,
+      });
+      expect(yield* store.plans.getNode("plan_shape", "gate")).toMatchObject({
+        notes: "note 2",
+        revision: gateBefore.revision + 1,
+      });
+
+      // Structural batch of 4 writes bumps revision, structuralRevision, and reviewGeneration each by 1.
+      const beforeStruct = afterNonStruct;
+      const writes: ReadonlyArray<ShapeWrite> = [
+        {
+          kind: "insertNode",
+          input: { nodeId: "p1", title: "P1", kind: "lane", exclusiveResource: "gpu" },
+          deps: ["keep"],
+          opIndex: 0,
+          opPrefix: 'ops[0] add "p1"',
+        },
+        {
+          kind: "insertNode",
+          input: { nodeId: "p2", title: "P2", kind: "lane" },
+          deps: ["p1"],
+          opIndex: 1,
+          opPrefix: 'ops[1] add "p2"',
+        },
+        {
+          kind: "patchNode",
+          nodeId: "gate",
+          patch: { title: "Gate Updated", exclusiveResource: "gpu" },
+          deps: ["p1", "p2"],
+          opIndex: 2,
+          opPrefix: 'ops[2] update "gate"',
+        },
+        {
+          kind: "removeNode",
+          nodeId: "drop",
+          opIndex: 3,
+          opPrefix: 'ops[3] remove "drop"',
+        },
+      ];
+      yield* store.plans.applyShape("plan_shape", { writes, structural: true });
+      const afterStruct = (yield* store.plans.get("plan_shape"))!;
+      expect(afterStruct.revision).toBe(beforeStruct.revision + 1);
+      expect(afterStruct.structuralRevision).toBe(beforeStruct.structuralRevision + 1);
+      expect(afterStruct.reviewState).toBe("unreviewed");
+      expect(afterStruct.reviewGeneration).toBe(beforeStruct.reviewGeneration + 1);
+      expect(afterStruct.reviewReason).toBe("changed");
+      const snapAfter = (yield* store.plans.getSnapshot("plan_shape"))!;
+      expect(snapAfter.nodes.map((n) => n.nodeId)).toEqual(["keep", "gate", "dec-s", "p1", "p2"]);
+      expect(snapAfter.nodes.find((n) => n.nodeId === "gate")).toMatchObject({
+        title: "Gate Updated",
+        exclusiveResource: "gpu",
+        revision: gateBefore.revision + 2,
+      });
+      expect(snapAfter.edges).toEqual([
+        { planId: "plan_shape", nodeId: "gate", dependsOn: "p1" },
+        { planId: "plan_shape", nodeId: "gate", dependsOn: "p2" },
+        { planId: "plan_shape", nodeId: "p1", dependsOn: "keep" },
+        { planId: "plan_shape", nodeId: "p2", dependsOn: "p1" },
+      ]);
+
+      // Trigger abort at op 2 rolls back ops 0 and 1 and prefixes error message with opPrefix while preserving cause.
+      const beforeAbortSnap = (yield* store.plans.getSnapshot("plan_shape"))!;
+      const aborted = yield* Effect.flip(
+        store.plans.applyShape("plan_shape", {
+          structural: true,
+          writes: [
+            {
+              kind: "insertNode",
+              input: { nodeId: "ephemeral", title: "Temp", kind: "lane" },
+              deps: ["p2"],
+              opIndex: 0,
+              opPrefix: 'ops[0] add "ephemeral"',
+            },
+            {
+              kind: "patchNode",
+              nodeId: "keep",
+              patch: { title: "Should Roll Back" },
+              opIndex: 1,
+              opPrefix: 'ops[1] update "keep"',
+            },
+            {
+              kind: "patchNode",
+              nodeId: "dec-s",
+              patch: { exclusiveResource: "gpu" },
+              opIndex: 2,
+              opPrefix: 'ops[2] update "dec-s"',
+            },
+          ],
+        }),
+      );
+      expect(aborted).toBeInstanceOf(OrchStoreError);
+      expect(aborted.message).toMatch(/^ops\[2\] update "dec-s": /);
+      expect(aborted.cause).toBeInstanceOf(SqlError);
+      expect(String((aborted.cause as SqlError).reason.cause)).toContain("T-N18");
+      const afterAbortSnap = (yield* store.plans.getSnapshot("plan_shape"))!;
+      expect(afterAbortSnap).toEqual(beforeAbortSnap);
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "shares one exclusive-resource namespace between ad-hoc reservations and plan nodes per tree",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const reserveInput = (key: string, rootThreadId: string, exclusiveResource: string) => ({
+        id: `res-${key}`,
+        rootThreadId,
+        parentThreadId: rootThreadId,
+        kind: "local_delegate" as const,
+        requestKey: key,
+        requestNamespace: "ns",
+        clientRequestId: key,
+        exclusiveResource,
+      });
+      yield* store.putMode("root-ns", { enabled: true, source: "owner" }, null);
+      yield* store.putMode("root-ns-other", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_ns",
+        rootThreadId: "root-ns",
+        title: "Shared namespace",
+        createdBy: "root-ns",
+        nodes: [
+          { nodeId: "cargo", title: "Cargo", kind: "build", exclusiveResource: "cargo-build" },
+          { nodeId: "gpu", title: "GPU", kind: "build", exclusiveResource: "gpu-0" },
+          { nodeId: "cargo-2", title: "Cargo 2", kind: "build", exclusiveResource: "cargo-build" },
+        ],
+      });
+
+      yield* store.reserve(reserveInput("adhoc", "root-ns", "cargo-build"), null);
+      yield* store.reserve(reserveInput("other-tree", "root-ns-other", "gpu-0"), null);
+      expect(yield* store.plans.claimNode("plan_ns", "cargo", claimInput("la_ns_1"))).toBeNull();
+      expect((yield* store.plans.getNode("plan_ns", "cargo"))?.status).toBe("pending");
+      expect(
+        (yield* store.plans.claimNode(
+          "plan_ns",
+          "gpu",
+          claimInput("la_ns_gpu", { threadId: "t-gpu" }),
+        ))?.status,
+      ).toBe("running");
+
+      yield* store.releaseReservation("res-adhoc", "terminal");
+      expect(
+        (yield* store.plans.claimNode(
+          "plan_ns",
+          "cargo",
+          claimInput("la_ns_2", { threadId: "t-cargo" }),
+        ))?.status,
+      ).toBe("running");
+
+      expect(yield* store.reserve(reserveInput("blocked", "root-ns", "cargo-build"), null)).toEqual(
+        {
+          resourceHeld: { kind: "node", nodeId: "cargo", threadId: "t-cargo" },
+        },
+      );
+      expect(
+        yield* store.reserve(
+          reserveInput("other-tree-cargo", "root-ns-other", "cargo-build"),
+          null,
+        ),
+      ).toMatchObject({ created: true });
+      expect(yield* store.reserve(reserveInput("db", "root-ns", "db.main"), null)).toMatchObject({
+        created: true,
+      });
+
+      yield* store.plans.transitionNodeStatus("plan_ns", "cargo", {
+        status: "done",
+        doneVia: "report",
+      });
+      expect(
+        yield* store.reserve(reserveInput("blocked", "root-ns", "cargo-build"), null),
+      ).toMatchObject({ created: true, row: { exclusiveResource: "cargo-build" } });
+      yield* store.releaseReservation("res-blocked", "terminal");
+
+      yield* store.plans.claimNode(
+        "plan_ns",
+        "cargo-2",
+        claimInput("la_ns_3", { threadId: "t-2" }),
+      );
+      expect(
+        yield* store.reserve(reserveInput("after-fail", "root-ns", "cargo-build"), null),
+      ).toEqual({
+        resourceHeld: { kind: "node", nodeId: "cargo-2", threadId: "t-2" },
+      });
+      yield* store.plans.transitionNodeStatus("plan_ns", "cargo-2", { status: "failed" });
+      expect(
+        yield* store.reserve(reserveInput("after-fail", "root-ns", "cargo-build"), null),
+      ).toMatchObject({ created: true });
+      yield* store.releaseReservation("res-after-fail", "terminal");
+
+      yield* store.plans.claimNode(
+        "plan_ns",
+        "cargo-2",
+        claimInput("la_ns_4", { threadId: "t-2", allowFromFailed: true }),
+      );
+      expect(
+        yield* store.reserve(reserveInput("after-reset", "root-ns", "cargo-build"), null),
+      ).toEqual({
+        resourceHeld: { kind: "node", nodeId: "cargo-2", threadId: "t-2" },
+      });
+      yield* store.plans.transitionNodeToPending("plan_ns", "cargo-2");
+      expect(
+        yield* store.reserve(reserveInput("after-reset", "root-ns", "cargo-build"), null),
+      ).toMatchObject({ created: true });
+    }).pipe(Effect.provide(layerMemory)),
+);
+const markDone = (store: OrchStore["Service"], planId: string, nodeId: string) =>
+  store.plans.transitionNodeStatus(planId, nodeId, {
+    status: "done",
+    doneVia: "direct",
+    expectedStatus: "pending",
+  });
+
+const approvePlan = (store: OrchStore["Service"], planId: string) =>
+  Effect.gen(function* () {
+    const plan = (yield* store.plans.get(planId))!;
+    return (yield* store.plans.transitionReview(planId, {
+      from: ["unreviewed", "in_review", "approved", "owner_approved"],
+      generation: plan.reviewGeneration,
+      structuralRevision: plan.structuralRevision,
+      to: "owner_approved",
+      reason: null,
+      note: null,
+      reviewedAt: "now",
+      nodeFlags: "clear",
+    }))!;
+  });
+
+const reviewPendingOf = (store: OrchStore["Service"], planId: string) =>
+  Effect.gen(function* () {
+    const nodes = yield* store.plans.listNodes(planId);
+    return Object.fromEntries(
+      nodes.flatMap((node) =>
+        node.compactedInto === null ? [[node.nodeId, node.reviewPending]] : [],
+      ),
+    );
+  });
+
+it.effect(
+  "compactDone folds done nodes into one done milestone without touching review, running nodes or findings",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-c", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_c",
+        rootThreadId: "root-c",
+        title: "Compact",
+        createdBy: "root-c",
+        nodes: [
+          { nodeId: "a", title: "A", kind: "lane", produces: ["IfaceA"] },
+          { nodeId: "b", title: "B", kind: "lane", produces: ["IfaceB", "IfaceA"] },
+          { nodeId: "c", title: "C", kind: "lane" },
+          { nodeId: "d", title: "D", kind: "lane", consumes: ["IfaceA"] },
+          { nodeId: "e", title: "E", kind: "lane" },
+        ],
+        edges: [
+          { nodeId: "d", dependsOn: "a" },
+          { nodeId: "d", dependsOn: "b" },
+          { nodeId: "e", dependsOn: "c" },
+        ],
+      });
+      for (const id of ["a", "b", "c"]) yield* markDone(store, "plan_c", id);
+      yield* store.plans.claimNode("plan_c", "e", claimInput("la_e"));
+      const finding = yield* store.plans.addFinding("plan_c", {
+        source: "review",
+        severity: "P1",
+        summary: "Open plan-level issue",
+        nodeId: null,
+        createdBy: "root-c",
+      });
+      const approved = yield* approvePlan(store, "plan_c");
+      expect(isPlanApproved(approved)).toBe(true);
+
+      const invalid = yield* store.plans.compactDone("plan_c", { nodeIds: ["a", "zzz", "e", "d"] });
+      expect(invalid).toEqual({
+        milestone: null,
+        compactedIds: [],
+        compactedCount: 0,
+        planRevision: approved.revision,
+        invalidIds: ["d", "e", "zzz"],
+      });
+      expect((yield* store.plans.get("plan_c"))!.revision).toBe(approved.revision);
+      expect(yield* store.plans.getNode("plan_c", "compacted")).toBeNull();
+
+      const first = yield* store.plans.compactDone("plan_c", { nodeIds: ["a"] });
+      expect(first).toMatchObject({
+        milestone: { nodeId: "compacted", kind: "milestone", status: "done", doneVia: "direct" },
+        compactedIds: ["a"],
+        compactedCount: 1,
+        planRevision: approved.revision + 1,
+      });
+      expect(first.invalidIds).toBeUndefined();
+
+      const second = yield* store.plans.compactDone("plan_c", {});
+      expect(second.milestone?.nodeId).toBe("compacted");
+      expect(second.compactedIds).toEqual(["b", "c"]);
+      expect(second.compactedCount).toBe(3);
+      expect(second.milestone?.notes).toMatch(/^3 done nodes compacted; latest: /);
+
+      const afterCompact = (yield* store.plans.get("plan_c"))!;
+      expect(afterCompact.revision).toBe(approved.revision + 2);
+      expect(afterCompact.structuralRevision).toBe(approved.structuralRevision);
+      expect(afterCompact.reviewState).toBe("owner_approved");
+      expect(afterCompact.reviewRevision).toBe(approved.reviewRevision);
+      expect(afterCompact.reviewGeneration).toBe(approved.reviewGeneration);
+      expect(isPlanApproved(afterCompact)).toBe(true);
+
+      const noop = yield* store.plans.compactDone("plan_c", {});
+      expect(noop).toMatchObject({ compactedIds: [], compactedCount: 3 });
+      expect(noop.planRevision).toBe(afterCompact.revision);
+      expect((yield* store.plans.get("plan_c"))!.revision).toBe(afterCompact.revision);
+
+      const again = yield* store.plans.compactDone("plan_c", { nodeIds: ["a", "compacted"] });
+      expect(again.invalidIds).toEqual(["a", "compacted"]);
+      const noted = yield* store.plans.compactDone("plan_c", { nodeIds: [], note: "  unused  " });
+      expect(noted.compactedIds).toEqual([]);
+
+      expect(yield* store.plans.getNode("plan_c", "e")).toMatchObject({ status: "running" });
+      expect(yield* store.plans.getFinding("plan_c", finding.findingId)).toMatchObject({
+        status: "open",
+        revision: finding.revision,
+      });
+      expect(yield* store.plans.getNode("plan_c", "b")).toMatchObject({
+        status: "done",
+        compactedInto: "compacted",
+      });
+
+      const snap = (yield* store.plans.getSnapshot("plan_c"))!;
+      expect(snap.nodes.map((n) => n.nodeId)).toEqual(["compacted", "d", "e"]);
+      expect(snap.edges).toEqual([
+        { planId: "plan_c", nodeId: "d", dependsOn: "compacted" },
+        { planId: "plan_c", nodeId: "e", dependsOn: "compacted" },
+      ]);
+      expect(snap.compactedCount).toBe(3);
+      expect(snap.landedInterfaces).toEqual(["IfaceA"]);
+      expect(snap.landedProducers).toEqual(new Map([["IfaceA", ["a", "b"]]]));
+      expect(snap.findings.map((f) => f.findingId)).toEqual([finding.findingId]);
+
+      expect(yield* store.plans.listCompactedAliases("plan_c")).toEqual(
+        new Map([
+          ["a", "compacted"],
+          ["b", "compacted"],
+          ["c", "compacted"],
+        ]),
+      );
+      expect(yield* store.plans.listCompactedProducers("plan_c", ["IfaceB", "Nope"])).toEqual([
+        { nodeId: "b", title: "B", produces: ["IfaceB", "IfaceA"], notes: null },
+      ]);
+      expect(yield* store.plans.listCompactedProducers("plan_c", ["IfaceA"])).toEqual([
+        { nodeId: "a", title: "A", produces: ["IfaceA"], notes: null },
+        { nodeId: "b", title: "B", produces: ["IfaceB", "IfaceA"], notes: null },
+      ]);
+      expect(yield* store.plans.listCompactedProducers("plan_c", [])).toEqual([]);
+
+      const view = yield* decodePlanView(buildPlanView(snap));
+      expect(view.counts).toMatchObject({
+        done: 3,
+        running: 1,
+        pending: 1,
+        compacted: 3,
+        pendingReview: 0,
+        complete: false,
+      });
+      expect(view.nodes.find((n) => n.nodeId === "compacted")).toMatchObject({
+        kind: "milestone",
+        compactedCount: 3,
+      });
+      expect(view.nodes.find((n) => n.nodeId === "d")?.compactedCount).toBeUndefined();
+      expect(view.gate.errors).toEqual([]);
+      expect(view.counts.ready).toBe(1);
+
+      const reopen = yield* Effect.flip(store.plans.transitionNodeToPending("plan_c", "a"));
+      expect(reopen).toBeInstanceOf(OrchStoreError);
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("compactDone picks the first free milestone id and caps a caller note", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putMode("root-m", { enabled: true, source: "owner" }, null);
+    yield* store.plans.init({
+      planId: "plan_m",
+      rootThreadId: "root-m",
+      title: "Milestone ids",
+      createdBy: "root-m",
+      nodes: [
+        { nodeId: "compacted", title: "Taken", kind: "lane" },
+        { nodeId: "compacted-2", title: "Taken 2", kind: "lane" },
+        { nodeId: "x", title: "X", kind: "lane" },
+      ],
+      edges: [],
+    });
+    yield* markDone(store, "plan_m", "compacted");
+    const result = yield* store.plans.compactDone("plan_m", {
+      note: `  ${"n".repeat(1200)}  `,
+      at: "2026-02-02T00:00:00.000Z",
+    });
+    expect(result.milestone).toMatchObject({
+      nodeId: "compacted-3",
+      title: "Compacted milestone",
+      updatedAt: "2026-02-02T00:00:00.000Z",
+      reviewPending: false,
+    });
+    expect(result.milestone?.notes).toBe("n".repeat(PLAN_LIMITS.maxNodeNotesStored));
+    expect(result.milestone!.sortKey).toBeLessThan(0);
+    expect(result.compactedIds).toEqual(["compacted"]);
+    const view = buildPlanView((yield* store.plans.getSnapshot("plan_m"))!);
+    expect(view.nodes.map((n) => n.nodeId)).toEqual(["compacted-3", "compacted-2", "x"]);
+    expect(view.counts).toMatchObject({ done: 1, compacted: 1, pendingReview: 2 });
+  }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("T-N19 only lets compacted_into point at a done milestone", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root-t19", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_t19",
+        rootThreadId: "root-t19",
+        title: "T-N19",
+        createdBy: "root-t19",
+        nodes: [{ nodeId: "a", title: "A", kind: "lane" }],
+        edges: [],
+      });
+      yield* markDone(store, "plan_t19", "a");
+      db.exec(`INSERT INTO fork_orch_plan_nodes (
+        plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at
+      ) VALUES ('plan_t19', 'ms', 'Milestone', 'milestone', 'pending', 9, 1, 'x', 'x')`);
+      expectSqlFailure(db, nodeSql("plan_t19", "a", "compacted_into = 'ms'"), "T-N19");
+      db.exec(doneSql("plan_t19", "ms", "direct"));
+      db.exec(nodeSql("plan_t19", "a", "compacted_into = 'ms'"));
+      expectSqlFailure(db, nodeSql("plan_t19", "a", "compacted_into = NULL"), "T-N19");
+    }),
+  ),
+);
+
+it.effect(
+  "snapshot keeps every open finding ahead of the newest closed ones and listFindings pages all of them",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-f", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_f",
+        rootThreadId: "root-f",
+        title: "Findings",
+        createdBy: "root-f",
+        nodes: [
+          { nodeId: "x", title: "X", kind: "lane" },
+          { nodeId: "y", title: "Y", kind: "lane" },
+        ],
+        edges: [],
+      });
+      const add = (nodeId: string | null, severity: "P0" | "P1" | "P2" | "info" = "P2") =>
+        store.plans.addFinding("plan_f", {
+          source: "review",
+          severity,
+          summary: "Issue",
+          nodeId,
+          createdBy: "root-f",
+        });
+      const close = (findingId: string) =>
+        store.plans.updateFinding("plan_f", findingId, {
+          status: "verified_closed",
+          note: "fixed",
+          closedBy: "root-f",
+        });
+      const open = yield* add(null, "P0");
+      const assigned = yield* add("y", "P1");
+      const onX = yield* add("x");
+      yield* close(onX.findingId);
+      for (let i = 0; i < 125; i++) yield* close((yield* add(null)).findingId);
+      yield* markDone(store, "plan_f", "x");
+      yield* store.plans.compactDone("plan_f", {});
+
+      const snap = (yield* store.plans.getSnapshot("plan_f"))!;
+      const ids = snap.findings.map((f) => f.findingId);
+      expect(ids).toHaveLength(PLAN_LIMITS.maxFindings);
+      expect(ids.slice(0, 2)).toEqual([open.findingId, assigned.findingId]);
+      expect(ids).not.toContain(onX.findingId);
+      expect(ids).toContain("F128");
+      expect(ids).not.toContain("F10");
+      yield* decodePlanView(buildPlanView(snap));
+
+      const firstPage = yield* store.plans.listFindings("plan_f", { limit: 1 });
+      expect(firstPage.findings.map((f) => f.findingId)).toEqual([open.findingId]);
+      expect(firstPage.hasMore).toBe(true);
+      expect(firstPage.counts).toEqual({
+        total: 128,
+        open: 1,
+        assigned: 1,
+        resolved: 126,
+        deferred: 0,
+      });
+      const secondPage = yield* store.plans.listFindings("plan_f", { limit: 1, afterNumber: 1 });
+      expect(secondPage.findings.map((f) => f.findingId)).toEqual([assigned.findingId]);
+      expect(secondPage.hasMore).toBe(false);
+      const compactedNode = yield* store.plans.listFindings("plan_f", {
+        statuses: ["verified_closed"],
+        nodeId: "x",
+        limit: 10,
+      });
+      expect(compactedNode.findings.map((f) => f.findingId)).toEqual([onX.findingId]);
+      const p0 = yield* store.plans.listFindings("plan_f", {
+        statuses: ["open", "assigned", "verified_closed"],
+        severity: "P0",
+        limit: 10,
+      });
+      expect(p0.findings.map((f) => f.findingId)).toEqual([open.findingId]);
+      const closedPage = yield* store.plans.listFindings("plan_f", {
+        statuses: ["verified_closed"],
+        afterNumber: 120,
+        limit: 5,
+      });
+      expect(closedPage.findings.map((f) => f.findingId)).toEqual([
+        "F121",
+        "F122",
+        "F123",
+        "F124",
+        "F125",
+      ]);
+      expect(closedPage.hasMore).toBe(true);
+      expect(yield* store.plans.listFindings("plan_f")).toHaveLength(128);
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "new plans start their non-done work nodes pending review and setTitle bumps revision",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-i", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_i",
+        rootThreadId: "root-i",
+        title: "Init",
+        createdBy: "root-i",
+        nodes: [
+          { nodeId: "lane", title: "Lane", kind: "lane" },
+          { nodeId: "fix", title: "Fix", kind: "hotfix" },
+          { nodeId: "rv", title: "Review", kind: "review" },
+          { nodeId: "old", title: "Old", kind: "lane", done: true },
+        ],
+        edges: [],
+      });
+      expect(yield* reviewPendingOf(store, "plan_i")).toEqual({
+        lane: true,
+        fix: false,
+        rv: false,
+        old: false,
+      });
+      const view = buildPlanView((yield* store.plans.getSnapshot("plan_i"))!);
+      expect(view.nodes.find((n) => n.nodeId === "lane")?.reviewPending).toBe(true);
+      expect(view.nodes.find((n) => n.nodeId === "fix")?.reviewPending).toBeUndefined();
+      expect(view.counts).toMatchObject({ pendingReview: 1, compacted: 0, done: 0 });
+
+      const before = (yield* store.plans.get("plan_i"))!;
+      const renamed = yield* store.plans.setTitle("plan_i", "Renamed", "2026-03-03T00:00:00.000Z");
+      expect(renamed).toMatchObject({
+        title: "Renamed",
+        revision: before.revision + 1,
+        structuralRevision: before.structuralRevision,
+        updatedAt: "2026-03-03T00:00:00.000Z",
+      });
+      yield* store.plans.archive("plan_i", "owner_archive");
+      expect(yield* store.plans.setTitle("plan_i", "Late")).toBeNull();
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("transitionReview clears or re-marks live node review flags only when asked", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putMode("root-r", { enabled: true, source: "owner" }, null);
+    yield* store.plans.init({
+      planId: "plan_rf",
+      rootThreadId: "root-r",
+      title: "Flags",
+      createdBy: "root-r",
+      nodes: [
+        { nodeId: "p", title: "P", kind: "lane" },
+        { nodeId: "q", title: "Q", kind: "build" },
+        { nodeId: "rv", title: "Review", kind: "review" },
+        { nodeId: "fin", title: "Fin", kind: "lane" },
+      ],
+      edges: [],
+    });
+    yield* markDone(store, "plan_rf", "fin");
+    yield* approvePlan(store, "plan_rf");
+    expect(yield* reviewPendingOf(store, "plan_rf")).toEqual({
+      p: false,
+      q: false,
+      rv: false,
+      fin: false,
+    });
+
+    const transition = (to: "unreviewed" | "in_review", nodeFlags?: "markActive") =>
+      Effect.gen(function* () {
+        const plan = (yield* store.plans.get("plan_rf"))!;
+        return yield* store.plans.transitionReview("plan_rf", {
+          from: [plan.reviewState],
+          generation: plan.reviewGeneration,
+          structuralRevision: plan.structuralRevision,
+          to,
+          ...(to === "in_review" ? { reviewerThreadId: "reviewer" } : {}),
+          ...(nodeFlags === undefined ? {} : { nodeFlags }),
+        });
+      });
+    yield* transition("in_review");
+    expect(Object.values(yield* reviewPendingOf(store, "plan_rf"))).not.toContain(true);
+    yield* transition("unreviewed", "markActive");
+    expect(yield* reviewPendingOf(store, "plan_rf")).toEqual({
+      p: true,
+      q: true,
+      rv: false,
+      fin: false,
+    });
+    const stale = yield* store.plans.transitionReview("plan_rf", {
+      from: ["unreviewed"],
+      generation: -1,
+      structuralRevision: 0,
+      to: "owner_approved",
+      nodeFlags: "clear",
+    });
+    expect(stale).toBeNull();
+    expect((yield* reviewPendingOf(store, "plan_rf")).p).toBe(true);
+    yield* approvePlan(store, "plan_rf");
+    expect(Object.values(yield* reviewPendingOf(store, "plan_rf"))).not.toContain(true);
+  }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("applyShape reviews only the delta and diffs dependencies through compacted nodes", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putMode("root-d", { enabled: true, source: "owner" }, null);
+    yield* store.plans.init({
+      planId: "plan_d",
+      rootThreadId: "root-d",
+      title: "Delta",
+      createdBy: "root-d",
+      nodes: [
+        { nodeId: "a", title: "A", kind: "lane" },
+        { nodeId: "b", title: "B", kind: "lane" },
+        { nodeId: "p", title: "P", kind: "lane" },
+        { nodeId: "q", title: "Q", kind: "lane" },
+        { nodeId: "t", title: "T", kind: "lane" },
+      ],
+      edges: [
+        { nodeId: "t", dependsOn: "a" },
+        { nodeId: "t", dependsOn: "b" },
+      ],
+    });
+    yield* markDone(store, "plan_d", "a");
+    yield* markDone(store, "plan_d", "b");
+    yield* store.plans.compactDone("plan_d", {});
+    const approved = yield* approvePlan(store, "plan_d");
+
+    yield* store.plans.applyShape("plan_d", {
+      structural: true,
+      reviewDelta: new Set(),
+      writes: [
+        { kind: "patchNode", nodeId: "p", patch: { notes: "n" }, deps: ["q"], opIndex: 0 },
+        { kind: "patchNode", nodeId: "t", patch: {}, deps: ["compacted"], opIndex: 1 },
+      ],
+    });
+    const afterEmpty = (yield* store.plans.get("plan_d"))!;
+    expect(afterEmpty.revision).toBe(approved.revision + 1);
+    expect(afterEmpty.structuralRevision).toBe(approved.structuralRevision);
+    expect(afterEmpty.reviewState).toBe("owner_approved");
+    expect(isPlanApproved(afterEmpty)).toBe(true);
+    expect((yield* store.plans.listEdges("plan_d")).filter((e) => e.nodeId === "t")).toMatchObject([
+      { dependsOn: "a" },
+      { dependsOn: "b" },
+    ]);
+    expect(Object.values(yield* reviewPendingOf(store, "plan_d"))).not.toContain(true);
+
+    yield* store.plans.applyShape("plan_d", {
+      structural: true,
+      reviewDelta: new Set(),
+      writes: [{ kind: "patchNode", nodeId: "t", patch: {}, deps: [], opIndex: 0 }],
+    });
+    expect((yield* store.plans.listEdges("plan_d")).filter((e) => e.nodeId === "t")).toEqual([]);
+    yield* store.plans.applyShape("plan_d", {
+      structural: true,
+      reviewDelta: new Set(),
+      writes: [{ kind: "patchNode", nodeId: "t", patch: {}, deps: ["compacted"], opIndex: 0 }],
+    });
+    expect((yield* store.plans.getSnapshot("plan_d"))!.edges).toContainEqual({
+      planId: "plan_d",
+      nodeId: "t",
+      dependsOn: "compacted",
+    });
+
+    const beforeDelta = (yield* store.plans.get("plan_d"))!;
+    yield* store.plans.applyShape("plan_d", {
+      structural: true,
+      reviewDelta: new Set(["q", "s", "h"]),
+      writes: [
+        { kind: "patchNode", nodeId: "q", patch: { title: "Q2" }, opIndex: 0 },
+        {
+          kind: "insertNode",
+          input: { nodeId: "s", title: "S", kind: "lane" },
+          deps: ["q"],
+          opIndex: 1,
+        },
+        {
+          kind: "insertNode",
+          input: { nodeId: "h", title: "H", kind: "hotfix" },
+          deps: [],
+          opIndex: 2,
+        },
+      ],
+    });
+    const afterDelta = (yield* store.plans.get("plan_d"))!;
+    expect(afterDelta.structuralRevision).toBe(beforeDelta.structuralRevision + 1);
+    expect(afterDelta.reviewState).toBe("unreviewed");
+    expect(afterDelta.reviewReason).toBe("changed");
+    expect(yield* reviewPendingOf(store, "plan_d")).toMatchObject({
+      compacted: false,
+      p: false,
+      q: true,
+      s: true,
+      h: false,
+      t: false,
+    });
+
+    yield* approvePlan(store, "plan_d");
+    yield* store.plans.applyShape("plan_d", {
+      structural: true,
+      writes: [
+        { kind: "patchNode", nodeId: "p", patch: { title: "P2" }, opIndex: 0 },
+        { kind: "patchNode", nodeId: "t", patch: { notes: "only notes" }, opIndex: 1 },
+      ],
+    });
+    expect(yield* reviewPendingOf(store, "plan_d")).toMatchObject({ p: true, t: false });
+    expect((yield* store.plans.get("plan_d"))!.reviewState).toBe("unreviewed");
+  }).pipe(Effect.provide(layerMemory)),
+);
+
+const isSqlErrorValue = Schema.is(SqlError);
+
+const sqlCauseText = (error: OrchStoreError) =>
+  String(isSqlErrorValue(error.cause) ? error.cause.reason.cause : error.cause);
+
+it.effect("T-N21 refuses to reopen a completed milestone through the store", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root-t21", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_t21",
+        rootThreadId: "root-t21",
+        title: "T-N21",
+        createdBy: "root-t21",
+        nodes: [{ nodeId: "a", title: "A", kind: "lane" }],
+        edges: [],
+      });
+      yield* markDone(store, "plan_t21", "a");
+      yield* store.plans.compactDone("plan_t21", {});
+      const reset = yield* Effect.flip(
+        store.plans.transitionNodeToPending("plan_t21", "compacted"),
+      );
+      expect(sqlCauseText(reset)).toContain("T-N21");
+      const failed = yield* Effect.flip(
+        store.plans.transitionNodeStatus("plan_t21", "compacted", { status: "failed" }),
+      );
+      expect(sqlCauseText(failed)).toContain("T-N21");
+      expectSqlFailure(db, nodeSql("plan_t21", "compacted", "status = 'blocked'"), "T-N21");
+      expect(yield* store.plans.getNode("plan_t21", "compacted")).toMatchObject({
+        status: "done",
+      });
+    }),
+  ),
+);
+
+it.effect("reopening a done work node flags it for review in the same write", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putMode("root-ro", { enabled: true, source: "owner" }, null);
+    yield* store.plans.init({
+      planId: "plan_ro",
+      rootThreadId: "root-ro",
+      title: "Reopen",
+      createdBy: "root-ro",
+      nodes: [
+        { nodeId: "w", title: "W", kind: "lane" },
+        { nodeId: "f", title: "F", kind: "build" },
+        { nodeId: "h", title: "H", kind: "hotfix" },
+        { nodeId: "r", title: "R", kind: "lane" },
+      ],
+      edges: [],
+    });
+    yield* approvePlan(store, "plan_ro");
+    for (const id of ["w", "f", "h"]) yield* markDone(store, "plan_ro", id);
+    yield* store.plans.claimNode("plan_ro", "r", claimInput("la_r"));
+    expect(Object.values(yield* reviewPendingOf(store, "plan_ro"))).not.toContain(true);
+
+    const reset = yield* store.plans.transitionNodeToPending("plan_ro", "w");
+    expect(reset).toMatchObject({ status: "pending", reviewPending: true });
+    const failed = yield* store.plans.transitionNodeStatus("plan_ro", "f", {
+      status: "failed",
+      expectedStatus: "done",
+    });
+    expect(failed).toMatchObject({ status: "failed", reviewPending: true });
+    yield* store.plans.transitionNodeToPending("plan_ro", "h");
+    yield* store.plans.transitionNodeStatus("plan_ro", "r", {
+      status: "failed",
+      expectedStatus: "running",
+    });
+    expect(yield* reviewPendingOf(store, "plan_ro")).toEqual({
+      w: true,
+      f: true,
+      h: false,
+      r: false,
+    });
+    const view = buildPlanView((yield* store.plans.getSnapshot("plan_ro"))!);
+    expect(view.counts.pendingReview).toBe(2);
+  }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "compactDone keeps reopenable resolved decisions live and getDecision still reads compacted ones",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-dc", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_dc",
+        rootThreadId: "root-dc",
+        title: "Decisions",
+        createdBy: "root-dc",
+        nodes: [
+          { nodeId: "w1", title: "W1", kind: "lane" },
+          { nodeId: "w2", title: "W2", kind: "lane" },
+          { nodeId: "w3", title: "W3", kind: "lane" },
+          { nodeId: "w4", title: "W4", kind: "lane" },
+          { nodeId: "x", title: "X", kind: "lane" },
+        ],
+        edges: [{ nodeId: "w4", dependsOn: "w3" }],
+      });
+      const decide = (
+        nodeId: string,
+        gates: ReadonlyArray<string>,
+        deferred: ReadonlyArray<string> = [],
+      ) =>
+        Effect.gen(function* () {
+          const { decision } = yield* store.plans.addDecision("plan_dc", {
+            nodeId,
+            title: nodeId,
+            question: "Proceed?",
+            gates,
+            createdBy: "root-dc",
+          });
+          yield* store.plans.resolveDecision("plan_dc", decision.decisionId, {
+            answer: "Yes",
+            optionId: null,
+            deferredFindingIds: deferred,
+            resolvedBy: "owner",
+          });
+          return decision.decisionId;
+        });
+      const finding = yield* store.plans.addFinding("plan_dc", {
+        source: "review",
+        severity: "P2",
+        summary: "Later",
+        nodeId: "x",
+        createdBy: "root-dc",
+      });
+      const pendingDownstream = yield* decide("d-pending", ["w1"]);
+      const doneDownstream = yield* decide("d-done", ["w2"]);
+      const transitive = yield* decide("d-deep", ["w3"]);
+      const viaFinding = yield* decide("d-finding", [], [finding.findingId]);
+      const isolated = yield* decide("d-alone", []);
+      yield* markDone(store, "plan_dc", "w2");
+      yield* markDone(store, "plan_dc", "x");
+
+      const rejected = yield* store.plans.compactDone("plan_dc", {
+        nodeIds: ["d-pending", "d-alone", "d-done", "d-deep"],
+      });
+      expect(rejected).toMatchObject({ compactedIds: [], invalidIds: ["d-deep", "d-pending"] });
+
+      const compacted = yield* store.plans.compactDone("plan_dc", {});
+      expect(compacted.compactedIds).toEqual(["d-alone", "d-done", "d-finding", "w2", "x"]);
+      const snap = (yield* store.plans.getSnapshot("plan_dc"))!;
+      expect(snap.decisions.map((d) => d.decisionId).toSorted()).toEqual(
+        [pendingDownstream, transitive].toSorted(),
+      );
+      for (const decisionId of [doneDownstream, viaFinding, isolated]) {
+        expect(yield* store.plans.getDecision("plan_dc", decisionId)).toMatchObject({
+          decisionId,
+          status: "resolved",
+        });
+      }
+      expect(yield* store.plans.getDecision("plan_dc", "D99")).toBeNull();
+
+      const reopened = yield* store.plans.reopenDecision("plan_dc", pendingDownstream);
+      expect(reopened?.decision.status).toBe("pending");
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+const resolvedDecision = (
+  store: OrchStore["Service"],
+  planId: string,
+  nodeId: string,
+  gates: ReadonlyArray<string>,
+) =>
+  Effect.gen(function* () {
+    const { decision } = yield* store.plans.addDecision(planId, {
+      nodeId,
+      title: nodeId,
+      question: "Proceed?",
+      gates,
+      createdBy: "root",
+    });
+    yield* store.plans.resolveDecision(planId, decision.decisionId, {
+      answer: "Yes",
+      optionId: null,
+      deferredFindingIds: [],
+      resolvedBy: "owner",
+    });
+    return decision.decisionId;
+  });
+
+it.effect(
+  "compactDone keeps a decision whose only progressed dependents failed or are running, so it reopens after reset",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-df", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_df",
+        rootThreadId: "root-df",
+        title: "Failed or running dependent",
+        createdBy: "root-df",
+        nodes: [
+          { nodeId: "g", title: "G", kind: "lane" },
+          { nodeId: "h", title: "H", kind: "lane" },
+          { nodeId: "r", title: "R", kind: "lane" },
+        ],
+        edges: [],
+      });
+      const failedOnly = yield* resolvedDecision(store, "plan_df", "d-failed", ["g"]);
+      const runningOnly = yield* resolvedDecision(store, "plan_df", "d-running", ["r"]);
+      yield* resolvedDecision(store, "plan_df", "d-mixed", ["g", "h"]);
+      yield* store.plans.transitionNodeStatus("plan_df", "g", {
+        status: "failed",
+        expectedStatus: "pending",
+      });
+      yield* store.plans.claimNode("plan_df", "r", claimInput("la_r", { threadId: "thr-r" }));
+      yield* markDone(store, "plan_df", "h");
+
+      const rejected = yield* store.plans.compactDone("plan_df", {
+        nodeIds: ["d-failed", "d-running"],
+      });
+      expect(rejected).toMatchObject({ compactedIds: [], invalidIds: ["d-failed", "d-running"] });
+      const compacted = yield* store.plans.compactDone("plan_df", {});
+      expect(compacted.compactedIds).toEqual(["d-mixed", "h"]);
+      expect(
+        (yield* store.plans.getSnapshot("plan_df"))!.decisions.map((d) => d.decisionId).toSorted(),
+      ).toEqual([failedOnly, runningOnly].toSorted());
+
+      yield* store.plans.transitionNodeToPending("plan_df", "g", { expectedStatus: "failed" });
+      const reopened = yield* store.plans.reopenDecision("plan_df", failedOnly);
+      expect(reopened?.decision.status).toBe("pending");
+
+      yield* store.plans.transitionNodeToPending("plan_df", "r", { expectedStatus: "running" });
+      const reopenedRunning = yield* store.plans.reopenDecision("plan_df", runningOnly);
+      expect(reopenedRunning?.decision.status).toBe("pending");
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("compactDone compacts standalone resolved decisions and frees every decision slot", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putMode("root-sd", { enabled: true, source: "owner" }, null);
+    yield* store.plans.init({
+      planId: "plan_sd",
+      rootThreadId: "root-sd",
+      title: "Standalone",
+      createdBy: "root-sd",
+      nodes: [],
+      edges: [],
+    });
+    const nodeIds = Array.from({ length: PLAN_LIMITS.maxDecisions }, (_, i) => `d${i + 1}`);
+    for (const nodeId of nodeIds) yield* resolvedDecision(store, "plan_sd", nodeId, []);
+    expect((yield* store.plans.getSnapshot("plan_sd"))!.decisions).toHaveLength(
+      PLAN_LIMITS.maxDecisions,
+    );
+
+    const compacted = yield* store.plans.compactDone("plan_sd", {});
+    expect(compacted.compactedIds).toEqual(nodeIds.toSorted());
+    expect((yield* store.plans.getSnapshot("plan_sd"))!.decisions).toEqual([]);
+    yield* resolvedDecision(store, "plan_sd", "d-next", []);
+    expect((yield* store.plans.getSnapshot("plan_sd"))!.decisions).toHaveLength(1);
+  }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("snapshot reads drive from live nodes and partial finding indexes", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root-qp", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_qp",
+        rootThreadId: "root-qp",
+        title: "Plans",
+        createdBy: "root-qp",
+        nodes: [{ nodeId: "n", title: "N", kind: "lane" }],
+        edges: [],
+      });
+      const plan = (sql: string) =>
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all("plan_qp")
+          .map((row) => String(row.detail));
+
+      const edges = plan(`SELECT DISTINCT e.plan_id, e.node_id,
+          COALESCE(dep.compacted_into, e.depends_on) AS depends_on
+        FROM fork_orch_plan_nodes child
+        CROSS JOIN fork_orch_plan_edges e
+          ON e.plan_id = child.plan_id AND e.node_id = child.node_id
+        JOIN fork_orch_plan_nodes dep ON dep.plan_id = e.plan_id AND dep.node_id = e.depends_on
+        WHERE child.plan_id = ? AND child.compacted_into IS NULL
+          AND e.node_id <> COALESCE(dep.compacted_into, e.depends_on)
+        ORDER BY e.node_id, depends_on`);
+      expect(edges[0]).toBe("SEARCH child USING INDEX fork_orch_plan_nodes_live (plan_id=?)");
+      expect(edges[1]).toMatch(/SEARCH e USING PRIMARY KEY/);
+
+      const active = plan(`SELECT * FROM fork_orch_plan_findings
+        WHERE plan_id = ? AND status IN ('open', 'assigned')
+        ORDER BY CAST(substr(finding_id, 2) AS INTEGER)`);
+      expect(active.join("\n")).toContain("fork_orch_plan_findings_active");
+      expect(active.join("\n")).not.toContain("TEMP B-TREE");
+
+      const liveClosed = db
+        .prepare(
+          `EXPLAIN QUERY PLAN SELECT * FROM fork_orch_plan_findings
+          WHERE plan_id = ? AND node_id = ? AND status NOT IN ('open', 'assigned')
+          ORDER BY CAST(substr(finding_id, 2) AS INTEGER) DESC
+          LIMIT 10`,
+        )
+        .all("plan_qp", "n")
+        .map((row) => String(row.detail));
+      expect(liveClosed.join("\n")).toContain("fork_orch_plan_findings_closed_node");
+      expect(liveClosed.join("\n")).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+
+      const planClosed = plan(`SELECT * FROM fork_orch_plan_findings
+        WHERE plan_id = ? AND node_id IS NULL AND status NOT IN ('open', 'assigned')
+        ORDER BY CAST(substr(finding_id, 2) AS INTEGER) DESC
+        LIMIT 10`);
+      expect(planClosed.join("\n")).toContain("fork_orch_plan_findings_closed_node");
+      expect(planClosed.join("\n")).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+    }),
+  ),
+);
+
+it.effect(
+  "snapshots keep the most recent closed findings of live nodes and the plan within the cap",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-cf", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_cf",
+        rootThreadId: "root-cf",
+        title: "Closed",
+        createdBy: "root-cf",
+        nodes: [
+          { nodeId: "live", title: "Live", kind: "lane" },
+          { nodeId: "gone", title: "Gone", kind: "lane" },
+        ],
+        edges: [],
+      });
+      const ids: Array<string> = [];
+      for (let i = 0; i < PLAN_LIMITS.maxFindings + 2; i++) {
+        const finding = yield* store.plans.addFinding("plan_cf", {
+          source: "review",
+          severity: "P2",
+          summary: `Issue ${i}`,
+          nodeId: [null, "live", "gone"][i % 3]!,
+          createdBy: "root-cf",
+        });
+        yield* store.plans.updateFinding("plan_cf", finding.findingId, {
+          status: "verified_closed",
+          note: "fixed",
+          closedBy: "root-cf",
+        });
+        ids.push(finding.findingId);
+      }
+      const open = yield* store.plans.addFinding("plan_cf", {
+        source: "review",
+        severity: "P2",
+        summary: "Still open",
+        nodeId: "live",
+        createdBy: "root-cf",
+      });
+      yield* markDone(store, "plan_cf", "gone");
+      yield* store.plans.compactDone("plan_cf", { nodeIds: ["gone"] });
+
+      const kept = ids
+        .filter((_, i) => i % 3 !== 2)
+        .toReversed()
+        .slice(0, PLAN_LIMITS.maxFindings - 1);
+      const snap = (yield* store.plans.getSnapshot("plan_cf"))!;
+      expect(snap.findings.map((f) => f.findingId)).toEqual([open.findingId, ...kept]);
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "buildPlanView flags a live producer that duplicates a compacted interface producer",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-lp", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_lp",
+        rootThreadId: "root-lp",
+        title: "Landed producers",
+        createdBy: "root-lp",
+        nodes: [
+          { nodeId: "old", title: "Old", kind: "lane", produces: ["Api"] },
+          { nodeId: "dup", title: "Dup", kind: "lane", produces: ["Api"] },
+          { nodeId: "use", title: "Use", kind: "lane", consumes: ["Api"] },
+        ],
+        edges: [{ nodeId: "use", dependsOn: "dup" }],
+      });
+      yield* markDone(store, "plan_lp", "old");
+      yield* store.plans.compactDone("plan_lp", { nodeIds: ["old"] });
+
+      const view = buildPlanView((yield* store.plans.getSnapshot("plan_lp"))!);
+      expect(view.gate.errors).toContainEqual(
+        expect.objectContaining({
+          code: "interface_multiple_producers",
+          interface: "Api",
+          nodeIds: ["dup", "old"],
+        }),
+      );
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("finding reactivation and decision reopen never exceed the active findings cap", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putMode("root-cap", { enabled: true, source: "owner" }, null);
+    yield* store.plans.init({
+      planId: "plan_cap",
+      rootThreadId: "root-cap",
+      title: "Cap",
+      createdBy: "root-cap",
+      nodes: [{ nodeId: "n", title: "N", kind: "lane" }],
+      edges: [],
+    });
+    const add = () =>
+      store.plans.addFinding("plan_cap", {
+        source: "review",
+        severity: "P2",
+        summary: "Issue",
+        nodeId: null,
+        createdBy: "root-cap",
+      });
+    const close = (findingId: string) =>
+      store.plans.updateFinding("plan_cap", findingId, {
+        status: "verified_closed",
+        note: "fixed",
+        closedBy: "root-cap",
+      });
+    const activeCount = () =>
+      store.plans
+        .listFindings("plan_cap", { limit: 1 })
+        .pipe(Effect.map((page) => page.counts.open + page.counts.assigned));
+    const ids: Array<string> = [];
+    for (let i = 0; i < PLAN_LIMITS.maxFindings + 1; i++) ids.push((yield* add()).findingId);
+    yield* close(ids[0]!);
+    expect(yield* activeCount()).toBe(PLAN_LIMITS.maxFindings);
+
+    const tooMany = yield* Effect.flip(
+      store.plans.updateFinding("plan_cap", ids[0]!, { status: "open", closedBy: null }),
+    );
+    expect(planFindingsLimitOf(tooMany)).toMatchObject({
+      activeCount: PLAN_LIMITS.maxFindings,
+      reactivatingCount: 1,
+      limit: PLAN_LIMITS.maxFindings,
+    });
+    expect(yield* store.plans.getFinding("plan_cap", ids[0]!)).toMatchObject({
+      status: "verified_closed",
+    });
+    expect(
+      yield* store.plans.updateFinding("plan_cap", ids[1]!, { note: "still open" }),
+    ).not.toBeNull();
+    yield* close(ids[1]!);
+    yield* store.plans.updateFinding("plan_cap", ids[0]!, { status: "open", closedBy: null });
+    expect(yield* activeCount()).toBe(PLAN_LIMITS.maxFindings);
+
+    const { decision } = yield* store.plans.addDecision("plan_cap", {
+      nodeId: "dec",
+      title: "Dec",
+      question: "Defer two?",
+      createdBy: "root-cap",
+    });
+    yield* store.plans.resolveDecision("plan_cap", decision.decisionId, {
+      answer: "Defer",
+      optionId: null,
+      deferredFindingIds: [ids[2]!, ids[3]!],
+      resolvedBy: "owner",
+    });
+    yield* add();
+    yield* add();
+    expect(yield* activeCount()).toBe(PLAN_LIMITS.maxFindings);
+    const blocked = yield* Effect.flip(store.plans.reopenDecision("plan_cap", decision.decisionId));
+    expect(planFindingsLimitOf(blocked)).toMatchObject({ reactivatingCount: 2 });
+    expect(yield* store.plans.getDecision("plan_cap", decision.decisionId)).toMatchObject({
+      status: "resolved",
+    });
+    expect(yield* store.plans.getFinding("plan_cap", ids[2]!)).toMatchObject({
+      status: "owner_deferred",
+    });
+    expect(yield* activeCount()).toBe(PLAN_LIMITS.maxFindings);
+
+    yield* close(ids[4]!);
+    yield* close(ids[5]!);
+    const reopened = yield* store.plans.reopenDecision("plan_cap", decision.decisionId);
+    expect(reopened?.reopenedFindingIds).toEqual([ids[2], ids[3]]);
+    expect(yield* activeCount()).toBe(PLAN_LIMITS.maxFindings);
+    yield* decodePlanView(buildPlanView((yield* store.plans.getSnapshot("plan_cap"))!));
+  }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "snapshots read compactedCount from the plan row and landed producers only for live interfaces",
+  () =>
+    withRawFile((_filename, store, db) =>
+      Effect.gen(function* () {
+        yield* store.putMode("root-li", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_li",
+          rootThreadId: "root-li",
+          title: "Landed",
+          createdBy: "root-li",
+          nodes: [
+            { nodeId: "p1", title: "P1", kind: "lane", produces: ["Api", "Db"] },
+            { nodeId: "p2", title: "P2", kind: "lane", produces: ["Unused"] },
+            { nodeId: "c", title: "C", kind: "lane", consumes: ["Api"] },
+          ],
+          edges: [],
+        });
+        const empty = (yield* store.plans.getSnapshot("plan_li"))!;
+        expect(empty).toMatchObject({ compactedCount: 0, landedInterfaces: [] });
+        expect(empty.landedProducers).toEqual(new Map());
+
+        yield* markDone(store, "plan_li", "p1");
+        yield* markDone(store, "plan_li", "p2");
+        yield* store.plans.compactDone("plan_li", {});
+        expect(
+          db
+            .prepare(
+              "SELECT interface_name, producer_node_id FROM fork_orch_plan_landed_interfaces WHERE plan_id = 'plan_li' ORDER BY 1, 2",
+            )
+            .all()
+            .map((row) => ({ ...row })),
+        ).toEqual([
+          { interface_name: "Api", producer_node_id: "p1" },
+          { interface_name: "Db", producer_node_id: "p1" },
+          { interface_name: "Unused", producer_node_id: "p2" },
+        ]);
+        expect(
+          db.prepare("SELECT compacted_count FROM fork_orch_plans WHERE plan_id = 'plan_li'").get(),
+        ).toMatchObject({ compacted_count: 2 });
+
+        const snap = (yield* store.plans.getSnapshot("plan_li"))!;
+        expect(snap.compactedCount).toBe(2);
+        expect(snap.landedInterfaces).toEqual(["Api"]);
+        expect(snap.landedProducers).toEqual(new Map([["Api", ["p1"]]]));
+        expect(
+          yield* store.plans.listLandedProducers("plan_li", ["Unused", "Db", "Nope", "Db"]),
+        ).toEqual(
+          new Map([
+            ["Db", ["p1"]],
+            ["Unused", ["p2"]],
+          ]),
+        );
+        expect(yield* store.plans.listLandedProducers("plan_li", [])).toEqual(new Map());
+
+        db.exec("UPDATE fork_orch_plans SET compacted_count = 42 WHERE plan_id = 'plan_li'");
+        db.exec(
+          "INSERT INTO fork_orch_plan_landed_interfaces VALUES ('plan_li', 'Api', 'p0'), ('plan_li', 'Other', 'p0')",
+        );
+        const persisted = (yield* store.plans.getActiveSnapshot("root-li"))!;
+        expect(persisted.compactedCount).toBe(42);
+        expect(persisted.landedProducers).toEqual(new Map([["Api", ["p0", "p1"]]]));
+        expect(buildPlanView(persisted).counts).toMatchObject({ compacted: 42, done: 42 });
+        expect(yield* store.plans.listCompactedProducers("plan_li", ["Unused", "Db"])).toEqual([
+          { nodeId: "p1", title: "P1", produces: ["Api", "Db"], notes: null },
+          { nodeId: "p2", title: "P2", produces: ["Unused"], notes: null },
+        ]);
+      }),
+    ),
+);
+
+it.effect("buildPlanView counts only review-approved ready nodes as ready", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putMode("root-rd", { enabled: true, source: "owner" }, null);
+    yield* store.plans.init({
+      planId: "plan_rd",
+      rootThreadId: "root-rd",
+      title: "Ready",
+      createdBy: "root-rd",
+      nodes: [
+        { nodeId: "unreviewed", title: "Unreviewed", kind: "lane" },
+        { nodeId: "reviewed", title: "Reviewed", kind: "lane", reviewPending: false },
+        { nodeId: "fix", title: "Fix", kind: "hotfix" },
+      ],
+      edges: [],
+    });
+    const snap = (yield* store.plans.getSnapshot("plan_rd"))!;
+    expect(snap.nodes.find((n) => n.nodeId === "unreviewed")?.reviewPending).toBe(true);
+    expect(buildPlanView(snap).counts).toMatchObject({ ready: 2, pending: 3, pendingReview: 1 });
+    yield* approvePlan(store, "plan_rd");
+    expect(buildPlanView((yield* store.plans.getSnapshot("plan_rd"))!).counts).toMatchObject({
+      ready: 3,
+      pendingReview: 0,
+    });
+  }).pipe(Effect.provide(layerMemory)),
 );

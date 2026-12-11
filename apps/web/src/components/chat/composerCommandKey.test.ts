@@ -92,6 +92,42 @@ describe.each([false, true])("composer list keys (rich text: %s)", (richText) =>
   });
 });
 
+describe("Alt+Enter while a turn runs", () => {
+  const altEnter = {
+    key: "Enter",
+    shiftKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: true,
+  } as KeyboardEvent;
+
+  it.each([
+    { canSteer: true, canRestart: true, approvalRedirect: null, mode: "restart" },
+    { canSteer: true, canRestart: false, approvalRedirect: null, mode: "queue" },
+    { canSteer: true, canRestart: undefined, approvalRedirect: null, mode: "queue" },
+    { canSteer: false, canRestart: true, approvalRedirect: null, mode: "restart" },
+    { canSteer: false, canRestart: undefined, approvalRedirect: null, mode: "queue" },
+    { canSteer: true, canRestart: true, approvalRedirect: "decline", mode: "steer" },
+    { canSteer: true, canRestart: true, approvalRedirect: "feedback", mode: "steer" },
+    { canSteer: false, canRestart: true, approvalRedirect: "decline", mode: "queue" },
+  ] as const)(
+    "dispatches $mode with canSteer $canSteer, canRestart $canRestart and approval redirect $approvalRedirect",
+    ({ canSteer, canRestart, approvalRedirect, mode }) => {
+      const { input, submitComposer } = setup("hello", true);
+      const onKey = composerCommandKeyHandler({
+        ...input,
+        phase: "running",
+        canSteer,
+        ...(canRestart === undefined ? {} : { canRestart }),
+        approvalRedirect,
+      });
+      expect(onKey("Enter", altEnter)).toBe(true);
+      expect(submitComposer).toHaveBeenCalledTimes(1);
+      expect(submitComposer).toHaveBeenCalledWith(undefined, mode, undefined);
+    },
+  );
+});
+
 it("keeps ArrowUp in the editor after a recalled prompt changes outside the editor", () => {
   const { input } = setup("Edited prompt", true);
   const load = vi.fn(() => Promise.resolve());

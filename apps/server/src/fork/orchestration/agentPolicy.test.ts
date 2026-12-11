@@ -81,21 +81,25 @@ it("resolves the root, a lead and a worker to their policy kinds", () => {
   });
 });
 
-it("marks only a spec-reviewer worker as a plan reviewer and keys it apart", () => {
+it("gives only the owner of a worker part that part, and keys it apart", () => {
+  seed();
+  const fanout = agentPolicyOf("fanout")!;
+  expect(fanout).toMatchObject({
+    kind: "lead",
+    workerPart: "mechanical-implementer",
+    key: "v2:lead:1/3:s1:t0:u1:w:mechanical-implementer",
+  });
+  for (const threadId of ["root", "lead", "implementer", "mech", "plain", "ghost"]) {
+    expect(agentPolicyOf(threadId)?.workerPart).toBeUndefined();
+  }
+  expect(agentPolicyOf("lead")!.key).not.toBe(fanout.key);
+});
+
+it("gives a spec-reviewer the same policy as any other worker", () => {
   seed();
   const reviewer = agentPolicyOf("spec-reviewer")!;
-  const implementer = agentPolicyOf("implementer")!;
-  expect(reviewer).toMatchObject({
-    kind: "worker",
-    planReviewer: true,
-    key: "v2:worker:1/3:s1:t1:u0:r1",
-  });
-  expect(implementer.planReviewer).toBeFalsy();
-  expect(agentPolicyOf("lead")?.planReviewer).toBeFalsy();
-  expect(agentPolicyOf("root")?.planReviewer).toBeFalsy();
-  expect(reviewer.key).not.toBe(implementer.key);
-  seed({ unassignedCanDelegate: true });
-  expect(agentPolicyOf("spec-reviewer")?.planReviewer).toBe(true);
+  expect(reviewer).toMatchObject({ kind: "worker", key: "v2:worker:1/3:s1:t1:u0" });
+  expect(reviewer.key).toBe(agentPolicyOf("implementer")!.key);
 });
 
 it("makes a role-less member a worker unless the root lets it delegate", () => {
@@ -350,12 +354,19 @@ it.effect("reflects live batchCompletions edits in completionBatchFor immediatel
       expectedRevision: created.revision,
     });
     expect(completionBatchFor("custom-batch")).toBe(false);
-    yield* saveRole("fanout-orchestrator", {
+    expect(completionBatchFor("lead")).toBe(false);
+    const batched = yield* saveRole("lead", {
       chain: [],
-      batchCompletions: false,
+      batchCompletions: true,
       expectedRevision: 1,
     });
-    expect(completionBatchFor("fanout")).toBe(false);
+    expect(completionBatchFor("lead")).toBe(true);
+    yield* saveRole("lead", {
+      chain: [],
+      batchCompletions: false,
+      expectedRevision: batched.revision,
+    });
+    expect(completionBatchFor("lead")).toBe(false);
   }).pipe(
     Effect.ensuring(
       Effect.sync(() => {
@@ -366,3 +377,12 @@ it.effect("reflects live batchCompletions edits in completionBatchFor immediatel
     Effect.provide(layerMemoryBare),
   ),
 );
+
+it("omits workerPart when a fan-out role is demoted to worker at maxDepth", () => {
+  seed();
+  putMember("deep-fanout", member(3, "fanout-orchestrator"));
+  const policy = agentPolicyOf("deep-fanout");
+  expect(policy?.kind).toBe("worker");
+  expect(policy?.workerPart).toBeUndefined();
+  expect(policy?.key).not.toContain("w:");
+});

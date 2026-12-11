@@ -388,12 +388,21 @@ export const newEntry = (
   ...(options === undefined || options.length === 0 ? {} : { options }),
 });
 
+/** Owned parts render inside their owner; a part whose owner is missing or itself owned stays standalone so it is never hidden. */
 export function splitRoles(roles: ReadonlyArray<RoleConfigView>) {
-  const core = roles.filter((role) => role.kind === "core");
-  const other = roles
+  const topLevel = new Set(roles.filter((role) => role.ownedBy == null).map((role) => role.slug));
+  const isPart = (role: RoleConfigView) => role.ownedBy != null && topLevel.has(role.ownedBy);
+  const partsOf = new Map<string, ReadonlyArray<RoleConfigView>>();
+  for (const part of roles.toSorted((a, b) => a.sortKey - b.sortKey)) {
+    if (part.ownedBy == null || !topLevel.has(part.ownedBy)) continue;
+    partsOf.set(part.ownedBy, [...(partsOf.get(part.ownedBy) ?? []), part]);
+  }
+  const standalone = roles.filter((role) => !isPart(role));
+  const core = standalone.filter((role) => role.kind === "core");
+  const other = standalone
     .filter((role) => role.kind !== "core")
     .toSorted((a, b) => a.sortKey - b.sortKey);
-  return { core, other };
+  return { core, other, partsOf };
 }
 
 export function inheritsLabel(

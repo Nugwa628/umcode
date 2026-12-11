@@ -132,6 +132,7 @@ export const makeWakeNotifier = (
         mode: "queue",
         createdBy: "agent",
         creationSource: "server",
+        continuesDelegatedWork: true,
       })
       .pipe(
         Effect.flatMap((sent) => record(row, { _tag: "Sent", delivery: sent.delivery })),

@@ -345,6 +345,14 @@ describe("orchestration V2 contracts", () => {
       runtimePolicy: { enforcement: "native" },
     });
     expect(explicit.runtimePolicy).toEqual({ enforcement: "native" });
+
+    // Sessions recorded before urgent steering existed read as unable to do it.
+    expect(decoded.turns.supportsUrgentSteer).toBeUndefined();
+    const urgent = decodeOrchestrationV2ProviderCapabilities({
+      ...legacyCapabilities,
+      turns: { ...legacyCapabilities.turns, supportsUrgentSteer: true },
+    });
+    expect(urgent.turns.supportsUrgentSteer).toBe(true);
   });
 
   it.each(["  indented prompt\n", "\n \t\n"])(

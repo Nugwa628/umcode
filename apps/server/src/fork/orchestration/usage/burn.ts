@@ -1,4 +1,8 @@
-import { ThreadId, type OrchestrationV2ProviderTurn } from "@t3tools/contracts";
+import {
+  ThreadId,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderTurn,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -11,6 +15,7 @@ import * as Bus from "../bus.ts";
 import { canonicalModel } from "../roles/modelMatch.ts";
 import { providerSnapshot } from "../roles/cache.ts";
 import { OrchStore, type MemberRow } from "../store.ts";
+import { makeThreadCache, readShellFacts, type ThreadCache } from "../treeCache.ts";
 import type { TreeBurn } from "../wire.ts";
 
 const PUBLISH_EVERY = Duration.seconds(5);
@@ -33,13 +38,21 @@ type BurnTurn = Pick<
   "id" | "runAttemptId" | "model" | "status" | "promptDropped" | "tokenUsage" | "turnTokenUsage"
 >;
 
+type Selection = { readonly instanceId: string; readonly model: string | null };
+
 interface BurnRecords {
   readonly providerTurns: ReadonlyArray<BurnTurn>;
   readonly attempts: ReadonlyArray<{ readonly id: string; readonly runId: string }>;
-  readonly runs: ReadonlyArray<{
-    readonly id: string;
-    readonly modelSelection: { readonly instanceId: string; readonly model: string };
-  }>;
+  readonly runs: ReadonlyArray<{ readonly id: string; readonly modelSelection: Selection }>;
+}
+
+/** A thread's records keyed for in-place event updates, plus the burn they add up to. */
+interface BurnEntry {
+  readonly turns: Map<string, BurnTurn>;
+  readonly attemptToRun: Map<string, string>;
+  readonly runSelection: Map<string, Selection>;
+  readonly fallback: Selection | null;
+  summary: ThreadBurn;
 }
 
 const shareKey = (instance: string | null, model: string | null) =>
@@ -51,13 +64,7 @@ const canonical = (instance: string | null, model: string | null): string | null
   return provider === undefined ? model : canonicalModel(provider, model);
 };
 
-/** One thread's turns attributed turn → attempt → run, falling back to the thread's own selection. */
-export const threadBurnOf = (
-  records: BurnRecords,
-  fallback: { readonly instanceId: string; readonly model: string } | null,
-): ThreadBurn => {
-  const attempts = new Map(records.attempts.map((attempt) => [attempt.id, attempt.runId] as const));
-  const runs = new Map(records.runs.map((run) => [run.id, run.modelSelection] as const));
+const summarize = (entry: Omit<BurnEntry, "summary">): ThreadBurn => {
   const shares = new Map<string, ModelShare>();
   const add = (instance: string | null, model: string | null, tokens: number, unknown: boolean) => {
     const resolved = canonical(instance, model);
@@ -73,16 +80,15 @@ export const threadBurnOf = (
     shares.set(key, share);
   };
   let tokens = 0;
-  let unknown = records.providerTurns.length === 0;
-  const seen = new Set<string>();
-  for (const turn of records.providerTurns) {
-    if (seen.has(turn.id)) continue;
-    seen.add(turn.id);
+  let unknown = entry.turns.size === 0;
+  for (const turn of entry.turns.values()) {
     const usage = turnUsage(turn);
     tokens += usage.tokens;
     unknown ||= usage.unknown;
-    const runId = turn.runAttemptId === null ? undefined : attempts.get(turn.runAttemptId);
-    const selection = (runId === undefined ? undefined : runs.get(runId)) ?? fallback;
+    const runId =
+      turn.runAttemptId === null ? undefined : entry.attemptToRun.get(turn.runAttemptId);
+    const selection =
+      (runId === undefined ? undefined : entry.runSelection.get(runId)) ?? entry.fallback;
     add(
       selection?.instanceId ?? null,
       turn.model ?? selection?.model ?? null,
@@ -90,89 +96,156 @@ export const threadBurnOf = (
       usage.unknown,
     );
   }
-  if (records.providerTurns.length === 0) {
-    add(fallback?.instanceId ?? null, fallback?.model ?? null, 0, true);
+  if (entry.turns.size === 0) {
+    add(entry.fallback?.instanceId ?? null, entry.fallback?.model ?? null, 0, true);
   }
   for (const share of shares.values()) share.unknown ||= unknown;
   return { tokens, unknown, byModel: [...shares.values()] };
 };
 
-// Per-thread aggregates, dropped on that thread's provider-turn.updated; the tree reads the same entries.
-const cache = new Map<string, ThreadBurn>();
-const dirtyRoots = new Set<string>();
-// Only reads in flight are tracked, so an invalidation marks them stale and idle threads retain nothing.
-const inFlight = new Map<string, Set<{ invalidated: boolean }>>();
+const entryOf = (records: BurnRecords, fallback: Selection | null): BurnEntry => {
+  const turns = new Map<string, BurnTurn>();
+  for (const turn of records.providerTurns) if (!turns.has(turn.id)) turns.set(turn.id, turn);
+  const parts = {
+    turns,
+    attemptToRun: new Map(records.attempts.map((attempt) => [attempt.id, attempt.runId] as const)),
+    runSelection: new Map(records.runs.map((run) => [run.id, run.modelSelection] as const)),
+    fallback,
+  };
+  return { ...parts, summary: summarize(parts) };
+};
 
-/** The follower's hook for `provider-turn.updated`: the thread recounts, its root's burn republishes within 5 s. */
+/** One thread's turns attributed turn → attempt → run, falling back to the thread's own selection. */
+export const threadBurnOf = (records: BurnRecords, fallback: Selection | null): ThreadBurn =>
+  entryOf(records, fallback).summary;
+
+// Per-thread entries, updated in place by the follower's events; the tree reads the same entries.
+const cache: ThreadCache<BurnEntry | null> = makeThreadCache(32_768);
+const keepEntry = (entry: BurnEntry | null) => entry !== null;
+const dirtyRoots = new Set<string>();
+const tokenMovedRoots = new Set<string>();
+
+const markMoved = (rootThreadId: string | undefined) => {
+  if (rootThreadId === undefined) return;
+  dirtyRoots.add(rootThreadId);
+  tokenMovedRoots.add(rootThreadId);
+};
+
+/** Drops a thread's entry (and stales its read in flight); its root's burn and tree republish within 5 s. */
 export const invalidateThreadBurn = (threadId: string, rootThreadId: string | undefined): void => {
-  cache.delete(threadId);
-  for (const read of inFlight.get(threadId) ?? []) read.invalidated = true;
-  if (rootThreadId !== undefined) dirtyRoots.add(rootThreadId);
+  cache.invalidate(threadId);
+  markMoved(rootThreadId);
+};
+
+const sameSelection = (a: Selection | undefined, b: Selection) =>
+  a !== undefined && a.instanceId === b.instanceId && a.model === b.model;
+
+/** The follower's hook for every event: keeps cached entries current without a re-read when it can. */
+export const noteBurnEvent = (
+  event: OrchestrationV2DomainEvent,
+  rootThreadId: string | undefined,
+): void => {
+  switch (event.type) {
+    case "run.created":
+    case "run.updated": {
+      const entry = cache.peek(event.threadId)?.value;
+      if (entry == null) return cache.invalidate(event.threadId);
+      const selection = event.payload.modelSelection;
+      if (sameSelection(entry.runSelection.get(event.payload.id), selection)) return;
+      entry.runSelection.set(event.payload.id, {
+        instanceId: selection.instanceId,
+        model: selection.model,
+      });
+      entry.summary = summarize(entry);
+      return;
+    }
+    case "run-attempt.created":
+    case "run-attempt.updated": {
+      const entry = cache.peek(event.threadId)?.value;
+      if (entry == null) return cache.invalidate(event.threadId);
+      if (entry.attemptToRun.get(event.payload.id) === event.payload.runId) return;
+      entry.attemptToRun.set(event.payload.id, event.payload.runId);
+      entry.summary = summarize(entry);
+      return;
+    }
+    case "provider-turn.updated": {
+      if (rootThreadId !== undefined) dirtyRoots.add(rootThreadId);
+      const entry = cache.peek(event.threadId)?.value;
+      const turn = event.payload;
+      if (entry == null) {
+        markMoved(rootThreadId);
+        return cache.invalidate(event.threadId);
+      }
+      if (turn.runAttemptId !== null) {
+        const runId = entry.attemptToRun.get(turn.runAttemptId);
+        if (runId === undefined || !entry.runSelection.has(runId)) {
+          markMoved(rootThreadId);
+          return cache.invalidate(event.threadId);
+        }
+      }
+      const before = entry.summary;
+      entry.turns.set(turn.id, turn);
+      entry.summary = summarize(entry);
+      if (entry.summary.tokens !== before.tokens || entry.summary.unknown !== before.unknown) {
+        markMoved(rootThreadId);
+      }
+      return;
+    }
+    case "thread.model-selection-updated":
+    case "thread.provider-switched":
+    case "thread.deleted":
+      return cache.invalidate(event.threadId);
+  }
+};
+
+/** Forgets every entry; the follower calls it when its stream restarts. */
+export const resetBurnCache = (): void => {
+  cache.clear();
 };
 
 export const resetBurnForTests = (): void => {
   cache.clear();
   dirtyRoots.clear();
-  inFlight.clear();
+  tokenMovedRoots.clear();
 };
 
-export const burnRetainedForTests = () => ({ cache: cache.size, inFlight: inFlight.size });
+export const burnRetainedForTests = () => {
+  const { entries, inFlight } = cache.retained();
+  return { cache: entries, inFlight };
+};
 
 const UNREADABLE: ThreadBurn = { tokens: 0, unknown: true, byModel: [] };
 
-const beginRead = (threadId: string) =>
-  Effect.sync(() => {
-    const read = { invalidated: false };
-    const reads = inFlight.get(threadId) ?? new Set();
-    reads.add(read);
-    inFlight.set(threadId, reads);
-    return read;
-  });
-
-const endRead = (threadId: string, read: { invalidated: boolean }) =>
-  Effect.sync(() => {
-    const reads = inFlight.get(threadId);
-    if (reads === undefined) return;
-    reads.delete(read);
-    if (reads.size === 0) inFlight.delete(threadId);
-  });
-
 const readThreadBurn = Effect.fn("OrchBurn.read")(function* (threadId: string) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const id = ThreadId.make(threadId);
-  const shell = yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null));
+  const facts = yield* readShellFacts(threads, threadId);
   const records = yield* threads
-    .getThreadRecords(id, ["providerTurns", "attempts", "runs"])
+    .getThreadRecords(ThreadId.make(threadId), ["providerTurns", "attempts", "runs"])
     .pipe(Effect.orElseSucceed(() => undefined));
-  if (records === undefined) return undefined;
-  return threadBurnOf(
+  if (records === undefined) return null;
+  return entryOf(
     {
       providerTurns: records.providerTurns ?? [],
       attempts: records.attempts ?? [],
       runs: records.runs ?? [],
     },
-    shell === null || shell === undefined
-      ? null
-      : { instanceId: shell.modelSelection.instanceId, model: shell.modelSelection.model },
+    facts === null ? null : { instanceId: facts.modelInstanceId, model: facts.model },
   );
 });
 
-export const threadBurn = Effect.fn("OrchBurn.thread")(function* (threadId: string) {
-  const cached = cache.get(threadId);
-  if (cached !== undefined) return cached;
-  return yield* Effect.acquireUseRelease(
-    beginRead(threadId),
-    (read) =>
-      readThreadBurn(threadId).pipe(
-        Effect.map((burn) => {
-          if (burn === undefined) return UNREADABLE;
-          if (!read.invalidated) cache.set(threadId, burn);
-          return burn;
-        }),
-      ),
-    (read) => endRead(threadId, read),
-  );
+const readMissedBurn = Effect.fn("OrchBurn.thread")(function* (threadId: string) {
+  const entry = yield* cache.get(threadId, readThreadBurn(threadId), keepEntry);
+  return entry === null ? UNREADABLE : entry.summary;
 });
+
+/** A hit returns without a span; only a miss or a joined read pays for `OrchBurn.thread`. */
+export const threadBurn = (threadId: string) =>
+  Effect.suspend(() => {
+    const hit = cache.peek(threadId);
+    return hit === undefined
+      ? readMissedBurn(threadId)
+      : Effect.succeed(hit.value === null ? UNREADABLE : hit.value.summary);
+  });
 
 interface RoleShare {
   readonly roleSlug: string | null;
@@ -246,14 +319,20 @@ export const treeBurn = Effect.fn("OrchBurn.tree")(function* (rootThreadId: stri
   } satisfies TreeBurn;
 });
 
-/** Publishes `burn` for roots whose threads moved, at most every five seconds. */
+/** Publishes `burn` for roots whose threads moved, and `tree` too where token totals moved. */
+export const publishBurn = Effect.sync(() => {
+  for (const rootThreadId of dirtyRoots) {
+    Bus.publish({
+      type: "ops",
+      rootThreadId,
+      sections: tokenMovedRoots.has(rootThreadId) ? ["burn", "tree"] : ["burn"],
+    });
+  }
+  dirtyRoots.clear();
+  tokenMovedRoots.clear();
+});
+
+/** Runs `publishBurn` at most every five seconds. */
 export const burnLayer = Layer.effectDiscard(
-  Effect.forkScoped(
-    Effect.sync(() => {
-      for (const rootThreadId of dirtyRoots) {
-        Bus.publish({ type: "ops", rootThreadId, sections: ["burn"] });
-      }
-      dirtyRoots.clear();
-    }).pipe(Effect.repeat(Schedule.spaced(PUBLISH_EVERY))),
-  ),
+  Effect.forkScoped(publishBurn.pipe(Effect.repeat(Schedule.spaced(PUBLISH_EVERY)))),
 );

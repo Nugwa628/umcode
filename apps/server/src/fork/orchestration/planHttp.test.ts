@@ -18,6 +18,7 @@ import { deliver } from "./outbox.ts";
 import {
   addPlanDecision,
   addPlanFinding,
+  addPlanNode,
   getPlanReady,
   initPlan,
   resetPlanRuntimeForTests,
@@ -25,6 +26,7 @@ import {
 } from "./plan.ts";
 import { planRoutes, planRoutesLayer } from "./planHttp.ts";
 import { decidePlanReview, requestPlanReview } from "./planReview.ts";
+import { approvePlanForTest } from "./planV9.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 
@@ -798,6 +800,86 @@ describe("planHttp owner routes", () => {
     },
   );
 
+  it.live(
+    "answers 409 and keeps the decision resolved when reopen would exceed the findings cap",
+    () => {
+      const fake = baseWorld();
+      return runWith({ fake }, (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Findings Cap Plan",
+            nodes: [{ nodeId: "work", title: "Work", kind: "review" }],
+          });
+          const planId = view.plan!.planId;
+          const deferred = yield* addPlanFinding({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            planId,
+            source: "review",
+            severity: "P2",
+            summary: "Deferred by decision",
+          });
+          const dec = yield* addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            canGate: true,
+            planId,
+            nodeId: "dec-cap",
+            title: "Defer?",
+            question: "Defer finding?",
+            options: [{ id: "defer", label: "Defer" }],
+            linkedFindingIds: [deferred.finding.findingId],
+            gates: ["work"],
+          });
+          const resolved = yield* postJson(
+            client,
+            resolveUrl(ROOT, planId, dec.decision.decisionId),
+            {
+              expectedRevision: dec.decision.revision,
+              answer: { kind: "option", optionId: "defer" },
+              deferLinkedFindings: true,
+            },
+          );
+          expect(resolved.status).toBe(200);
+          for (let i = 0; i < 120; i += 1) {
+            yield* store.plans.addFinding(planId, {
+              source: "review",
+              severity: "info",
+              summary: `filler ${i}`,
+              nodeId: null,
+              createdBy: ROOT,
+            });
+          }
+
+          const reopened = yield* postJson(
+            client,
+            reopenUrl(ROOT, planId, dec.decision.decisionId),
+            {
+              expectedRevision: resolved.body.decision.revision,
+            },
+          );
+          expect(reopened.status).toBe(409);
+          expect(reopened.body).toMatchObject({ error: "conflict" });
+          expect(reopened.body.message).toContain("120");
+
+          expect((yield* store.plans.getDecision(planId, dec.decision.decisionId))?.status).toBe(
+            "resolved",
+          );
+          const snap = (yield* store.plans.getSnapshot(planId))!;
+          expect(
+            snap.findings.filter((f) => f.status === "open" || f.status === "assigned"),
+          ).toHaveLength(120);
+          expect((yield* store.plans.getFinding(planId, deferred.finding.findingId))?.status).toBe(
+            "owner_deferred",
+          );
+        }),
+      );
+    },
+  );
+
   describe("review route", () => {
     const seedReviewPlan = Effect.gen(function* () {
       const view = yield* initPlan({
@@ -860,6 +942,97 @@ describe("planHttp owner routes", () => {
           expect(revoked.body.review).toMatchObject({ state: "unreviewed", reason: "revoked" });
         }),
       ),
+    );
+
+    it.live("owner approve clears node review flags and revoke flags active work nodes", () =>
+      runWith({}, (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Review flags",
+            nodes: [
+              { nodeId: "a", title: "A", kind: "build" },
+              { nodeId: "d", title: "D", kind: "build", status: "done" },
+              { nodeId: "r", title: "R", kind: "review" },
+            ],
+          });
+          const planId = view.plan!.planId;
+          const pendingIds = (nodes: ReadonlyArray<{ nodeId: string; reviewPending?: boolean }>) =>
+            nodes.filter((node) => node.reviewPending === true).map((node) => node.nodeId);
+          expect(pendingIds(view.nodes)).toEqual(["a"]);
+          expect(view.counts.pendingReview).toBe(1);
+
+          const before = yield* currentReview;
+          const approved = yield* postJson(client, reviewUrl(ROOT, planId), {
+            action: "approve",
+            expectedStructuralRevision: before.structuralRevision,
+            expectedReviewGeneration: before.reviewGeneration,
+          });
+          expect(approved.status).toBe(200);
+          const approvedView = yield* store.plans.getPlanView(ROOT);
+          expect(pendingIds(approvedView.nodes)).toEqual([]);
+          expect(approvedView.counts.pendingReview).toBe(0);
+
+          const after = yield* currentReview;
+          const revoked = yield* postJson(client, reviewUrl(ROOT, planId), {
+            action: "revoke",
+            expectedStructuralRevision: after.structuralRevision,
+            expectedReviewGeneration: after.reviewGeneration,
+          });
+          expect(revoked.status).toBe(200);
+          const revokedView = yield* store.plans.getPlanView(ROOT);
+          expect(pendingIds(revokedView.nodes)).toEqual(["a"]);
+          expect(revokedView.counts.pendingReview).toBe(1);
+        }),
+      ),
+    );
+
+    it.live(
+      "owner revokes surviving lane approvals after an added lane makes the plan unreviewed",
+      () =>
+        runWith({}, (client) =>
+          Effect.gen(function* () {
+            const store = yield* OrchStore;
+            const view = yield* initPlan({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              title: "Delta revoke",
+              nodes: [
+                { nodeId: "a", title: "A", kind: "lane" },
+                { nodeId: "b", title: "B", kind: "lane" },
+              ],
+            });
+            const planId = view.plan!.planId;
+            const owner = (action: "approve" | "revoke") =>
+              Effect.gen(function* () {
+                const current = yield* currentReview;
+                return yield* postJson(client, reviewUrl(ROOT, planId), {
+                  action,
+                  expectedStructuralRevision: current.structuralRevision,
+                  expectedReviewGeneration: current.reviewGeneration,
+                });
+              });
+            expect((yield* owner("approve")).status).toBe(200);
+            yield* addPlanNode({
+              rootThreadId: ROOT,
+              planId,
+              node: { nodeId: "c", title: "C", kind: "lane" },
+            });
+            expect((yield* currentReview).reviewState).toBe("unreviewed");
+            expect((yield* store.plans.getPlanView(ROOT)).counts.pendingReview).toBe(1);
+
+            const revoked = yield* owner("revoke");
+            expect(revoked.status).toBe(200);
+            expect(revoked.body.review).toMatchObject({ state: "unreviewed", reason: "revoked" });
+            expect((yield* store.plans.getPlanView(ROOT)).counts.pendingReview).toBe(3);
+
+            const again = yield* owner("revoke");
+            expect(again.status).toBe(409);
+            expect(again.body).toMatchObject({ error: "stale" });
+          }),
+        ),
     );
 
     it.live(
@@ -1906,6 +2079,132 @@ describe("planHttp owner routes", () => {
             expect(yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50)).toHaveLength(0);
           }),
         ),
+    );
+  });
+
+  describe("newlyReady review gating", () => {
+    const seedReviewGatedPlan = Effect.gen(function* () {
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Review gated",
+        nodes: [{ nodeId: "approved", title: "Approved", kind: "build" }],
+      });
+      const planId = view.plan!.planId;
+      const gate = yield* addPlanDecision({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        canGate: true,
+        planId,
+        nodeId: "dec-gate",
+        question: "Go?",
+        gates: ["approved"],
+      });
+      const hotfixGate = yield* addPlanDecision({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        canGate: true,
+        planId,
+        nodeId: "dec-hotfix",
+        question: "Patch now?",
+      });
+      yield* approvePlanForTest(ROOT, planId);
+      yield* addPlanNode({
+        rootThreadId: ROOT,
+        planId,
+        node: { nodeId: "unreviewed", title: "Unreviewed", kind: "build", dependsOn: ["dec-gate"] },
+      });
+      yield* addPlanNode({
+        rootThreadId: ROOT,
+        planId,
+        node: {
+          nodeId: "fix",
+          title: "Fix",
+          kind: "hotfix",
+          ownedFiles: ["src/fix.ts"],
+          dependsOn: ["dec-hotfix"],
+        },
+      });
+      const store = yield* OrchStore;
+      const nodes = (yield* store.plans.getPlanView(ROOT)).nodes;
+      expect(nodes.filter((n) => n.reviewPending === true).map((n) => n.nodeId)).toEqual([
+        "unreviewed",
+      ]);
+      const current = (yield* store.plans.getSnapshot(planId))!.decisions;
+      const revisionOf = (decisionId: string) =>
+        current.find((d) => d.decisionId === decisionId)!.revision;
+      return {
+        planId,
+        gate: {
+          decisionId: gate.decision.decisionId,
+          revision: revisionOf(gate.decision.decisionId),
+        },
+        hotfixGate: {
+          decisionId: hotfixGate.decision.decisionId,
+          revision: revisionOf(hotfixGate.decision.decisionId),
+        },
+      };
+    });
+
+    it.live("single resolve announces approved and hotfix nodes but not review-pending ones", () =>
+      runWith({ deliverMode: "skip" }, (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const seeded = yield* seedReviewGatedPlan;
+          const first = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.gate.decisionId),
+            {
+              expectedRevision: seeded.gate.revision,
+              answer: { kind: "custom", text: "Go" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(first.status).toBe(200);
+          expect(first.body.newlyReady).toEqual(["approved"]);
+          const second = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.hotfixGate.decisionId),
+            {
+              expectedRevision: seeded.hotfixGate.revision,
+              answer: { kind: "custom", text: "Patch" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(second.status).toBe(200);
+          expect(second.body.newlyReady).toEqual(["fix"]);
+          const texts = (yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50)).map(
+            (row) => row.text,
+          );
+          expect(texts.some((text) => text.includes("Newly ready nodes: approved"))).toBe(true);
+          expect(texts.some((text) => text.includes("Newly ready nodes: fix"))).toBe(true);
+          expect(texts.some((text) => text.includes("unreviewed"))).toBe(false);
+          expect((yield* getPlanReady(ROOT, seeded.planId)).ready.map((n) => n.nodeId)).toEqual(
+            expect.not.arrayContaining(["unreviewed"]),
+          );
+        }),
+      ),
+    );
+
+    it.live("batch resolve announces approved and hotfix nodes but not review-pending ones", () =>
+      runWith({ deliverMode: "skip" }, (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const seeded = yield* seedReviewGatedPlan;
+          const res = yield* postJson(client, resolveBatchUrl(ROOT, seeded.planId), {
+            items: [seeded.gate, seeded.hotfixGate].map((item) => ({
+              decisionId: item.decisionId,
+              expectedRevision: item.revision,
+              answer: { kind: "custom", text: "Yes" },
+            })),
+          });
+          expect(res.status).toBe(200);
+          expect(res.body.newlyReady).toEqual(["approved", "fix"]);
+          const [row] = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 50);
+          expect(row!.text).toContain("Newly ready nodes: approved, fix");
+          expect(row!.text).not.toContain("unreviewed");
+        }),
+      ),
     );
   });
 });

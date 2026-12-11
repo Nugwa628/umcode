@@ -27,6 +27,7 @@ import {
   setEntryEffort,
   sharedStamp,
   showUseDefault,
+  splitRoles,
   toggleDisabled,
   validateSlug,
   withEffort,
@@ -49,6 +50,84 @@ describe("validateSlug", () => {
       expect(validateSlug(bad, [])).toMatch(/Use 2–40/);
     }
     expect(validateSlug("tester", ["tester"])).toBe("That slug is already used.");
+  });
+});
+
+describe("splitRoles", () => {
+  const make = (slug: string, over: Partial<RoleConfigView> = {}): RoleConfigView => ({
+    slug,
+    label: slug,
+    kind: "preset",
+    glyph: "hammer",
+    tint: "blue",
+    inheritsFrom: null,
+    upstreamRole: "general",
+    chain: [],
+    effectiveChain: [],
+    overridden: false,
+    rootChain: null,
+    rootRevision: 1,
+    maxConcurrent: null,
+    poolName: null,
+    canDelegate: false,
+    batchCompletions: false,
+    ownedBy: null,
+    sortKey: 0,
+    revision: 1,
+    guidelines: { bytes: 0, sources: [], revision: 0 },
+    ...over,
+  });
+  const slugs = (roles: ReadonlyArray<RoleConfigView>) => roles.map((role) => role.slug);
+
+  it("keeps owned parts out of core and other and groups them under their owner", () => {
+    const roles = [
+      make("implementer", { kind: "core" }),
+      make("mechanical-implementer", { ownedBy: "fanout-orchestrator", sortKey: 2 }),
+      make("fanout-orchestrator", { ownedBy: null, sortKey: 5 }),
+      make("tester", { sortKey: 1 }),
+    ];
+    const { core, other, partsOf } = splitRoles(roles);
+    expect(slugs(core)).toEqual(["implementer"]);
+    expect(slugs(other)).toEqual(["tester", "fanout-orchestrator"]);
+    expect([...partsOf.keys()]).toEqual(["fanout-orchestrator"]);
+    expect(slugs(partsOf.get("fanout-orchestrator") ?? [])).toEqual(["mechanical-implementer"]);
+  });
+
+  it("orders several parts of one owner by sort key", () => {
+    const { partsOf } = splitRoles([
+      make("owner"),
+      make("late", { ownedBy: "owner", sortKey: 9 }),
+      make("early", { ownedBy: "owner", sortKey: 3 }),
+    ]);
+    expect(slugs(partsOf.get("owner") ?? [])).toEqual(["early", "late"]);
+  });
+
+  it("leaves partsOf empty when nothing is owned", () => {
+    const { core, other, partsOf } = splitRoles([make("a", { kind: "core" }), make("b")]);
+    expect(slugs(core)).toEqual(["a"]);
+    expect(slugs(other)).toEqual(["b"]);
+    expect(partsOf.size).toBe(0);
+  });
+
+  it("keeps a part standalone when its owner is missing or itself owned", () => {
+    const { other, partsOf } = splitRoles([
+      make("orphan", { ownedBy: "ghost", sortKey: 1 }),
+      make("middle", { ownedBy: "ghost", sortKey: 2 }),
+      make("leaf", { ownedBy: "middle", sortKey: 3 }),
+    ]);
+    expect(slugs(other)).toEqual(["orphan", "middle", "leaf"]);
+    expect(partsOf.size).toBe(0);
+  });
+
+  it("only exposes top-level owners to reordering", () => {
+    const { other } = splitRoles([
+      make("a", { sortKey: 1 }),
+      make("part", { ownedBy: "b", sortKey: 2 }),
+      make("b", { sortKey: 3 }),
+    ]);
+    const order = slugs(other);
+    expect(order).toEqual(["a", "b"]);
+    expect(moveEntry(order, 1, 0)).toEqual(["b", "a"]);
   });
 });
 
@@ -100,6 +179,8 @@ describe("applyRoleEdit", () => {
     maxConcurrent: null,
     poolName: null,
     canDelegate: false,
+    batchCompletions: false,
+    ownedBy: null,
     sortKey: 0,
     revision: 7,
     guidelines: { bytes: 0, sources: [], revision: 0 },
@@ -643,6 +724,8 @@ describe("setEntryOptions", () => {
     maxConcurrent: null,
     poolName: null,
     canDelegate: false,
+    batchCompletions: false,
+    ownedBy: null,
     sortKey: 0,
     revision: 7,
     guidelines: { bytes: 0, sources: [], revision: 0 },

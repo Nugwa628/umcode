@@ -4183,6 +4183,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly backgroundTasks?: (
       toolUseId: string,
     ) => Effect.Effect<boolean, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
+    readonly sendNow?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["sendNow"];
     readonly mcp?: Pick<
       ClaudeAdapterV2.ClaudeAgentSdkQuerySession,
       "mcpServerStatus" | "readMcpResource" | "callMcpTool"
@@ -4379,6 +4380,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 listPermissionRules: options?.mcp?.listPermissionRules ?? Effect.succeed([]),
                 stopTask: options?.stopTask ?? (() => Effect.void),
                 interrupt: options?.interrupt ?? Effect.void,
+                ...(options?.sendNow === undefined ? {} : { sendNow: options.sendNow }),
                 close: options?.close?.(sdkMessages) ?? Effect.void,
               };
             }),
@@ -10234,6 +10236,332 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  const SEND_NOW_INIT = claudeSdkFrame({
+    type: "system",
+    subtype: "init",
+    uuid: "00000000-0000-4000-8000-000000000950",
+    session_id: WAKE_NATIVE_SESSION,
+    capabilities: ["interrupt_send_now_v1"],
+  });
+  const lifecycleFrame = (commandUuid: string, state: "started" | "cancelled") =>
+    claudeSdkFrame({
+      type: "command_lifecycle",
+      command_uuid: commandUuid,
+      state,
+      uuid: `${state}-${commandUuid}`,
+      session_id: WAKE_NATIVE_SESSION,
+    });
+  const urgentSteerLayer = Layer.mergeAll(
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    NodeServices.layer,
+    NodeCrypto.layer,
+  );
+  const startSteerableTurn = Effect.fnUntraced(function* (options: {
+    readonly sendNow: boolean;
+    readonly init: boolean;
+  }) {
+    const sentNow: Array<string> = [];
+    const moved: Array<string> = [];
+    let closes = 0;
+    const harness = yield* makeWakeHarnessWithOptions({
+      ...(options.sendNow
+        ? { sendNow: (uuid: string) => Effect.sync(() => void sentNow.push(uuid)) }
+        : {}),
+      backgroundTasks: (toolUseId) => Effect.sync(() => moved.push(toolUseId) > 0),
+      close: () => Effect.sync(() => void (closes += 1)),
+    });
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const attemptId = RunAttemptId.make("attempt-urgent-steer");
+    const input = makeClaudeTestTurnInput({
+      threadId: harness.threadId,
+      providerThread: harness.providerThread,
+      now: yield* DateTime.now,
+      attemptId,
+      text: "Audit the settings pages.",
+      attachments: [],
+    });
+    yield* harness.runtime.startTurn(input);
+    if (options.init) yield* harness.offerAndWait(SEND_NOW_INIT);
+    const providerTurnId = idAllocator.derive.providerTurn({
+      driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+      nativeTurnId: `turn:${attemptId}`,
+    });
+    const steer = (id: string, urgent?: true) =>
+      harness.runtime.steerTurn({
+        threadId: harness.threadId,
+        runId: input.runId,
+        providerThread: harness.providerThread,
+        providerTurnId,
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make(id),
+          text: `Steer ${id}`,
+          attachments: [],
+        },
+        ...(urgent === undefined ? {} : { urgent }),
+      });
+    const urge = (id: string, turnId = providerTurnId) => {
+      const urgeSteer = harness.runtime.urgeSteer;
+      if (urgeSteer === undefined) throw new Error("Claude must expose urgeSteer.");
+      return urgeSteer({
+        providerThread: harness.providerThread,
+        providerTurnId: turnId,
+        messageId: MessageId.make(id),
+      });
+    };
+    return { harness, sentNow, moved, closes: () => closes, steer, urge };
+  });
+
+  it.effect.each([
+    { name: "advertises urgent steer once init offers send_now", sendNow: true, expected: true },
+    { name: "keeps urgent steer off without a send_now request", sendNow: false, expected: false },
+  ])("$name", ({ sendNow, expected }) =>
+    Effect.gen(function* () {
+      const { harness } = yield* startSteerableTurn({ sendNow, init: false });
+      const supports = () =>
+        harness.runtime.providerSession.capabilities.turns.supportsUrgentSteer === true;
+      assert.isFalse(supports());
+      yield* harness.offerAndWait(SEND_NOW_INIT);
+      assert.equal(supports(), expected);
+      yield* harness.offerAndWait(
+        makeResultFrame({ uuid: "urgent-capability-result", result: "" }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+      assert.equal(supports(), expected);
+      const reported = harness.events.flatMap((event) =>
+        event.type === "provider_session.updated"
+          ? [event.providerSession.capabilities.turns.supportsUrgentSteer === true]
+          : [],
+      );
+      assert.equal(reported.includes(true), expected);
+      // Later session reports, such as startup phases, keep the capability.
+      if (expected) assert.notInclude(reported.slice(reported.indexOf(true)), false);
+    }).pipe(Effect.scoped, Effect.provide(urgentSteerLayer)),
+  );
+
+  it.effect("sends an urgent steer now without closing Claude or moving its work", () =>
+    Effect.gen(function* () {
+      const { harness, sentNow, moved, closes, steer } = yield* startSteerableTurn({
+        sendNow: true,
+        init: true,
+      });
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "urgent-bash-snapshot",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "urgent-bash-message",
+            model: "claude-sonnet-4-6",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_urgent_bash",
+                name: "Bash",
+                input: { command: "make" },
+              },
+            ],
+          },
+        }),
+      );
+      yield* steer("message-urgent", true);
+      assert.equal(harness.offeredMessages[1]?.priority, "next");
+      assert.deepEqual(sentNow, [harness.promptUuid(1)]);
+      assert.deepEqual(moved, []);
+      assert.equal(closes(), 0);
+    }).pipe(Effect.scoped, Effect.provide(urgentSteerLayer)),
+  );
+
+  it.effect("skips send_now when Claude accepts the urgent steer before offer resolves", () =>
+    Effect.gen(function* () {
+      const sentNow: Array<string> = [];
+      let acceptBeforeResolve: ((uuid: string) => Effect.Effect<void>) | undefined;
+      const harness = yield* makeWakeHarnessWithOptions({
+        sendNow: (uuid: string) => Effect.sync(() => void sentNow.push(uuid)),
+        offer: (message) =>
+          message.priority === "next" &&
+          message.uuid !== undefined &&
+          acceptBeforeResolve !== undefined
+            ? acceptBeforeResolve(message.uuid)
+            : Effect.void,
+      });
+      acceptBeforeResolve = (uuid) => harness.offerAndWait(lifecycleFrame(uuid, "started"));
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const attemptId = RunAttemptId.make("attempt-urgent-already-accepted");
+      const input = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId,
+        text: "Audit the settings pages.",
+        attachments: [],
+      });
+      yield* harness.runtime.startTurn(input);
+      yield* harness.offerAndWait(SEND_NOW_INIT);
+      const providerTurnId = idAllocator.derive.providerTurn({
+        driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+        nativeTurnId: `turn:${attemptId}`,
+      });
+      yield* harness.runtime.steerTurn({
+        threadId: harness.threadId,
+        runId: input.runId,
+        providerThread: harness.providerThread,
+        providerTurnId,
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("message-already-accepted"),
+          text: "Steer already accepted",
+          attachments: [],
+        },
+        urgent: true,
+      });
+      assert.deepEqual(sentNow, []);
+    }).pipe(Effect.scoped, Effect.provide(urgentSteerLayer)),
+  );
+
+  it.effect.each(
+    (["aborted_tools", "aborted_streaming"] as const).flatMap((terminalReason) =>
+      (["started", "dropped"] as const).map((steerOutcome) => ({ terminalReason, steerOutcome })),
+    ),
+  )("holds a send_now $terminalReason result until the steer is $steerOutcome", (scenario) =>
+    Effect.gen(function* () {
+      const { harness, steer } = yield* startSteerableTurn({ sendNow: true, init: true });
+      yield* steer("message-urgent-abort", true);
+      yield* harness.offerAndWait(
+        makeResultFrame({
+          uuid: "00000000-0000-4000-8000-000000000951",
+          result: "",
+          terminalReason: scenario.terminalReason,
+          usage: {
+            input_tokens: 600,
+            output_tokens: 40,
+            cache_creation_input_tokens: 500,
+            cache_read_input_tokens: 2000,
+          },
+        }),
+      );
+      assert.lengthOf(harness.terminalEvents(), 0);
+      if (scenario.steerOutcome === "started") {
+        yield* harness.offerAndWait(lifecycleFrame(harness.promptUuid(1), "started"));
+        yield* Queue.offer(harness.sdkMessages, wakeAssistant);
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000952",
+            result: "Done after the steer.",
+            usage: {
+              input_tokens: 3,
+              output_tokens: 6,
+              cache_creation_input_tokens: 2347,
+              cache_read_input_tokens: 9455,
+            },
+          }),
+        );
+      } else {
+        yield* Queue.offer(harness.sdkMessages, lifecycleFrame(harness.promptUuid(1), "cancelled"));
+      }
+      const terminal = yield* Queue.take(harness.terminalReceipts);
+      assert.equal(
+        terminal.status,
+        scenario.steerOutcome === "started" ? "completed" : "interrupted",
+      );
+      const settled = harness.events.findLast((event) => event.type === "provider_turn.updated");
+      const usage =
+        settled?.type === "provider_turn.updated" ? settled.providerTurn.turnTokenUsage : undefined;
+      assert.deepInclude(
+        usage,
+        scenario.steerOutcome === "started"
+          ? { inputTokens: 603 + 2847 + 11455, outputTokens: 46 }
+          : { inputTokens: 3100, outputTokens: 40 },
+      );
+      assert.lengthOf(harness.terminalEvents(), 1);
+    }).pipe(Effect.scoped, Effect.provide(urgentSteerLayer)),
+  );
+
+  it.effect("urges only a pending steer of the running turn, by message id", () =>
+    Effect.gen(function* () {
+      const { harness, sentNow, steer, urge } = yield* startSteerableTurn({
+        sendNow: true,
+        init: true,
+      });
+      yield* steer("message-first");
+      yield* steer("message-second");
+      assert.deepEqual(sentNow, []);
+      yield* urge("message-second");
+      assert.deepEqual(sentNow, [harness.promptUuid(2)]);
+      // Claude still holds both steers in the order they were sent.
+      assert.deepEqual(
+        harness.offeredMessages.slice(1).map((message) => message.priority),
+        ["next", "next"],
+      );
+      yield* urge("message-missing");
+      yield* urge("message-second", ProviderTurnId.make("provider-turn-ended"));
+      yield* harness.offerAndWait(lifecycleFrame(harness.promptUuid(1), "started"));
+      yield* urge("message-first");
+      assert.deepEqual(sentNow, [harness.promptUuid(2)]);
+    }).pipe(Effect.scoped, Effect.provide(urgentSteerLayer)),
+  );
+
+  it.effect("moves only a running root Bash command to the background for a steer", () =>
+    Effect.gen(function* () {
+      const { harness, moved, steer } = yield* startSteerableTurn({ sendNow: false, init: false });
+      const bash = (id: string, command: string) => ({
+        type: "tool_use",
+        id,
+        name: "Bash",
+        input: { command },
+      });
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "steer-bash-snapshot",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "steer-bash-message",
+            model: "claude-sonnet-4-6",
+            content: [
+              bash("toolu_bash_live", "make test"),
+              bash("toolu_bash_done", "ls"),
+              bash("toolu_bash_background", "npm run dev"),
+            ],
+          },
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "toolu_bash_done", content: "ok" }],
+          },
+          parent_tool_use_id: null,
+          uuid: "steer-bash-done",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_started",
+          task_id: "task-bash-background",
+          tool_use_id: "toolu_bash_background",
+          description: "Dev server",
+          is_backgrounded: true,
+          task_type: "local_bash",
+          uuid: "steer-bash-background",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      yield* steer("message-bash");
+      assert.deepEqual(moved, ["toolu_bash_live"]);
+    }).pipe(Effect.scoped, Effect.provide(urgentSteerLayer)),
   );
 
   it.effect.each(

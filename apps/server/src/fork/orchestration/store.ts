@@ -19,16 +19,26 @@ import {
   makePlanQueries,
   PLAN_DECISION_PREREQ_MIGRATION,
   PLAN_DECISIONS_V16_MIGRATION,
+  PLAN_EXCLUSIVE_RESOURCE_MIGRATION,
   PLAN_MIGRATION,
   PLAN_NODES_V15_MIGRATION,
   PLAN_REVIEW_MIGRATION,
+  PLAN_SCALE_V24_MIGRATION,
   PLAN_V2_MIGRATION,
   planOutboxPrefixRange,
   type PlanQueries,
 } from "./planStore.ts";
 import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { makeQuestionQueries, QUESTION_MIGRATION, type QuestionQueries } from "./questionStore.ts";
-import { DEFAULT_ROLE_GUIDELINES, ROLE_CATALOG } from "./roles/catalog.ts";
+import { ROLE_CATALOG } from "./roles/catalog.ts";
+import {
+  GUIDELINES_V1,
+  GUIDELINES_V18,
+  GUIDELINES_V21,
+  GUIDELINES_V22,
+  GUIDELINES_V23,
+  V17_ROLES,
+} from "./roles/shippedDefaults.ts";
 import {
   makeTodoQueries,
   TODO_MIGRATION,
@@ -92,7 +102,8 @@ export type OutboxKind =
   | "parent_question"
   | "question_answer"
   | "mode_enabled"
-  | "worker_bloat";
+  | "worker_bloat"
+  | "native_subagent";
 export type OutboxState = "pending" | "sent" | "abandoned";
 export type OutboxDelivery = "started" | "queued" | "steered" | "restarted" | "inline";
 
@@ -163,6 +174,8 @@ export interface MemberUpsert {
   readonly routeJson?: string | null | undefined;
   readonly reviewSubject?: string | null | undefined;
   readonly source: MemberSource;
+  readonly preserveExistingTask?: boolean | undefined;
+  readonly expectedTaskId?: string | null | undefined;
 }
 
 export interface ReservationRow {
@@ -183,10 +196,16 @@ export interface ReservationRow {
   readonly roleSource: string | null;
   readonly routeJson: string | null;
   readonly reviewSubject: string | null;
+  readonly exclusiveResource?: string | null | undefined;
   readonly releaseReason: ReleaseReason | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
+
+/** Who holds an exclusive resource in a tree: a live delegation or a running node of the root's active plan. */
+export type ResourceHolder =
+  | { readonly kind: "delegate"; readonly threadId: string | null }
+  | { readonly kind: "node"; readonly nodeId: string; readonly threadId: string | null };
 
 export interface ReservationInput {
   readonly id: string;
@@ -202,6 +221,7 @@ export interface ReservationInput {
   readonly roleSource?: string | null | undefined;
   readonly routeJson?: string | null | undefined;
   readonly reviewSubject?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
   readonly childThreadId?: string | undefined;
 }
 
@@ -354,12 +374,14 @@ export interface RoleRow {
   readonly poolName: string | null;
   readonly canDelegate: boolean;
   readonly batchCompletions: boolean;
+  readonly ownedBy: string | null;
   readonly sortKey: number;
   readonly revision: number;
   readonly updatedAt: string;
 }
 
-export type RoleWrite = Omit<RoleRow, "sortKey" | "revision" | "updatedAt">;
+/** `ownedBy` is shipped data only migrations set; no save can create or move a part. */
+export type RoleWrite = Omit<RoleRow, "sortKey" | "revision" | "updatedAt" | "ownedBy">;
 
 /** A `null` chain is a removed override kept as a tombstone so its revision never goes back. */
 export interface RootRoleRow {
@@ -396,6 +418,22 @@ export interface RoleCap {
 
 type StoreResult<A> = Effect.Effect<A, OrchStoreError>;
 
+/** Matches the bubble ticker's 24-hour catch-all window. */
+const BUBBLE_RECENT_MS = 24 * 60 * 60_000;
+
+/** The smallest string above every string starting with `prefix`, in code point order (SQLite's UTF-8 order); null when none exists. */
+const prefixUpperBound = (prefix: string): string | null => {
+  const points = Array.from(prefix);
+  while (points.length > 0) {
+    const last = points.pop()!.codePointAt(0)!;
+    if (last < 0x10ffff) {
+      points.push(String.fromCodePoint(last === 0xd7ff ? 0xe000 : last + 1));
+      return points.join("");
+    }
+  }
+  return null;
+};
+
 export class OrchStore extends Context.Service<
   OrchStore,
   {
@@ -404,6 +442,8 @@ export class OrchStore extends Context.Service<
     readonly metaWithPrefix: (
       prefix: string,
     ) => StoreResult<ReadonlyArray<{ readonly key: string; readonly value: string }>>;
+    /** The stored value of every present key; absent keys are missing from the map. */
+    readonly metaMany: (keys: ReadonlyArray<string>) => StoreResult<ReadonlyMap<string, string>>;
     readonly deleteMeta: (key: string) => StoreResult<void>;
     readonly transaction: <A, E>(
       effect: Effect.Effect<A, E>,
@@ -475,13 +515,22 @@ export class OrchStore extends Context.Service<
         readonly limit?: number;
         /** With a limit: live members and their ancestors are read before any history. */
         readonly liveFirst?: boolean;
+        readonly extraLiveThreadIds?: ReadonlyArray<string> | undefined;
       },
     ) => StoreResult<ReadonlyArray<MemberRow>>;
-    readonly liveMembersOfEnabledRoots: () => StoreResult<ReadonlyArray<MemberRow>>;
+    /** Every undeleted member of an enabled root, ended ones included: the membership cache is built from it. */
+    readonly membersOfEnabledRoots: () => StoreResult<ReadonlyArray<MemberRow>>;
+    readonly liveCandidateMembersOfEnabledRoots: () => StoreResult<ReadonlyArray<MemberRow>>;
+    /** Parents of a live or recently ended child; bubbled markers are not consulted because a reused child's member row can name an older task. */
+    readonly bubbleCandidateParents: () => StoreResult<ReadonlyArray<string>>;
     readonly membersByParent: (parentThreadId: string) => StoreResult<ReadonlyArray<MemberRow>>;
     readonly memberByTask: (taskId: string) => StoreResult<MemberRow | null>;
     readonly memberByChildRun: (childRunId: string) => StoreResult<MemberRow | null>;
-    readonly markEnded: (threadId: string, at: string) => StoreResult<boolean>;
+    readonly markEnded: (
+      threadId: string,
+      at: string,
+      options?: { readonly expectedTaskId?: string | null | undefined },
+    ) => StoreResult<boolean>;
     readonly softDeleteMember: (threadId: string, at: string) => StoreResult<MemberRow | null>;
     readonly setMemberIdentity: (
       threadId: string,
@@ -493,14 +542,23 @@ export class OrchStore extends Context.Service<
         readonly reviewSubject?: string | null | undefined;
       },
     ) => StoreResult<void>;
-    /** One admission for a new key and a revived released one: tree limit and role or pool cap; a non-script key released as terminal stays released. */
+    /** One admission for a new key and a revived released one: exclusive resource, tree limit and role or pool cap; a non-script key released as terminal stays released. The tree limit counts agents of non-owned roles only, and a null limit skips it. */
     readonly reserve: (
       input: ReservationInput,
-      limit: number,
+      limit: number | null,
       cap?: RoleCap | null,
     ) => StoreResult<
-      { readonly row: ReservationRow; readonly created: boolean } | "full" | "role_full"
+      | { readonly row: ReservationRow; readonly created: boolean }
+      | { readonly resourceHeld: ResourceHolder }
+      | "full"
+      | "role_full"
     >;
+    /** The live reservation or active-plan running node holding `resource` in this tree, skipping one reservation. */
+    readonly resourceHolder: (
+      rootThreadId: string,
+      resource: string,
+      excludeReservationId?: string,
+    ) => StoreResult<ResourceHolder | null>;
     readonly getReservation: (id: string) => StoreResult<ReservationRow | null>;
     readonly reservationByKey: (
       kind: ReservationKind,
@@ -535,7 +593,13 @@ export class OrchStore extends Context.Service<
     /** The roots whose leases expired, so the caller can refresh their counts. */
     readonly expireLeases: (nowIso: string) => StoreResult<ReadonlyArray<string>>;
     readonly pruneReleased: (beforeIso: string) => StoreResult<number>;
-    readonly activeCount: (rootThreadId: string) => StoreResult<number>;
+    /** Deletes routes whose reservation row is gone; a route to a released reservation stays, since a refused one drives failover and any one replays its request. */
+    readonly pruneOrphanRoutes: () => StoreResult<number>;
+    /** Every live agent; `treeCapped` leaves out owned worker roles, the count the tree limit applies to. */
+    readonly activeCount: (
+      rootThreadId: string,
+      options?: { readonly treeCapped?: boolean },
+    ) => StoreResult<number>;
     readonly getRoute: (originCommandId: string) => StoreResult<RequestRoute | null>;
     /** Takes attempt 0 of a new request, or attempt n+1 strictly after attempt n was refused; false when another call moved first. */
     readonly claimRoute: (claim: RouteClaim, refusedAttempt: number | null) => StoreResult<boolean>;
@@ -671,7 +735,7 @@ const V16_ROLE_SLUGS = new Set(["fanout-orchestrator", "mechanical-implementer"]
 
 export const FANOUT_ROLES_MIGRATION: ReadonlyArray<string> = [
   `ALTER TABLE fork_orch_roles ADD COLUMN batch_completions INTEGER NOT NULL DEFAULT 0 CHECK (batch_completions IN (0,1))`,
-  ...ROLE_CATALOG.filter((role) => V16_ROLE_SLUGS.has(role.slug)).map(
+  ...V17_ROLES.map(
     (role) =>
       `INSERT INTO fork_orch_roles (slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json, can_delegate, batch_completions, sort_key, revision, updated_at)
       VALUES (${sqlText(role.slug)}, ${sqlText(role.label)}, '${role.kind}', ${sqlText(role.glyph)}, ${sqlText(role.tint)},
@@ -679,7 +743,7 @@ export const FANOUT_ROLES_MIGRATION: ReadonlyArray<string> = [
         (SELECT COALESCE(max(sort_key), -1) + 1 FROM fork_orch_roles), 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
       ON CONFLICT (slug) DO NOTHING`,
   ),
-  ...Object.entries(DEFAULT_ROLE_GUIDELINES)
+  ...Object.entries(GUIDELINES_V1)
     .filter(([slug]) => V16_ROLE_SLUGS.has(slug))
     .map(
       ([slug, text]) =>
@@ -689,7 +753,95 @@ export const FANOUT_ROLES_MIGRATION: ReadonlyArray<string> = [
     ),
 ];
 
-const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
+const V18_GUIDELINE_SLUGS = ["lead", "speccer", "fanout-orchestrator"] as const;
+
+/** Makes the worker a part of the fan-out; guideline upgrades only replace untouched V1 text. */
+export const FANOUT_PARTS_MIGRATION: ReadonlyArray<string> = [
+  `ALTER TABLE fork_orch_roles ADD COLUMN owned_by TEXT REFERENCES fork_orch_roles (slug)`,
+  `UPDATE fork_orch_roles SET owned_by = 'fanout-orchestrator', can_delegate = 0, batch_completions = 0,
+    label = 'Fan-out Worker', tint = 'rose', revision = revision + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE slug = 'mechanical-implementer' AND kind = 'preset'
+    AND EXISTS (SELECT 1 FROM fork_orch_roles WHERE slug = 'fanout-orchestrator' AND kind = 'preset')`,
+  `UPDATE fork_orch_roles SET can_delegate = 1, batch_completions = 1, label = 'Fan-out',
+    revision = revision + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE slug = 'fanout-orchestrator' AND kind = 'preset'`,
+  ...V18_GUIDELINE_SLUGS.map(
+    (slug) =>
+      `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V18[slug])}, revision = revision + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)}
+        AND text = ${sqlText(GUIDELINES_V1[slug])}`,
+  ),
+];
+
+export const NATIVE_SUBAGENT_MIGRATION: ReadonlyArray<string> = [
+  `CREATE TABLE fork_orch_outbox_v20 (
+    command_id       TEXT PRIMARY KEY,
+    message_id       TEXT NOT NULL,
+    thread_id        TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('unpark','bubble_up','quiet','silent_exit','ancestor_cancel','failover','achat','plan_decision','parent_question','question_answer','mode_enabled','worker_bloat','native_subagent')),
+    dedupe_key       TEXT NOT NULL UNIQUE,
+    subject_id       TEXT,
+    from_revision    INTEGER,
+    title            TEXT,
+    text             TEXT NOT NULL,
+    created_by       TEXT NOT NULL CHECK (created_by IN ('user','agent')),
+    state            TEXT NOT NULL CHECK (state IN ('pending','sent','abandoned')),
+    delivery         TEXT CHECK (delivery IN ('started','queued','steered','restarted','inline')),
+    last_error       TEXT,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_at          TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    binding_revision INTEGER,
+    CHECK (kind <> 'unpark' OR (subject_id IS NOT NULL AND from_revision IS NOT NULL AND title IS NOT NULL)),
+    CHECK (kind <> 'plan_decision' OR (subject_id IS NOT NULL AND from_revision IS NOT NULL)),
+    CHECK (kind NOT IN ('parent_question','question_answer') OR subject_id IS NOT NULL)
+  )`,
+  `INSERT INTO fork_orch_outbox_v20 (
+    command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title, text,
+    created_by, state, delivery, last_error, attempts, next_at, created_at, updated_at, binding_revision
+  ) SELECT
+    command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title, text,
+    created_by, state, delivery, last_error, attempts, next_at, created_at, updated_at, binding_revision
+  FROM fork_orch_outbox`,
+  `DROP TABLE fork_orch_outbox`,
+  `ALTER TABLE fork_orch_outbox_v20 RENAME TO fork_orch_outbox`,
+  `CREATE INDEX fork_orch_outbox_pending ON fork_orch_outbox (next_at) WHERE state = 'pending'`,
+  `CREATE UNIQUE INDEX fork_orch_outbox_unpark ON fork_orch_outbox (thread_id, subject_id, from_revision) WHERE kind = 'unpark'`,
+  `CREATE INDEX fork_orch_outbox_achat_pending ON fork_orch_outbox (thread_id) WHERE kind = 'achat' AND state = 'pending'`,
+  `CREATE INDEX fork_orch_outbox_plan_pending ON fork_orch_outbox (subject_id) WHERE kind = 'plan_decision' AND state = 'pending'`,
+  `CREATE INDEX fork_orch_outbox_question_pending ON fork_orch_outbox (subject_id) WHERE kind IN ('parent_question','question_answer') AND state = 'pending'`,
+];
+
+/** The default text each V21 guideline replaces, by role. */
+const V21_PREVIOUS = {
+  lead: GUIDELINES_V18.lead,
+  speccer: GUIDELINES_V18.speccer,
+  reviewer: GUIDELINES_V1.reviewer,
+} as const;
+
+/** Adds the reviewer reuse limit to the shipped guidelines; only untouched previous defaults are replaced. */
+export const REVIEWER_REUSE_MIGRATION: ReadonlyArray<string> = (
+  ["lead", "speccer", "reviewer"] as const
+).map(
+  (slug) =>
+    `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V21[slug])}, revision = revision + 1,
+      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)}
+      AND text = ${sqlText(V21_PREVIOUS[slug])}`,
+);
+
+/** Adds the mid-to-large lead rule to the shipped lead and speccer guidelines; only untouched V21 defaults are replaced. */
+export const MID_LARGE_LEAD_MIGRATION: ReadonlyArray<string> = (["lead", "speccer"] as const).map(
+  (slug) =>
+    `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V22[slug])}, revision = revision + 1,
+      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = ${sqlText(slug)}
+      AND text = ${sqlText(GUIDELINES_V21[slug])}`,
+);
+
+export const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [
     1,
     [
@@ -914,7 +1066,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [11, WORKER_BLOAT_MIGRATION],
   [
     12,
-    Object.entries(DEFAULT_ROLE_GUIDELINES)
+    Object.entries(GUIDELINES_V1)
       .filter(([slug]) => V12_GUIDELINE_SLUGS.has(slug))
       .map(
         ([slug, text]) =>
@@ -928,6 +1080,25 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [15, PLAN_NODES_V15_MIGRATION],
   [16, PLAN_DECISIONS_V16_MIGRATION],
   [17, FANOUT_ROLES_MIGRATION],
+  [18, FANOUT_PARTS_MIGRATION],
+  [19, PLAN_EXCLUSIVE_RESOURCE_MIGRATION],
+  [20, NATIVE_SUBAGENT_MIGRATION],
+  [21, REVIEWER_REUSE_MIGRATION],
+  [22, MID_LARGE_LEAD_MIGRATION],
+  [
+    23,
+    [
+      `ALTER TABLE fork_orch_reservations ADD COLUMN exclusive_resource TEXT
+        CHECK (exclusive_resource IS NULL OR (length(exclusive_resource) BETWEEN 1 AND 48 AND exclusive_resource NOT GLOB '*[^a-z0-9._:-]*'))`,
+      `CREATE UNIQUE INDEX fork_orch_reservations_live_resource ON fork_orch_reservations (root_thread_id, exclusive_resource)
+        WHERE exclusive_resource IS NOT NULL AND state <> 'released'`,
+      `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V23["fanout-orchestrator"])}, revision = revision + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE scope_kind = 'global' AND root_thread_id = '' AND slug = 'fanout-orchestrator'
+        AND text = ${sqlText(GUIDELINES_V18["fanout-orchestrator"])}`,
+    ],
+  ],
+  [24, PLAN_SCALE_V24_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -1034,6 +1205,7 @@ interface ReservationDb {
   readonly role_source: string | null;
   readonly route_json: string | null;
   readonly review_subject: string | null;
+  readonly exclusive_resource: string | null;
   readonly release_reason: ReleaseReason | null;
   readonly created_at: string;
   readonly updated_at: string;
@@ -1057,6 +1229,7 @@ const toReservation = (row: ReservationDb): ReservationRow => ({
   roleSource: row.role_source,
   routeJson: row.route_json,
   reviewSubject: row.review_subject,
+  exclusiveResource: row.exclusive_resource,
   releaseReason: row.release_reason,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
@@ -1182,6 +1355,7 @@ interface RoleDb {
   readonly pool_name: string | null;
   readonly can_delegate: number;
   readonly batch_completions: number;
+  readonly owned_by: string | null;
   readonly sort_key: number;
   readonly revision: number;
   readonly updated_at: string;
@@ -1200,6 +1374,7 @@ const toRole = (row: RoleDb): RoleRow => ({
   poolName: row.pool_name,
   canDelegate: bool(row.can_delegate),
   batchCompletions: bool(row.batch_completions),
+  ownedBy: row.owned_by,
   sortKey: row.sort_key,
   revision: row.revision,
   updatedAt: row.updated_at,
@@ -1443,22 +1618,34 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
 
   const questions = makeQuestionQueries({ sql, now, query, insertOutbox, guard });
 
-  const countActive = (rootThreadId: string) =>
-    sql<{ readonly n: number }>`
+  const countActive = (rootThreadId: string, treeCapped = false) => {
+    const capped = treeCapped ? 1 : 0;
+    return sql<{ readonly n: number }>`
       SELECT
         (SELECT count(*) FROM fork_orch_members
-          WHERE root_thread_id = ${rootThreadId} AND ended_at IS NULL AND deleted_at IS NULL)
+          WHERE root_thread_id = ${rootThreadId} AND ended_at IS NULL AND deleted_at IS NULL
+            AND (${capped} = 0 OR role_slug IS NULL
+              OR role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'reserved')
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state <> 'released' AND r.state = 'reserved'
+              AND (${capped} = 0 OR r.role_slug IS NULL
+                OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'remote_delegate')
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state <> 'released' AND r.state = 'bound' AND r.kind = 'remote_delegate'
+              AND (${capped} = 0 OR r.role_slug IS NULL
+                OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'local_delegate'
-              AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.thread_id = r.child_thread_id))
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state <> 'released' AND r.state = 'bound' AND r.kind = 'local_delegate'
+              AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.thread_id = r.child_thread_id)
+              AND (${capped} = 0 OR r.role_slug IS NULL
+                OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         + (SELECT count(*) FROM fork_orch_reservations r
-            WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'script_attempt'
-              AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.child_run_id = r.child_run_id))
+            WHERE r.root_thread_id = ${rootThreadId} AND r.state <> 'released' AND r.state = 'bound' AND r.kind = 'script_attempt'
+              AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.child_run_id = r.child_run_id)
+              AND (${capped} = 0 OR r.role_slug IS NULL
+                OR r.role_slug NOT IN (SELECT slug FROM fork_orch_roles WHERE owned_by IS NOT NULL)))
         AS n`.pipe(Effect.map((rows) => rows[0]!.n));
+  };
 
   const countRole = (slugs: ReadonlyArray<string>) => {
     const set = slugList(slugs);
@@ -1513,12 +1700,37 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
         ON CONFLICT (key) DO UPDATE SET value = excluded.value`.pipe(Effect.asVoid),
     );
 
-  const metaWithPrefix: OrchStore["Service"]["metaWithPrefix"] = (prefix) =>
-    query(
+  const metaWithPrefix: OrchStore["Service"]["metaWithPrefix"] = (prefix) => {
+    const upper = prefixUpperBound(prefix);
+    return query(
       "Could not read orchestration metadata.",
-      sql<{ readonly key: string; readonly value: string }>`SELECT key, value FROM fork_orch_meta
-        WHERE substr(key, 1, ${prefix.length}) = ${prefix} ORDER BY key`,
+      upper === null
+        ? sql<{
+            readonly key: string;
+            readonly value: string;
+          }>`SELECT key, value FROM fork_orch_meta
+            WHERE key >= ${prefix} ORDER BY key`
+        : sql<{
+            readonly key: string;
+            readonly value: string;
+          }>`SELECT key, value FROM fork_orch_meta
+            WHERE key >= ${prefix} AND key < ${upper} ORDER BY key`,
     );
+  };
+
+  const metaMany: OrchStore["Service"]["metaMany"] = (keys) =>
+    keys.length === 0
+      ? Effect.succeed(new Map<string, string>())
+      : query(
+          "Could not read orchestration metadata.",
+          sql<{
+            readonly key: string;
+            readonly value: string;
+          }>`SELECT key, value FROM fork_orch_meta
+            WHERE key IN (SELECT value FROM json_each(${JSON.stringify(keys)}))`.pipe(
+            Effect.map((rows) => new Map(rows.map((row) => [row.key, row.value]))),
+          ),
+        );
 
   const deleteMeta: OrchStore["Service"]["deleteMeta"] = (key) =>
     query(
@@ -1829,6 +2041,10 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       "Could not write the member.",
       Effect.gen(function* () {
         const at = yield* now;
+        const preserveTask =
+          input.source === "fallback" || input.preserveExistingTask === true ? 1 : 0;
+        const checkExpectedTask = input.expectedTaskId !== undefined ? 1 : 0;
+        const expectedTask = input.expectedTaskId ?? null;
         yield* sql`INSERT INTO fork_orch_members (
             thread_id, root_thread_id, parent_thread_id, depth, kind, task_id, script_run_id, call_name,
             attempt, child_run_id, reservation_id, role_slug, role_source, route_json, review_subject, source, created_at
@@ -1842,9 +2058,14 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
             root_thread_id = excluded.root_thread_id,
             parent_thread_id = excluded.parent_thread_id,
             depth = MAX(fork_orch_members.depth, excluded.depth),
-            ended_at = CASE WHEN excluded.task_id IS NOT NULL AND excluded.task_id IS NOT fork_orch_members.task_id
+            ended_at = CASE WHEN ${preserveTask} = 0
+              AND (${checkExpectedTask} = 0 OR fork_orch_members.task_id IS ${expectedTask})
+              AND excluded.task_id IS NOT NULL AND excluded.task_id IS NOT fork_orch_members.task_id
               THEN NULL ELSE fork_orch_members.ended_at END,
-            task_id = COALESCE(excluded.task_id, fork_orch_members.task_id),
+            task_id = CASE WHEN ${preserveTask} = 0
+              AND (${checkExpectedTask} = 0 OR fork_orch_members.task_id IS ${expectedTask})
+              THEN COALESCE(excluded.task_id, fork_orch_members.task_id)
+              ELSE COALESCE(fork_orch_members.task_id, excluded.task_id) END,
             review_subject = COALESCE(fork_orch_members.review_subject, excluded.review_subject),
             role_source = CASE WHEN fork_orch_members.role_slug IS NULL
               THEN excluded.role_source ELSE fork_orch_members.role_source END,
@@ -1860,13 +2081,23 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   const getMember: OrchStore["Service"]["getMember"] = (threadId) =>
     query("Could not read the member.", readMember(threadId));
 
-  const membersOfRoot: OrchStore["Service"]["membersOfRoot"] = (rootThreadId, options) =>
-    query(
+  const membersOfRoot: OrchStore["Service"]["membersOfRoot"] = (rootThreadId, options) => {
+    const extraLiveJson = JSON.stringify(
+      options?.liveFirst === true && (options.extraLiveThreadIds?.length ?? 0) > 0
+        ? [...new Set(options.extraLiveThreadIds)]
+        : [],
+    );
+    return query(
       "Could not list members.",
       (options?.liveFirst === true
         ? sql<MemberDb>`WITH RECURSIVE keep(thread_id, parent_thread_id) AS (
             SELECT thread_id, parent_thread_id FROM fork_orch_members
-              WHERE root_thread_id = ${rootThreadId} AND ended_at IS NULL AND deleted_at IS NULL
+              WHERE root_thread_id = ${rootThreadId}
+                AND deleted_at IS NULL
+                AND (
+                  ended_at IS NULL
+                  OR thread_id IN (SELECT value FROM json_each(${extraLiveJson}))
+                )
             UNION
             SELECT p.thread_id, p.parent_thread_id FROM fork_orch_members p
               JOIN keep k ON p.thread_id = k.parent_thread_id
@@ -1884,15 +2115,43 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           LIMIT ${options?.limit ?? 10_000}`
       ).pipe(Effect.map((rows) => rows.map(toMember))),
     );
+  };
 
-  const liveMembersOfEnabledRoots: OrchStore["Service"]["liveMembersOfEnabledRoots"] = () =>
+  const membersOfEnabledRoots: OrchStore["Service"]["membersOfEnabledRoots"] = () =>
     query(
-      "Could not list live members.",
+      "Could not list members of enabled roots.",
       sql<MemberDb>`SELECT m.* FROM fork_orch_members m
         JOIN fork_orch_modes o ON o.thread_id = m.root_thread_id
         WHERE o.enabled = 1 AND o.deleted_at IS NULL AND m.deleted_at IS NULL`.pipe(
         Effect.map((rows) => rows.map(toMember)),
       ),
+    );
+
+  const liveCandidateMembersOfEnabledRoots: OrchStore["Service"]["liveCandidateMembersOfEnabledRoots"] =
+    () =>
+      query(
+        "Could not list live members.",
+        sql<MemberDb>`SELECT m.* FROM fork_orch_members m
+          JOIN fork_orch_modes o ON o.thread_id = m.root_thread_id
+          WHERE o.enabled = 1 AND o.deleted_at IS NULL AND m.deleted_at IS NULL
+            AND m.ended_at IS NULL`.pipe(Effect.map((rows) => rows.map(toMember))),
+      );
+
+  const bubbleCandidateParents: OrchStore["Service"]["bubbleCandidateParents"] = () =>
+    query(
+      "Could not list bubble candidates.",
+      Effect.gen(function* () {
+        const since = DateTime.formatIso(
+          DateTime.subtract(yield* DateTime.now, { milliseconds: BUBBLE_RECENT_MS }),
+        );
+        const rows = yield* sql<{
+          readonly parent_thread_id: string;
+        }>`SELECT DISTINCT m.parent_thread_id FROM fork_orch_members m
+          JOIN fork_orch_modes o ON o.thread_id = m.root_thread_id
+          WHERE o.enabled = 1 AND o.deleted_at IS NULL AND m.deleted_at IS NULL
+            AND (m.ended_at IS NULL OR m.ended_at >= ${since})`;
+        return rows.map((row) => row.parent_thread_id);
+      }),
     );
 
   const membersByParent: OrchStore["Service"]["membersByParent"] = (parentThreadId) =>
@@ -1920,15 +2179,21 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       ),
     );
 
-  const markEnded: OrchStore["Service"]["markEnded"] = (threadId, at) =>
+  const markEnded: OrchStore["Service"]["markEnded"] = (threadId, at, options) =>
     query(
       "Could not mark the member ended.",
-      sql<{
-        readonly thread_id: string;
-      }>`UPDATE fork_orch_members SET ended_at = ${at}
-        WHERE thread_id = ${threadId} AND ended_at IS NULL RETURNING thread_id`.pipe(
-        Effect.map((rows) => rows.length > 0),
-      ),
+      (options?.expectedTaskId !== undefined
+        ? sql<{
+            readonly thread_id: string;
+          }>`UPDATE fork_orch_members SET ended_at = ${at}
+            WHERE thread_id = ${threadId} AND ended_at IS NULL
+              AND task_id IS ${options.expectedTaskId}
+            RETURNING thread_id`
+        : sql<{
+            readonly thread_id: string;
+          }>`UPDATE fork_orch_members SET ended_at = ${at}
+            WHERE thread_id = ${threadId} AND ended_at IS NULL RETURNING thread_id`
+      ).pipe(Effect.map((rows) => rows.length > 0)),
     );
 
   const softDeleteMember: OrchStore["Service"]["softDeleteMember"] = (threadId, at) =>
@@ -1956,13 +2221,49 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
 
   const admits = Effect.fn("OrchStore.admits")(function* (
     rootThreadId: string,
-    limit: number,
+    limit: number | null,
     cap: RoleCap | null | undefined,
   ) {
-    if ((yield* countActive(rootThreadId)) >= limit) return "full" as const;
+    if (limit !== null && (yield* countActive(rootThreadId, true)) >= limit) return "full" as const;
     if (cap != null && (yield* countRole(cap.slugs)) >= cap.limit) return "role_full" as const;
     return "ok" as const;
   });
+
+  const findResourceHolder = Effect.fn("OrchStore.findResourceHolder")(function* (
+    rootThreadId: string,
+    resource: string,
+    excludeReservationId: string | null,
+  ) {
+    const [reservation] = yield* sql<{ readonly child_thread_id: string | null }>`
+      SELECT child_thread_id FROM fork_orch_reservations
+      WHERE root_thread_id = ${rootThreadId} AND exclusive_resource = ${resource}
+        AND state <> 'released' AND (${excludeReservationId} IS NULL OR id <> ${excludeReservationId})
+      ORDER BY created_at LIMIT 1`;
+    if (reservation !== undefined) {
+      return { kind: "delegate", threadId: reservation.child_thread_id } satisfies ResourceHolder;
+    }
+    const [node] = yield* sql<{ readonly node_id: string; readonly thread_id: string | null }>`
+      SELECT n.node_id, n.thread_id FROM fork_orch_plan_nodes n
+      JOIN fork_orch_plans p ON p.plan_id = n.plan_id
+      WHERE p.root_thread_id = ${rootThreadId} AND p.state = 'active'
+        AND n.status = 'running' AND n.exclusive_resource = ${resource}
+      ORDER BY n.sort_key LIMIT 1`;
+    if (node !== undefined) {
+      return {
+        kind: "node",
+        nodeId: node.node_id,
+        threadId: node.thread_id,
+      } satisfies ResourceHolder;
+    }
+    return null;
+  });
+
+  const isLiveResourceViolation = (error: SqlError): boolean => {
+    if (error.reason._tag !== "UniqueViolation") return false;
+    const raw = error.reason.cause;
+    const text = `${error.reason.constraint ?? ""} ${raw instanceof Error ? raw.message : String(raw ?? "")}`;
+    return text.includes("exclusive_resource");
+  };
 
   const reserve: OrchStore["Service"]["reserve"] = (input, limit, cap) =>
     query(
@@ -1976,32 +2277,64 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           if (existing !== undefined && (existing.state !== "released" || terminal)) {
             return { row: toReservation(existing), created: false } as const;
           }
-          const verdict = yield* admits(existing?.root_thread_id ?? input.rootThreadId, limit, cap);
+          const rootThreadId = existing?.root_thread_id ?? input.rootThreadId;
+          const resource = input.exclusiveResource ?? null;
+          const heldBy = () =>
+            resource === null
+              ? Effect.succeed(null)
+              : findResourceHolder(rootThreadId, resource, existing?.id ?? null);
+          const holder = yield* heldBy();
+          if (holder !== null) return { resourceHeld: holder } as const;
+          const verdict = yield* admits(rootThreadId, limit, cap);
           if (verdict !== "ok") return verdict;
           const at = yield* now;
-          if (existing !== undefined) {
-            yield* sql`UPDATE fork_orch_reservations SET state = 'reserved', release_reason = NULL,
-                task_id = NULL, child_thread_id = ${input.childThreadId ?? null}, child_run_id = NULL,
-                role_slug = ${input.roleSlug ?? null}, role_source = ${input.roleSource ?? null},
-                route_json = ${input.routeJson ?? null},
-                lease_until = ${input.leaseUntil ?? null}, created_at = ${at}, updated_at = ${at}
-              WHERE id = ${existing.id} AND state = 'released'`;
-            return { row: (yield* readReservation(existing.id))!, created: true } as const;
-          }
-          yield* sql`INSERT INTO fork_orch_reservations (
-              id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
-              client_request_id, environment_id, state, lease_until, role_slug, role_source,
-              route_json, review_subject, child_thread_id, created_at, updated_at
-            ) VALUES (
-              ${input.id}, ${input.rootThreadId}, ${input.parentThreadId}, ${input.kind},
-              ${input.requestKey}, ${input.requestNamespace ?? null}, ${input.clientRequestId ?? null},
-              ${input.environmentId ?? null}, 'reserved', ${input.leaseUntil ?? null},
-              ${input.roleSlug ?? null}, ${input.roleSource ?? null}, ${input.routeJson ?? null},
-              ${input.reviewSubject ?? null}, ${input.childThreadId ?? null}, ${at}, ${at}
-            )`;
-          return { row: (yield* readReservation(input.id))!, created: true } as const;
+          const write =
+            existing !== undefined
+              ? sql`UPDATE fork_orch_reservations SET state = 'reserved', release_reason = NULL,
+                  task_id = NULL, child_thread_id = ${input.childThreadId ?? null}, child_run_id = NULL,
+                  role_slug = ${input.roleSlug ?? null}, role_source = ${input.roleSource ?? null},
+                  route_json = ${input.routeJson ?? null}, exclusive_resource = ${resource},
+                  lease_until = ${input.leaseUntil ?? null}, created_at = ${at}, updated_at = ${at}
+                WHERE id = ${existing.id} AND state = 'released'`
+              : sql`INSERT INTO fork_orch_reservations (
+                  id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
+                  client_request_id, environment_id, state, lease_until, role_slug, role_source,
+                  route_json, review_subject, exclusive_resource, child_thread_id, created_at, updated_at
+                ) VALUES (
+                  ${input.id}, ${input.rootThreadId}, ${input.parentThreadId}, ${input.kind},
+                  ${input.requestKey}, ${input.requestNamespace ?? null}, ${input.clientRequestId ?? null},
+                  ${input.environmentId ?? null}, 'reserved', ${input.leaseUntil ?? null},
+                  ${input.roleSlug ?? null}, ${input.roleSource ?? null}, ${input.routeJson ?? null},
+                  ${input.reviewSubject ?? null}, ${resource}, ${input.childThreadId ?? null}, ${at}, ${at}
+                )`;
+          const raced = yield* write.pipe(
+            Effect.as(null),
+            Effect.catchIf(isLiveResourceViolation, (error) =>
+              heldBy().pipe(
+                Effect.filterOrFail(
+                  (racer): racer is ResourceHolder => racer !== null,
+                  () => error,
+                ),
+              ),
+            ),
+          );
+          if (raced !== null) return { resourceHeld: raced } as const;
+          return {
+            row: (yield* readReservation(existing?.id ?? input.id))!,
+            created: true,
+          } as const;
         }),
       ),
+    );
+
+  const resourceHolder: OrchStore["Service"]["resourceHolder"] = (
+    rootThreadId,
+    resource,
+    excludeReservationId,
+  ) =>
+    query(
+      "Could not read the resource holder.",
+      findResourceHolder(rootThreadId, resource, excludeReservationId ?? null),
     );
 
   const getReservation: OrchStore["Service"]["getReservation"] = (id) =>
@@ -2132,8 +2465,21 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       ),
     );
 
-  const activeCount: OrchStore["Service"]["activeCount"] = (rootThreadId) =>
-    query("Could not count active agents.", countActive(rootThreadId));
+  const pruneOrphanRoutes: OrchStore["Service"]["pruneOrphanRoutes"] = () =>
+    query(
+      "Could not prune request routes.",
+      sql<{
+        readonly origin_command_id: string;
+      }>`DELETE FROM fork_orch_request_routes
+        WHERE NOT EXISTS (SELECT 1 FROM fork_orch_reservations r WHERE r.id = active_reservation_id)
+        RETURNING origin_command_id`.pipe(Effect.map((rows) => rows.length)),
+    );
+
+  const activeCount: OrchStore["Service"]["activeCount"] = (rootThreadId, options) =>
+    query(
+      "Could not count active agents.",
+      countActive(rootThreadId, options?.treeCapped === true),
+    );
 
   const getRoute: OrchStore["Service"]["getRoute"] = (originCommandId) =>
     query(
@@ -2840,7 +3186,14 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     );
 
   const todos = makeTodoQueries({ sql, now, bump, query, toOutbox });
-  const plans = makePlanQueries({ sql, now, query });
+  const plans = makePlanQueries({
+    sql,
+    now,
+    query,
+    guard,
+    makeError: (message, cause) =>
+      new OrchStoreError({ message, ...(cause === undefined ? {} : { cause }) }),
+  });
   const abandonPendingPlanDecisionOutbox: OrchStore["Service"]["abandonPendingPlanDecisionOutbox"] =
     (planId, reason, decisionId) => plans.abandonDecisionOutbox(planId, reason, decisionId);
 
@@ -2853,6 +3206,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     getMeta,
     setMeta,
     metaWithPrefix,
+    metaMany,
     deleteMeta,
     transaction,
     withThreadLock,
@@ -2874,7 +3228,9 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     upsertMember,
     getMember,
     membersOfRoot,
-    liveMembersOfEnabledRoots,
+    membersOfEnabledRoots,
+    liveCandidateMembersOfEnabledRoots,
+    bubbleCandidateParents,
     membersByParent,
     memberByTask,
     memberByChildRun,
@@ -2882,6 +3238,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     softDeleteMember,
     setMemberIdentity,
     reserve,
+    resourceHolder,
     getReservation,
     reservationByKey,
     reservedRoleForChild,
@@ -2893,6 +3250,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     liveReservations,
     expireLeases,
     pruneReleased,
+    pruneOrphanRoutes,
     activeCount,
     getRoute,
     claimRoute,
@@ -2934,7 +3292,11 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
 export const layerFromSql = (options: StoreOptions = {}) => Layer.effect(OrchStore, make(options));
 
 export const layerFile = (filename: string, options: StoreOptions = {}) =>
-  layerFromSql(options).pipe(Layer.provide(NodeSqliteClient.layer({ filename })));
+  layerFromSql(options).pipe(
+    Layer.provide(
+      NodeSqliteClient.layer({ filename, spanAttributes: { "db.name": "orchestration" } }),
+    ),
+  );
 
 export const layerMemory = layerFile(":memory:");
 

@@ -1,27 +1,42 @@
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 
 import { linkOf } from "./context.ts";
 import { computeHolds } from "./holds.ts";
-import { member, Phase3World, seedTodos } from "./phase3.testkit.ts";
+import { endMember, member, Phase3World, seedTodos } from "./phase3.testkit.ts";
 import { resetLiveRolesForTests, setProviders } from "./roles/cache.ts";
 import { OrchStore, OrchStoreError, type MemberRow } from "./store.ts";
 import { fakeProvider, layerWithRoots } from "./testkit.ts";
 import { afterAgentWrite, logTodo, recheckKey, recheckSet, upsertTodo } from "./todos.ts";
 import {
+  noteTreeEvent,
+  readShellFacts,
+  resetTreeCacheForTests,
+  shellFactsCache,
+} from "./treeCache.ts";
+import {
   clearQuietFlags,
   evaluateQuiet,
   noteActivity,
   quietNoteText,
+  quietPass,
   recheckScan,
   refreshLiveWork,
-  resetWatchdogForTests,
+  resetWatchdogForTests as resetWatchdogState,
 } from "./watchdog.ts";
+
+// Tests mutate fake shells without events and treat this reset as a restart, which empties the tree cache too.
+const resetWatchdogForTests = () => {
+  resetWatchdogState();
+  resetTreeCacheForTests();
+};
 
 const ROOT = "thread:dog-root";
 const CHILD = "thread:dog-child";
@@ -40,6 +55,15 @@ const setup = (world: Phase3World, over: Partial<Parameters<typeof member>[3]> =
     return row;
   });
 
+// Reads fresh facts each call, since these tests mutate shells without events.
+const evaluate = (row: MemberRow, quietAfterMs: number, nowMs: number) =>
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    shellFactsCache.invalidate(row.threadId);
+    const facts = yield* readShellFacts(threads, row.threadId);
+    return yield* evaluateQuiet(row, facts, quietAfterMs, nowMs);
+  });
+
 const quietFlags = Effect.gen(function* () {
   const store = yield* OrchStore;
   return (yield* store.todos.openFlags([CHILD])).filter((flag) => flag.kind === "quiet");
@@ -51,9 +75,9 @@ it.effect(
     const world = new Phase3World().idle(ROOT).working(CHILD);
     return Effect.gen(function* () {
       const row = yield* setup(world);
-      expect(yield* evaluateQuiet(row, QUIET, T0 + QUIET - 1)).toBe(false);
-      expect(yield* evaluateQuiet(row, QUIET, T0 + QUIET + 60_000)).toBe(true);
-      expect(yield* evaluateQuiet(row, QUIET, T0 + QUIET + 120_000)).toBe(false);
+      expect(yield* evaluate(row, QUIET, T0 + QUIET - 1)).toBe(false);
+      expect(yield* evaluate(row, QUIET, T0 + QUIET + 60_000)).toBe(true);
+      expect(yield* evaluate(row, QUIET, T0 + QUIET + 120_000)).toBe(false);
       const [flag] = yield* quietFlags;
       expect(flag).toMatchObject({ episode: String(T0), detail: { minutes: 10 } });
       expect(flag!.notifiedAt).not.toBeNull();
@@ -72,12 +96,12 @@ it.effect("activity clears the flag and starts a new episode", () => {
   const world = new Phase3World().idle(ROOT).working(CHILD);
   return Effect.gen(function* () {
     const row = yield* setup(world);
-    yield* evaluateQuiet(row, QUIET, T0 + QUIET);
+    yield* evaluate(row, QUIET, T0 + QUIET);
     noteActivity(CHILD, T0 + QUIET + 1_000);
-    expect(yield* evaluateQuiet(row, QUIET, T0 + QUIET + 2_000)).toBe(false);
+    expect(yield* evaluate(row, QUIET, T0 + QUIET + 2_000)).toBe(false);
     yield* clearQuietFlags([CHILD]);
     expect(yield* quietFlags).toEqual([]);
-    expect(yield* evaluateQuiet(row, QUIET, T0 + 2 * QUIET + 1_000)).toBe(true);
+    expect(yield* evaluate(row, QUIET, T0 + 2 * QUIET + 1_000)).toBe(true);
     expect((yield* quietFlags)[0]?.episode).toBe(String(T0 + QUIET + 1_000));
     expect(world.sent).toHaveLength(2);
   }).pipe(provide(world));
@@ -90,7 +114,7 @@ it.effect(
     return Effect.gen(function* () {
       const row = yield* setup(world);
       const late = T0 + 60 * 60_000;
-      expect(yield* evaluateQuiet(row, QUIET, late)).toBe(false);
+      expect(yield* evaluate(row, QUIET, late)).toBe(false);
       const blockers: ReadonlyArray<() => void> = [
         () =>
           world.working(CHILD, {
@@ -131,7 +155,7 @@ it.effect(
       for (const block of blockers) {
         clean();
         block();
-        expect(yield* evaluateQuiet(row, QUIET, late)).toBe(false);
+        expect(yield* evaluate(row, QUIET, late)).toBe(false);
       }
       clean();
       world.working(CHILD, {
@@ -142,7 +166,7 @@ it.effect(
         { type: "command_execution", status: "failed" },
       ]);
       world.task(CHILD, { id: "task-done", childThreadId: "thread:dog-done", status: "completed" });
-      expect(yield* evaluateQuiet(row, QUIET, late)).toBe(true);
+      expect(yield* evaluate(row, QUIET, late)).toBe(true);
       expect(world.sent).toHaveLength(1);
     }).pipe(provide(world));
   },
@@ -161,7 +185,7 @@ it.effect(
           { kind: "monitor", taskId: "pull-request-watch:github.com/acme/app#1", awaited: true },
         ] as never,
       });
-      expect(yield* evaluateQuiet(row, QUIET, late)).toBe(true);
+      expect(yield* evaluate(row, QUIET, late)).toBe(true);
     }).pipe(provide(world));
   },
 );
@@ -184,7 +208,7 @@ it.effect(
             Effect.andThen(threads.getThreadRecords(...args)),
           )) as typeof threads.getThreadRecords,
       };
-      const fiber = yield* evaluateQuiet(row, QUIET, T0 + QUIET + 60_000).pipe(
+      const fiber = yield* evaluate(row, QUIET, T0 + QUIET + 60_000).pipe(
         Effect.provideService(ThreadManagementService.ThreadManagementService, paused),
         Effect.forkChild,
       );
@@ -208,13 +232,13 @@ it.effect("a failed note enqueue rolls the quiet flag back so the next pass retr
       ...store,
       enqueueOutbox: () => Effect.fail(new OrchStoreError({ message: "disk full" })),
     };
-    const failed = yield* evaluateQuiet(row, QUIET, T0 + QUIET).pipe(
+    const failed = yield* evaluate(row, QUIET, T0 + QUIET).pipe(
       Effect.provideService(OrchStore, broken),
       Effect.flip,
     );
     expect(failed).toMatchObject({ _tag: "OrchStoreError" });
     expect(yield* quietFlags).toEqual([]);
-    expect(yield* evaluateQuiet(row, QUIET, T0 + QUIET)).toBe(true);
+    expect(yield* evaluate(row, QUIET, T0 + QUIET)).toBe(true);
     expect((yield* quietFlags)[0]?.notifiedAt).not.toBeNull();
     expect(world.sent).toHaveLength(1);
   }).pipe(provide(world));
@@ -230,8 +254,8 @@ it.effect(
       const row = yield* setup(world);
       setProviders([fakeProvider({ instanceId: "agy", driver: "antigravity" as never })]);
       world.working(CHILD, { pendingBackgroundTasks: [] });
-      expect(yield* evaluateQuiet(row, QUIET, T0 + 29 * 60_000)).toBe(false);
-      expect(yield* evaluateQuiet(row, QUIET, T0 + 30 * 60_000)).toBe(true);
+      expect(yield* evaluate(row, QUIET, T0 + 29 * 60_000)).toBe(false);
+      expect(yield* evaluate(row, QUIET, T0 + 30 * 60_000)).toBe(true);
       expect((yield* quietFlags)[0]?.detail).toEqual({ minutes: 30, bgUnknown: true });
       expect(world.sent[0]?.text).toBe(
         `[Umcode watchdog] thread ${CHILD} has shown no activity for 30 min. Its provider does not report background commands, so a long build may still be running. Inspect with t3_thread_read before you stop it with task_cancel task-dog.`,
@@ -251,7 +275,7 @@ it.effect("a quiet script worker's note names the script stop and never task_can
       callName: "review",
       attempt: 1,
     });
-    expect(yield* evaluateQuiet(row, QUIET, T0 + QUIET)).toBe(true);
+    expect(yield* evaluate(row, QUIET, T0 + QUIET)).toBe(true);
     const text = world.sent[0]!.text;
     expect(text).toBe(
       `[Umcode watchdog] thread ${CHILD} (worker review (attempt 1) of script run-7) has shown no activity for 9 min and has no running background command, open question or child. Inspect with t3_thread_read; stop the script with t3_workflow_script action=stop runId=run-7 if it is stuck (this stops the whole script; there is no per-worker stop).`,
@@ -468,10 +492,10 @@ it.effect(
         providerInstanceId: "agy" as never,
         pendingBackgroundTasks: [heldTask] as never,
       });
-      expect(yield* evaluateQuiet(row, QUIET, late)).toBe(false);
+      expect(yield* evaluate(row, QUIET, late)).toBe(false);
       expect(yield* quietFlags).toEqual([]);
       world.working(CHILD, { providerInstanceId: "agy" as never, pendingBackgroundTasks: [] });
-      expect(yield* evaluateQuiet(row, QUIET, late)).toBe(true);
+      expect(yield* evaluate(row, QUIET, late)).toBe(true);
       expect((yield* quietFlags)[0]?.detail).toMatchObject({ bgUnknown: true });
       resetLiveRolesForTests();
     }).pipe(provide(world));
@@ -561,5 +585,126 @@ it.effect("an ACP snapshot whose item is gone as well reports the lost backgroun
     expect(yield* recheckMessages(store)).toEqual([
       `Recheck "Owned work": background work on its owner ${linkOf(CHILD)} did not survive the restart.`,
     ]);
+  }).pipe(provide(world));
+});
+
+it.effect("refreshLiveWork and recheckScan read shells through the cache until an event", () => {
+  const world = new Phase3World().idle(ROOT).working(CHILD, {
+    pendingBackgroundTasks: [{ kind: "command", taskId: "bg-build" }] as never,
+  });
+  const reads: Array<string> = [];
+  world.shellGate = (id) => Effect.sync(() => void reads.push(id));
+  return Effect.gen(function* () {
+    resetWatchdogForTests();
+    const store = yield* OrchStore;
+    yield* member(CHILD, ROOT, ROOT, { taskId: null });
+    yield* refreshLiveWork([ROOT, CHILD]);
+    expect(reads.toSorted()).toEqual([CHILD, ROOT].toSorted());
+
+    reads.length = 0;
+    yield* refreshLiveWork([ROOT, CHILD]);
+    expect(yield* recheckScan("boot-cached")).toBe(0);
+    expect(reads).toEqual([]);
+
+    world.working(CHILD, { pendingBackgroundTasks: [] });
+    noteTreeEvent({ type: "provider-thread.updated", threadId: CHILD, payload: {} } as never);
+    yield* refreshLiveWork([CHILD]);
+    expect(reads).toEqual([CHILD]);
+    expect(JSON.parse((yield* store.getMeta(`live_work:${CHILD}`))!)).toEqual({
+      run: true,
+      tasks: [],
+      prs: [],
+    });
+  }).pipe(provide(world));
+});
+
+const ENDED = "thread:dog-ended";
+
+const runUpdated = (threadId: string, atMs: number) =>
+  ({
+    type: "run.updated",
+    threadId,
+    occurredAt: DateTime.makeUnsafe(atMs),
+    payload: {},
+  }) as never;
+
+/** A live non-leaf CHILD and an ENDED member under ROOT, so the bloat check reads no shell. */
+const passSetup = (world: Phase3World, reads: Array<string>) =>
+  Effect.gen(function* () {
+    resetWatchdogForTests();
+    resetLiveRolesForTests();
+    const store = yield* OrchStore;
+    const mode = (yield* store.getMode(ROOT))!;
+    yield* store.putMode(
+      ROOT,
+      { enabled: true, unassignedCanDelegate: true, source: "owner" },
+      mode.revision,
+    );
+    world.shellGate = (id) => Effect.sync(() => void reads.push(id));
+    yield* member(CHILD, ROOT, ROOT, { taskId: "task-dog" });
+    yield* member(ENDED, ROOT, ROOT, { taskId: "task-ended" });
+    yield* endMember(ENDED);
+    noteActivity(CHILD, T0);
+    noteActivity(ENDED, T0);
+    yield* TestClock.setTime(T0 + QUIET + 60_000);
+  });
+
+it.effect("a quiet pass reads only live candidates and rereads nothing until an event", () => {
+  const world = new Phase3World().idle(ROOT).working(CHILD).idle(ENDED);
+  const reads: Array<string> = [];
+  return Effect.gen(function* () {
+    yield* passSetup(world, reads);
+    yield* quietPass();
+    // The facts batch reads CHILD and ROOT; delivering the note reads its parent ROOT once more.
+    expect(reads.toSorted()).toEqual([CHILD, ROOT, ROOT].toSorted());
+    expect(world.sent.map((note) => note.commandId)).toEqual([
+      `command:umcode-orch:quiet:${CHILD}:${T0}`,
+    ]);
+
+    reads.length = 0;
+    yield* quietPass();
+    yield* quietPass();
+    expect(reads).toEqual([]);
+
+    noteTreeEvent(runUpdated(CHILD, T0 + 1));
+    yield* quietPass();
+    expect(reads).toEqual([CHILD]);
+  }).pipe(provide(world));
+});
+
+it.effect("an ended member whose run is still alive stays in the quiet pass until it stops", () => {
+  const world = new Phase3World().idle(ROOT).idle(CHILD).working(ENDED);
+  const reads: Array<string> = [];
+  return Effect.gen(function* () {
+    yield* passSetup(world, reads);
+    yield* refreshLiveWork([ENDED]);
+    yield* quietPass();
+    expect(world.sent.map((note) => note.commandId)).toEqual([
+      `command:umcode-orch:quiet:${ENDED}:${T0}`,
+    ]);
+
+    world.idle(ENDED);
+    noteTreeEvent(runUpdated(ENDED, T0 + 1));
+    yield* quietPass();
+    reads.length = 0;
+    yield* quietPass();
+    noteTreeEvent(runUpdated(ENDED, T0 + 2));
+    yield* quietPass();
+    expect(reads).toEqual([]);
+  }).pipe(provide(world));
+});
+
+it.effect("an early return still records the member's last activity", () => {
+  const world = new Phase3World().idle(ROOT).idle(CHILD);
+  return Effect.gen(function* () {
+    resetWatchdogForTests();
+    const row = yield* member(CHILD, ROOT, ROOT, { taskId: "task-dog" });
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const idle = (yield* readShellFacts(threads, CHILD))!;
+    const late = T0 + QUIET + 60_000;
+    expect(yield* evaluateQuiet(row, { ...idle, updatedAtMs: T0 }, QUIET, late)).toBe(false);
+    const working = { ...idle, activeRunId: `run:${CHILD}`, updatedAtMs: late };
+    expect(yield* evaluateQuiet(row, working, QUIET, late)).toBe(true);
+    expect(world.sent[0]?.commandId).toBe(`command:umcode-orch:quiet:${CHILD}:${T0}`);
   }).pipe(provide(world));
 });

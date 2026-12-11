@@ -79,13 +79,21 @@ export const todosBadgeCount = (
   threadId: string,
 ) => todos.filter((todo) => todo.threadId === threadId && isOpenTodo(todo)).length + flags.length;
 
+const quietElapsedMs = (
+  flag: { readonly sinceAt?: number; readonly sinceMs?: number },
+  nowMs: number,
+) => (flag.sinceAt !== undefined ? Math.max(0, nowMs - flag.sinceAt) : flag.sinceMs);
+
 const quietMinutes = (sinceMs: number | undefined) =>
   sinceMs === undefined ? "" : ` ${Math.max(1, Math.round(sinceMs / 60_000))}m`;
 
-const quietLabel = (flag: { readonly sinceMs?: number; readonly bgUnknown?: true }) =>
-  `Quiet${quietMinutes(flag.sinceMs)}${flag.bgUnknown === true ? " · background unknown" : ""}`;
+const quietLabel = (
+  flag: { readonly sinceAt?: number; readonly sinceMs?: number; readonly bgUnknown?: true },
+  nowMs: number,
+) =>
+  `Quiet${quietMinutes(quietElapsedMs(flag, nowMs))}${flag.bgUnknown === true ? " · background unknown" : ""}`;
 
-type FlagText = Pick<TreeFlag, "kind" | "sinceMs" | "bgUnknown" | "tokens" | "items">;
+type FlagText = Pick<TreeFlag, "kind" | "sinceAt" | "sinceMs" | "bgUnknown" | "tokens" | "items">;
 
 const bloatLabel = (flag: FlagText) =>
   [
@@ -96,14 +104,14 @@ const bloatLabel = (flag: FlagText) =>
     .filter((part) => part !== null)
     .join(" · ");
 
-export const flagLabel = (flag: FlagText) =>
+export const flagLabelAt = (flag: FlagText, nowMs: number) =>
   flag.kind === "silent_exit"
     ? "Silent exit"
     : flag.kind === "needs_recheck"
       ? "Needs recheck"
       : flag.kind === "worker_bloat"
         ? bloatLabel(flag)
-        : quietLabel(flag);
+        : quietLabel(flag, nowMs);
 
 interface HoldSection {
   readonly id: "running" | "waiting";

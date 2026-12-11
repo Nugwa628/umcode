@@ -240,6 +240,49 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect("indexes only live auto-resume threads and keeps malformed payloads writable", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const insertThread = (threadId: string, payload: string, deletedAt: string | null = null) =>
+        sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+            created_at, updated_at, deleted_at, payload_json
+          ) VALUES (
+            ${threadId}, 'project', 'Title', 'codex', 'full-access', 'default',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ${deletedAt}, ${payload}
+          )
+        `;
+      const indexedThreads = sql<{ readonly thread_id: string }>`
+        SELECT thread_id FROM orchestration_v2_projection_threads
+          INDEXED BY orchestration_v2_projection_threads_limit_wake_idx
+        WHERE deleted_at IS NULL
+          AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.autoResume') END = 1
+        ORDER BY thread_id
+      `;
+      yield* runMigrations({ toMigrationInclusive: 127 });
+      yield* insertThread(
+        "thread:auto",
+        '{"limitRecovery":{"autoResume":true,"resetAt":"2030-01-01T00:00:00Z"}}',
+      );
+      yield* insertThread("thread:manual", '{"limitRecovery":{"autoResume":false}}');
+      yield* insertThread("thread:deleted", '{"limitRecovery":{"autoResume":true}}', "2026-02-01");
+      yield* insertThread("thread:malformed", "not json");
+
+      assert.deepStrictEqual(
+        yield* runMigrations(),
+        migrationManifest.filter(([id]) => id === 128),
+      );
+      assert.deepStrictEqual(yield* indexedThreads, [{ thread_id: "thread:auto" }]);
+      yield* insertThread("thread:malformed-after", "{");
+      yield* insertThread("thread:now", '{"limitRecovery":{"autoResume":true,"resetAt":"now"}}');
+      assert.deepStrictEqual(yield* indexedThreads, [
+        { thread_id: "thread:auto" },
+        { thread_id: "thread:now" },
+      ]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("still starts after a newer build recorded a later V2 migration", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

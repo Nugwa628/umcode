@@ -256,6 +256,17 @@ export function hasDismissedResumeCompaction(
   });
 }
 
+/** The epoch ms at which the prompt cache has expired and a resume should offer compaction. */
+export function resumeCompactionOfferAtMs(input: {
+  readonly updatedAt: string | null | undefined;
+  readonly promptCacheTtlMs?: number | undefined;
+}): number | null {
+  const updatedAt = Date.parse(input.updatedAt ?? "");
+  return Number.isFinite(updatedAt)
+    ? updatedAt + (input.promptCacheTtlMs ?? CLAUDE_RESUME_COMPACTION_FALLBACK_MS)
+    : null;
+}
+
 export function shouldOfferResumeCompaction(input: {
   readonly provider: string | null | undefined;
   readonly usedTokens: number | null | undefined;
@@ -270,13 +281,9 @@ export function shouldOfferResumeCompaction(input: {
     return false;
   }
 
-  const updatedAt = Date.parse(input.updatedAt ?? "");
+  const offerAt = resumeCompactionOfferAtMs(input);
   const now = Date.parse(input.now);
-  return (
-    Number.isFinite(updatedAt) &&
-    Number.isFinite(now) &&
-    now - updatedAt >= (input.promptCacheTtlMs ?? CLAUDE_RESUME_COMPACTION_FALLBACK_MS)
-  );
+  return offerAt !== null && Number.isFinite(now) && now >= offerAt;
 }
 
 /**

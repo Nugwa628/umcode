@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -16,6 +17,10 @@ import {
   WorkflowRunNotFoundError,
   Workflows,
 } from "../../workflows/Workflows.ts";
+import {
+  CommandReceiptStoreReadError,
+  CommandReceiptStoreV2,
+} from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { reconcileSteersOnBoot } from "../workflows/steer.ts";
 import {
@@ -32,11 +37,13 @@ import {
   bootScan,
   cascadeTuning,
   drainPendingCascades,
+  flushFallbackUpserts,
   flushTreePings,
   follow,
   grandfather,
   handleStoredEvent,
   pumpCascades,
+  runCascade,
   recordCascadeIntent,
   refreshCache,
   resolveMembership,
@@ -63,6 +70,7 @@ import {
   resetTreeCacheForTests,
   shellFactsCache,
   treeCacheRetainedForTests,
+  type NodeShellFacts,
 } from "./treeCache.ts";
 
 const rootMode = {
@@ -832,12 +840,13 @@ it.effect("pings the tree for every card change", () => {
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });
 
-it.effect("does not ping on assistant streaming or non-user messages", () => {
+it.effect("does not ping on assistant streaming, token ticks or non-user messages", () => {
   const world = new FakeWorld();
   world.add("root");
   return Effect.gen(function* () {
     yield* handleStoredEvent(created("c1", "root"));
     const feed = yield* collectBus(1);
+    expect(yield* handleStoredEvent(stored(19, "provider-turn.updated", "c1"))).toBe(false);
     yield* handleStoredEvent(
       stored(20, "message.updated", "c1", { role: "assistant", createdBy: "agent" }),
     );
@@ -854,14 +863,24 @@ it.effect("does not ping on assistant streaming or non-user messages", () => {
 it.effect("drops cached card facts and native progress on stored events", () => {
   const world = new FakeWorld();
   world.add("root");
-  const sampleFacts = {
+  const sampleFacts: NodeShellFacts = {
     title: "Worker",
     providerInstanceId: "p1",
+    modelInstanceId: "p1",
     model: "m1",
     status: "idle",
     activityRunStatus: null,
+    activityRunStartedAtMs: null,
+    activeRunId: null,
+    updatedAtMs: 0,
+    blockedOnThreadWait: false,
+    deleted: false,
     pendingRequestKind: null,
+    pendingRequest: null,
     activeBackground: 0,
+    activeSubagents: 0,
+    backgroundTasks: [],
+    watchedPullRequests: [],
   };
   const sampleProgress = { done: 1, total: 3 };
   return Effect.gen(function* () {
@@ -2291,3 +2310,1483 @@ it.effect("reads persisted roles when the cache loads, before any background ref
     expect(effectiveCanDelegate("boss")).toBe(false);
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });
+
+it.effect(
+  "preserves a resumed child's newer task_id and ended_at across resolveMembership, fallback flushes, and replayed thread.created",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "c1", "task-1", { forkedFromNode: "task-1" });
+    return withProjection(
+      [
+        { id: "root", payload: { lineage: { parentThreadId: null, relationshipToParent: null } } },
+        { id: "c1", payload: sub("root", "task-1") },
+      ],
+      () =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* handleStoredEvent({
+            sequence: 1,
+            commandId: null,
+            event: {
+              type: "thread.created",
+              occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+              payload: { id: "c1", ...sub("root", "task-1") },
+            },
+          } as never);
+          expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-1", endedAt: null });
+
+          world.threads.get("root")!.tasks[0]!.status = "completed";
+          yield* handleStoredEvent(
+            stored(2, "subagent.updated", "root", {
+              id: "task-1",
+              threadId: "root",
+              childThreadId: "c1",
+              origin: "app_owned",
+              status: "completed",
+            }),
+          );
+          expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+
+          world.threads
+            .get("root")!
+            .tasks.push({ id: "task-2", childThreadId: "c1", status: "running" });
+          yield* handleStoredEvent(
+            stored(3, "subagent.updated", "root", {
+              id: "task-2",
+              threadId: "root",
+              childThreadId: "c1",
+              origin: "app_owned",
+              status: "running",
+            }),
+          );
+          expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-2", endedAt: null });
+
+          yield* resolveMembership("c1");
+          resetForTests();
+          putRoot("root", rootMode);
+          expect(membershipOf("c1")).toMatchObject({ rootThreadId: "root", depth: 1 });
+          yield* flushFallbackUpserts();
+          yield* handleStoredEvent({
+            sequence: 4,
+            commandId: null,
+            event: {
+              type: "thread.created",
+              occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+              payload: { id: "c1", ...sub("root", "task-1") },
+            },
+          } as never);
+          expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-2", endedAt: null });
+
+          world.threads.get("root")!.tasks[1]!.status = "completed";
+          yield* handleStoredEvent(
+            stored(5, "subagent.updated", "root", {
+              id: "task-2",
+              threadId: "root",
+              childThreadId: "c1",
+              origin: "app_owned",
+              status: "completed",
+            }),
+          );
+          const completedEndedAt = (yield* store.getMember("c1"))?.endedAt;
+          expect(completedEndedAt).not.toBeNull();
+
+          yield* resolveMembership("c1");
+          resetForTests();
+          putRoot("root", rootMode);
+          expect(membershipOf("c1")).toMatchObject({ rootThreadId: "root", depth: 1 });
+          yield* flushFallbackUpserts();
+          expect(yield* store.getMember("c1")).toMatchObject({
+            taskId: "task-2",
+            endedAt: completedEndedAt,
+          });
+        }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer))),
+    );
+  },
+);
+
+it.effect(
+  "bootScan self-heals clobbered task_ids from latest subagent and preserves newer task_id when subagent records are missing",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "c-run", "task-run-1", { forkedFromNode: "task-run-1" });
+    world.threads.get("root")!.tasks[0]!.status = "completed";
+    world.threads
+      .get("root")!
+      .tasks.push({ id: "task-run-2", childThreadId: "c-run", status: "running" });
+
+    world.child("root", "c-done", "task-done-1", { forkedFromNode: "task-done-1" });
+    world.threads.get("root")!.tasks.find((t) => t.id === "task-done-1")!.status = "completed";
+    world.threads
+      .get("root")!
+      .tasks.push({ id: "task-done-2", childThreadId: "c-done", status: "completed" });
+
+    world.add("c-missing", { parent: "root", forkedFromNode: "task-missing-1" });
+
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "c-run",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-run-1",
+        source: "delegate",
+      });
+      yield* store.upsertMember({
+        threadId: "c-done",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-done-1",
+        source: "delegate",
+      });
+      yield* store.upsertMember({
+        threadId: "c-missing",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-missing-2",
+        source: "follower",
+      });
+      yield* store.markEnded("c-missing", "2026-01-02T00:00:00.000Z");
+
+      yield* bootScan("boot");
+
+      expect(yield* store.getMember("c-run")).toMatchObject({
+        taskId: "task-run-2",
+        endedAt: null,
+      });
+      const doneMember = yield* store.getMember("c-done");
+      expect(doneMember?.taskId).toBe("task-done-2");
+      expect(doneMember?.endedAt).not.toBeNull();
+      expect(yield* store.getMember("c-missing")).toMatchObject({
+        taskId: "task-missing-2",
+        endedAt: "2026-01-02T00:00:00.000Z",
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);
+
+it.effect(
+  "scanRoot does not clobber a newer task recorded concurrently after subagent snapshot",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "c1", "task-1", { forkedFromNode: "task-1" });
+    world.threads.get("root")!.tasks[0]!.status = "completed";
+    world.threads.get("root")!.tasks[0]!.startedAt = "2026-01-01T00:00:00.000Z";
+    let interleaved = false;
+    const baseLayer = world.layer;
+    const racingLayer = Layer.effect(
+      ThreadManagementService.ThreadManagementService,
+      Effect.gen(function* () {
+        const base = yield* ThreadManagementService.ThreadManagementService;
+        const store = yield* OrchStore;
+        return {
+          ...base,
+          getThreadShell: (id) =>
+            Effect.gen(function* () {
+              if (id === "c1" && !interleaved) {
+                interleaved = true;
+                world.threads.get("root")!.tasks.push({
+                  id: "task-2",
+                  childThreadId: "c1",
+                  status: "running",
+                  startedAt: "2026-01-01T00:01:00.000Z",
+                });
+                yield* store
+                  .upsertMember({
+                    threadId: "c1",
+                    rootThreadId: "root",
+                    parentThreadId: "root",
+                    depth: 1,
+                    kind: "subagent",
+                    taskId: "task-2",
+                    source: "follower",
+                  })
+                  .pipe(Effect.orDie);
+              }
+              return yield* base.getThreadShell(id);
+            }),
+        };
+      }),
+    );
+    const fullLayer = racingLayer.pipe(
+      Layer.provideMerge(Layer.mergeAll(layerWithRoots(["root"]), baseLayer)),
+    );
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "c1",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-1",
+        source: "delegate",
+      });
+      yield* bootScan("boot");
+      expect(interleaved).toBe(true);
+      expect(yield* store.getMember("c1")).toMatchObject({
+        taskId: "task-2",
+        endedAt: null,
+      });
+    }).pipe(Effect.provide(fullLayer));
+  },
+);
+
+it.effect(
+  "scanRoot CAS upsert does not overwrite a newer task committed between getMember and upsertMember",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "c1", "task-1", { forkedFromNode: "task-1" });
+    world.threads.get("root")!.tasks[0]!.status = "completed";
+    world.threads.get("root")!.tasks[0]!.startedAt = "2026-01-01T00:00:00.000Z";
+    world.threads.get("root")!.tasks.push({
+      id: "task-2",
+      childThreadId: "c1",
+      status: "completed",
+      startedAt: "2026-01-01T00:01:00.000Z",
+    });
+    let raced = false;
+    const baseStoreLayer = layerWithRoots(["root"]);
+    const racingStoreLayer = Layer.effect(
+      OrchStore,
+      Effect.gen(function* () {
+        const base = yield* OrchStore;
+        return {
+          ...base,
+          upsertMember: (input) =>
+            Effect.gen(function* () {
+              if (
+                input.threadId === "c1" &&
+                input.source === "boot" &&
+                input.taskId === "task-2" &&
+                !raced
+              ) {
+                raced = true;
+                yield* base.upsertMember({
+                  threadId: "c1",
+                  rootThreadId: "root",
+                  parentThreadId: "root",
+                  depth: 1,
+                  kind: "subagent",
+                  taskId: "task-3",
+                  source: "follower",
+                });
+                yield* base.markEnded("c1", "2026-01-01T00:03:00.000Z", {
+                  expectedTaskId: "task-3",
+                });
+              }
+              return yield* base.upsertMember(input);
+            }),
+        };
+      }),
+    );
+    const fullLayer = Layer.mergeAll(
+      racingStoreLayer.pipe(Layer.provide(baseStoreLayer)),
+      world.layer,
+    );
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "c1",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-1",
+        source: "delegate",
+      });
+      yield* store.markEnded("c1", "2026-01-01T00:00:30.000Z");
+      yield* bootScan("boot");
+      expect(raced).toBe(true);
+      expect(yield* store.getMember("c1")).toMatchObject({
+        taskId: "task-3",
+        endedAt: "2026-01-01T00:03:00.000Z",
+      });
+    }).pipe(Effect.provide(fullLayer));
+  },
+);
+
+it.effect("resolveMembership fast-path keeps membershipCache depth in sync with store", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "c1", "task-1", { forkedFromNode: "task-1" });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "c1",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 2,
+      kind: "subagent",
+      taskId: "task-1",
+      source: "delegate",
+    });
+    resetForTests();
+    putRoot("root", rootMode);
+    const resolved = yield* resolveMembership("c1");
+    expect(resolved?.depth).toBe(2);
+    expect(membershipOf("c1")?.depth).toBe(2);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+const roundEvent = (sequence: number, id: string, status: string) =>
+  stored(sequence, "subagent.updated", "root", {
+    id,
+    threadId: "root",
+    childThreadId: "lead",
+    origin: "app_owned",
+    status,
+  });
+
+const roundsWorld = (rounds: ReadonlyArray<readonly [string, string]>) => {
+  const world = new FakeWorld();
+  world.add("root");
+  const firstId = rounds[0]![0];
+  world.child("root", "lead", firstId, { forkedFromNode: firstId });
+  const tasks = world.threads.get("root")!.tasks;
+  tasks[0]!.status = rounds[0]![1];
+  for (const [id, status] of rounds.slice(1)) {
+    tasks.push({ id, childThreadId: "lead", status });
+  }
+  return world;
+};
+
+const memberOnTask = (store: OrchStore["Service"], taskId: string) =>
+  store.upsertMember({
+    threadId: "lead",
+    rootThreadId: "root",
+    parentThreadId: "root",
+    depth: 1,
+    kind: "subagent",
+    taskId,
+    source: "follower",
+  });
+
+it.effect("bootScan advances a zombie member row past newer completed rounds and ends it", () => {
+  const world = roundsWorld([
+    ["zombie", "completed"],
+    ["t2", "completed"],
+    ["t3", "completed"],
+  ]);
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* memberOnTask(store, "zombie");
+    yield* bootScan("boot");
+    const member = yield* store.getMember("lead");
+    expect(member?.taskId).toBe("t3");
+    expect(member?.endedAt).not.toBeNull();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect.each(["interrupted", "completed", "cancelled"] as const)(
+  "a zombie task settling as %s after bootScan hands the child to the newer completed round",
+  (status) => {
+    const world = roundsWorld([
+      ["zombie", "running"],
+      ["t3", "completed"],
+    ]);
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* memberOnTask(store, "zombie");
+      yield* askedBy(store, "q-quiet", "lead", "root", false);
+      yield* admitScript(yield* WorkflowsJobStore, "run-lead", "full-access");
+      yield* bootScan("boot");
+      expect(yield* store.getMember("lead")).toMatchObject({ taskId: "zombie", endedAt: null });
+
+      world.threads.get("root")!.tasks[0]!.status = status;
+      const feed = yield* collectBus(3);
+      yield* handleStoredEvent(roundEvent(10, "zombie", status));
+      expect([...(yield* Fiber.join(feed))]).toContainEqual({
+        type: "members",
+        rootThreadId: "root",
+        threadIds: ["lead"],
+      });
+      const member = yield* store.getMember("lead");
+      expect(member?.taskId).toBe("t3");
+      expect(member?.endedAt).not.toBeNull();
+      expect(yield* store.questions.get("q-quiet")).toMatchObject({
+        status: "cancelled",
+        closeReason: "asker settled",
+      });
+      expect(stopped).toEqual([]);
+      expect(yield* cascadeRows).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+it.effect.each(["completed", "cancelled"] as const)(
+  "a round settling as %s hands the child to a still-running sibling without ending it",
+  (status) => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "running"],
+    ]);
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* memberOnTask(store, "t1");
+      yield* askedBy(store, "q-quiet", "lead", "root", false);
+      yield* admitScript(yield* WorkflowsJobStore, "run-lead", "full-access");
+
+      world.threads.get("root")!.tasks[0]!.status = status;
+      yield* handleStoredEvent(roundEvent(10, "t1", status));
+      expect(yield* store.getMember("lead")).toMatchObject({ taskId: "t2", endedAt: null });
+      expect(yield* store.questions.get("q-quiet")).toMatchObject({ status: "open" });
+      expect(stopped).toEqual([]);
+      expect(yield* cascadeRows).toEqual([]);
+
+      world.threads.get("root")!.tasks[1]!.status = "completed";
+      yield* handleStoredEvent(roundEvent(11, "t2", "completed"));
+      expect(yield* store.getMember("lead")).toMatchObject({ taskId: "t2" });
+      expect((yield* store.getMember("lead"))?.endedAt).not.toBeNull();
+      expect(yield* store.questions.get("q-quiet")).toMatchObject({ status: "cancelled" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+it.effect("bootScan keeps a running task whose completion delivery was disposed live", () => {
+  const world = roundsWorld([["zombie", "running"]]);
+  world.threads.get("root")!.tasks[0]!.disposed = true;
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* memberOnTask(store, "zombie");
+    yield* bootScan("boot");
+    expect(yield* store.getMember("lead")).toMatchObject({ taskId: "zombie", endedAt: null });
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect(
+  "terminal handoff and bootScan record the winning sibling's completedAt instead of event time",
+  () => {
+    const world = roundsWorld([
+      ["zombie", "running"],
+      ["t3", "interrupted"],
+    ]);
+    world.threads.get("root")!.tasks[1]!.completedAt = "2026-01-01T00:05:00.000Z";
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* memberOnTask(store, "zombie");
+      world.threads.get("root")!.tasks[0]!.status = "completed";
+      yield* handleStoredEvent({
+        sequence: 10,
+        commandId: null,
+        event: {
+          type: "subagent.updated",
+          threadId: "root",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:07:00.000Z"),
+          payload: {
+            id: "zombie",
+            threadId: "root",
+            childThreadId: "lead",
+            origin: "app_owned",
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-01-01T00:07:00.000Z"),
+          },
+        },
+      } as never);
+      expect(yield* store.getMember("lead")).toMatchObject({
+        taskId: "t3",
+        endedAt: "2026-01-01T00:05:00.000Z",
+      });
+
+      // Boot-order A (bootScan advancing from zombie to t3) also records t3's completedAt.
+      yield* memberOnTask(store, "zombie");
+      yield* bootScan("boot");
+      expect(yield* store.getMember("lead")).toMatchObject({
+        taskId: "t3",
+        endedAt: "2026-01-01T00:05:00.000Z",
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);
+
+it.effect(
+  "a newer winning terminal event advances task_id from an older terminal task and updates endedAt",
+  () => {
+    const world = roundsWorld([
+      ["t1", "completed"],
+      ["t2", "interrupted"],
+    ]);
+    const tasks = world.threads.get("root")!.tasks;
+    tasks[0]!.completedAt = "2026-01-01T00:01:00.000Z";
+    tasks[1]!.completedAt = "2026-01-01T00:03:00.000Z";
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* memberOnTask(store, "t1");
+      yield* store.markEnded("lead", "2026-01-01T00:01:00.000Z", { expectedTaskId: "t1" });
+      const feed = yield* collectBus(3);
+      yield* handleStoredEvent({
+        sequence: 10,
+        commandId: null,
+        event: {
+          type: "subagent.updated",
+          threadId: "root",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:04:00.000Z"),
+          payload: {
+            id: "t2",
+            threadId: "root",
+            childThreadId: "lead",
+            origin: "app_owned",
+            status: "interrupted",
+            completedAt: DateTime.makeUnsafe("2026-01-01T00:03:00.000Z"),
+          },
+        },
+      } as never);
+      expect([...(yield* Fiber.join(feed))]).toContainEqual({
+        type: "members",
+        rootThreadId: "root",
+        threadIds: ["lead"],
+      });
+      expect(yield* store.getMember("lead")).toMatchObject({
+        taskId: "t2",
+        endedAt: "2026-01-01T00:03:00.000Z",
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);
+
+it.effect(
+  "terminal handoff to a cancelled sibling runs its Stop cascade and closes blocking questions",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "running"],
+    ]);
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* memberOnTask(store, "t1");
+      yield* askedBy(store, "q-block", "lead", "root", true);
+      yield* admitScript(yield* WorkflowsJobStore, "run-lead", "full-access");
+
+      // t2 cancels while t1 is still live, so its own event is superseded and skipped.
+      world.threads.get("root")!.tasks[1]!.status = "cancelled";
+      world.threads.get("root")!.tasks[1]!.completedAt = "2026-01-01T00:05:00.000Z";
+      yield* handleStoredEvent(roundEvent(10, "t2", "cancelled"));
+      expect(stopped).toEqual([]);
+      expect(yield* store.questions.get("q-block")).toMatchObject({ status: "open" });
+
+      // When t1 later settles and hands off to cancelled t2, t2's cascade and question cancel run.
+      world.threads.get("root")!.tasks[0]!.status = "completed";
+      yield* handleStoredEvent(roundEvent(11, "t1", "completed"));
+      expect(yield* store.getMember("lead")).toMatchObject({
+        taskId: "t2",
+        endedAt: "2026-01-01T00:05:00.000Z",
+      });
+      expect(stopped).toEqual(["run-lead"]);
+      expect(yield* store.questions.get("q-block")).toMatchObject({
+        status: "cancelled",
+        closeReason: "asker cancelled",
+      });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+it.effect("terminal handoff to a failed sibling enqueues its deduplicated failover note", () => {
+  const world = roundsWorld([
+    ["t1", "running"],
+    ["t2", "running"],
+  ]);
+  world.records.set("lead", {
+    turnItems: [
+      {
+        type: "error",
+        failure: {
+          class: "usage_limit",
+          message: "5-hour limit reached",
+          code: null,
+          retryable: false,
+        },
+      },
+    ],
+    providerTurns: [],
+  });
+  const routeJson = JSON.stringify({
+    roleSlug: "reviewer",
+    via: "reviewer",
+    entryIndex: 0,
+    target: { providerInstanceId: "claudeAgent", model: "claude-opus", effort: null },
+    skipped: [],
+  });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "lead",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "t1",
+      roleSlug: "reviewer",
+      roleSource: "orch_delegate",
+      routeJson,
+      source: "delegate",
+    });
+
+    // t2 fails while t1 is still live, so its failover note is skipped on t2's own event.
+    world.threads.get("root")!.tasks[1]!.status = "failed";
+    world.threads.get("root")!.tasks[1]!.completedAt = "2026-01-01T00:05:00.000Z";
+    yield* handleStoredEvent(roundEvent(10, "t2", "failed"));
+    expect(yield* store.pendingOutbox("2026-01-01T00:10:00.000Z", 10)).toHaveLength(0);
+
+    // When t1 settles and hands off to failed t2, the failover note is enqueued once for t2.
+    world.threads.get("root")!.tasks[0]!.status = "completed";
+    yield* handleStoredEvent(roundEvent(11, "t1", "completed"));
+    const notes = yield* store.pendingOutbox("2026-01-01T00:10:00.000Z", 10);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({
+      threadId: "root",
+      kind: "failover",
+      dedupeKey: "failover:lead:t2",
+    });
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect(
+  "a delayed fallback Stop handoff stops only work from before the winning sibling was cancelled",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "running"],
+    ]);
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      // Work opened before t2 was cancelled at 00:05.
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      // t2 cancels at 00:05 while t1 is still live.
+      world.threads.get("root")!.tasks[1]!.status = "cancelled";
+      world.threads.get("root")!.tasks[1]!.completedAt = "2026-01-01T00:05:00.000Z";
+      yield* handleStoredEvent(roundEvent(10, "t2", "cancelled"));
+
+      // Child resumes at 00:06 and opens a new script and blocking question.
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:06:00.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      // Zombie t1 settles at 00:07 and hands off to cancelled t2.
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:07:00.000Z"));
+      world.threads.get("root")!.tasks[0]!.status = "completed";
+      yield* handleStoredEvent(roundEvent(11, "t1", "completed"));
+
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({
+        status: "cancelled",
+        closeReason: "asker cancelled",
+      });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+
+      // Processing t2's own terminal event afterwards must preserve the same cutoff.
+      yield* handleStoredEvent(roundEvent(12, "t2", "cancelled"));
+      expect(stopped).not.toContain("run-new");
+      expect([...new Set(stopped)]).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "a delayed bound Stop handoff uses the existing Stop snapshot without sweeping resumed work",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "cancelled"],
+    ]);
+    world.threads.get("root")!.tasks[1]!.completedAt = "2026-01-01T00:05:00.000Z";
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      // A fork Stop already journaled a bound snapshot naming only run-old and q-old.
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        bound: true,
+        state: "prepared",
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [
+            {
+              _tag: "Script",
+              runId: "run-old",
+              modes: { runtimeMode: "full-access", interactionMode: "default" },
+            },
+          ],
+          questionIds: ["q-old"],
+        },
+      });
+
+      // Resumed work opened afterwards (even before t2's fallback timestamp) must not be swept.
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:30.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:07:00.000Z"));
+      world.threads.get("root")!.tasks[0]!.status = "completed";
+      yield* handleStoredEvent(roundEvent(11, "t1", "completed"));
+
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({
+        status: "cancelled",
+        closeReason: "task cancelled",
+      });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+
+      // Processing t2's own terminal event afterwards must still honor the settled bound snapshot.
+      yield* handleStoredEvent(roundEvent(12, "t2", "cancelled"));
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "existing unbound Stop journals preserve the winning cutoff on handoff and boot recovery",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "cancelled"],
+    ]);
+    world.threads.get("root")!.tasks[1]!.completedAt = "2026-01-01T00:05:00.000Z";
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      // An unbound prepared Stop journal (e.g. from forkCancelTask) with no cutoff persisted yet.
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        sweepPending: true,
+        state: "prepared",
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [],
+        },
+      });
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:06:00.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      // Boot recovery (drainPendingCascades) derives cutoffAt from t2.completedAt.
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "cancelled" });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+
+      // Same unbound journal activated through follower handoff persists cutoffAt and preserves resumed work.
+      stopped.length = 0;
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        sweepPending: true,
+        state: "prepared",
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [],
+        },
+      });
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:07:00.000Z"));
+      world.threads.get("root")!.tasks[0]!.status = "completed";
+      yield* handleStoredEvent(roundEvent(11, "t1", "completed"));
+      expect(stopped).not.toContain("run-new");
+      expect([...new Set(stopped)]).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "bootScan applies a winning cancelled round's terminal effects even when the zombie event replays later as superseded",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "running"],
+    ]);
+    const tasks = world.threads.get("root")!.tasks;
+    tasks[0]!.startedAt = DateTime.makeUnsafe("2026-01-01T00:01:00.000Z");
+    tasks[1]!.startedAt = DateTime.makeUnsafe("2026-01-01T00:02:00.000Z");
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      // t2 cancels at 00:05 while zombie t1 is still live, so t2's own event is superseded.
+      tasks[1]!.status = "cancelled";
+      tasks[1]!.completedAt = "2026-01-01T00:05:00.000Z";
+      yield* handleStoredEvent({
+        sequence: 10,
+        commandId: null,
+        event: {
+          type: "subagent.updated",
+          threadId: "root",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:05:00.000Z"),
+          payload: {
+            id: "t2",
+            threadId: "root",
+            childThreadId: "lead",
+            origin: "app_owned",
+            status: "cancelled",
+            startedAt: DateTime.makeUnsafe("2026-01-01T00:02:00.000Z"),
+            completedAt: DateTime.makeUnsafe("2026-01-01T00:05:00.000Z"),
+          },
+        },
+      } as never);
+      expect(stopped).toEqual([]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "open" });
+
+      // Child resumes at 00:06 with new work.
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:06:00.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      // Recovery settles zombie t1 in projection before bootScan runs.
+      tasks[0]!.status = "completed";
+      tasks[0]!.completedAt = "2026-01-01T00:07:00.000Z";
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:07:00.000Z"));
+      yield* bootScan("boot");
+
+      expect(yield* store.getMember("lead")).toMatchObject({
+        taskId: "t2",
+        endedAt: "2026-01-01T00:05:00.000Z",
+      });
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({
+        status: "cancelled",
+        closeReason: "asker cancelled",
+      });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+
+      // Replaying t1's settlement event afterward is superseded by t2 (00:02 > 00:01) and leaves resumed work intact.
+      yield* handleStoredEvent({
+        sequence: 11,
+        commandId: null,
+        event: {
+          type: "subagent.updated",
+          threadId: "root",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:07:00.000Z"),
+          payload: {
+            id: "t1",
+            threadId: "root",
+            childThreadId: "lead",
+            origin: "app_owned",
+            status: "completed",
+            startedAt: DateTime.makeUnsafe("2026-01-01T00:01:00.000Z"),
+            completedAt: DateTime.makeUnsafe("2026-01-01T00:07:00.000Z"),
+          },
+        },
+      } as never);
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "unbound Stop recovery defers without cancelling resumed work when reading the cutoff fails transiently",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "cancelled"],
+    ]);
+    world.threads.get("root")!.tasks[1]!.completedAt = "2026-01-01T00:05:00.000Z";
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        sweepPending: true,
+        state: "prepared",
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [],
+        },
+      });
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:06:00.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      // Transient owner projection failure must keep the journal pending instead of rescanning unbounded.
+      world.failing.add("getThreadRecords:root");
+      expect(yield* drainPendingCascades()).toBe(1);
+      expect(stopped).toEqual([]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "open" });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+
+      // Once the projection read recovers, the cutoff is established and only pre-Stop work is cancelled.
+      world.failing.delete("getThreadRecords:root");
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "cancelled" });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "unbound Stop recovery derives cutoff from cancelledRunId task updatedAt when completedAt is still null",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "running"],
+    ]);
+    const t2 = world.threads.get("root")!.tasks[1]!;
+    t2.cancelledRunId = "run-child-2";
+    t2.completedAt = null;
+    t2.updatedAt = "2026-01-01T00:05:00.000Z";
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        sweepPending: true,
+        state: "prepared",
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [],
+        },
+      });
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:06:00.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "cancelled" });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "unbound Stop recovery persists its cutoff so a retry after later task settlement cannot widen it",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "running"],
+    ]);
+    const t2 = world.threads.get("root")!.tasks[1]!;
+    t2.cancelledRunId = "run-child-2";
+    t2.completedAt = null;
+    t2.updatedAt = "2026-01-01T00:05:00.000Z";
+    const stopped: Array<string> = [];
+    let failFirstCancel = true;
+    const flakyWorkflows = Layer.mock(Workflows)({
+      cancel: (runId) => {
+        if (failFirstCancel && runId === "run-old") {
+          failFirstCancel = false;
+          return Effect.fail(new WorkflowInputError({ problem: "transient cancel failure" }));
+        }
+        stopped.push(runId);
+        return Effect.void;
+      },
+    });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        sweepPending: true,
+        state: "prepared",
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [],
+        },
+      });
+
+      // Child resumes at 00:06 with new work.
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:06:00.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      // First recovery pass fails on run-old, but persists cutoffAt = 00:05 before failing.
+      expect(yield* drainPendingCascades()).toBe(1);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "cancelled" });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+
+      // Task t2 settles later at 00:07; follower and retry must still honor the persisted 00:05 cutoff.
+      t2.status = "cancelled";
+      t2.completedAt = "2026-01-01T00:07:00.000Z";
+      world.threads.get("root")!.tasks[0]!.status = "completed";
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:07:00.000Z"));
+      yield* handleStoredEvent(roundEvent(11, "t1", "completed"));
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, flakyWorkflows),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "follower fails and retries instead of widening cutoff when reading the Stop receipt fails transiently",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "cancelled"],
+    ]);
+    world.threads.get("root")!.tasks[1]!.completedAt = "2026-01-01T00:07:00.000Z";
+    const stopped: Array<string> = [];
+    let failReceipt = true;
+    const receiptsLayer = Layer.mock(CommandReceiptStoreV2)({
+      getByCommandId: (commandId) =>
+        failReceipt
+          ? Effect.fail(
+              new CommandReceiptStoreReadError({
+                commandId,
+                cause: "transient receipt error",
+              }),
+            )
+          : Effect.succeed(
+              commandId === "cmd-stop-t2"
+                ? Option.some({
+                    commandId,
+                    aggregateKind: "thread",
+                    threadId: "lead",
+                    commandType: "thread.stop",
+                    status: "accepted",
+                    acceptedAt: DateTime.makeUnsafe("2026-01-01T00:05:00.000Z"),
+                  } as never)
+                : Option.none(),
+            ),
+    });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        sweepPending: true,
+        state: "prepared",
+        stopCommandId: "cmd-stop-t2",
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [],
+        },
+      });
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:06:00.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      // Transient receipt failure aborts the event without closing q-new or widening cutoffAt to 00:07.
+      world.threads.get("root")!.tasks[0]!.status = "completed";
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:07:00.000Z"));
+      const failure = yield* handleStoredEvent(roundEvent(11, "t1", "completed")).pipe(Effect.flip);
+      expect(failure.message).toContain("Stop receipt");
+      expect(stopped).toEqual([]);
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+
+      // Once the receipt read recovers, the 00:05 receipt cutoff applies and spares resumed work.
+      failReceipt = false;
+      yield* handleStoredEvent(roundEvent(11, "t1", "completed"));
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "cancelled" });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerWithRoots(["root"]),
+          world.layer,
+          workflowsLayer,
+          cancelSpy(stopped),
+          receiptsLayer,
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "concurrent recovery adopts an earlier persisted cutoff and never overwrites it when merging plans",
+  () => {
+    const world = roundsWorld([
+      ["t1", "running"],
+      ["t2", "cancelled"],
+    ]);
+    // t2 settled late at 00:07, while an earlier pass already persisted cutoff 00:05 on the journal.
+    world.threads.get("root")!.tasks[1]!.completedAt = "2026-01-01T00:07:00.000Z";
+    const stopped: Array<string> = [];
+    let raced = false;
+    const baseStoreLayer = layerWithRoots(["root"]);
+    const racingStoreLayer = Layer.effect(
+      OrchStore,
+      Effect.gen(function* () {
+        const base = yield* OrchStore;
+        return {
+          ...base,
+          // Simulate another concurrent drain persisting cutoffAt = 00:05 after this drain reads the journal.
+          getMeta: (key) =>
+            Effect.gen(function* () {
+              const raw = yield* base.getMeta(key);
+              if (!raced && raw !== null && key === "cascade:lead:t2") {
+                raced = true;
+                const parsed = JSON.parse(raw) as Record<string, unknown>;
+                yield* base.setMeta(
+                  key,
+                  JSON.stringify({ ...parsed, cutoffAt: "2026-01-01T00:05:00.000Z" }),
+                );
+              }
+              return raw;
+            }),
+        };
+      }),
+    );
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        sweepPending: true,
+        state: "prepared",
+        cutoffAt: "2026-01-01T00:05:00.000Z",
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [],
+        },
+      });
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:06:00.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      // Merging a later cutoff must preserve the earlier stored cutoff.
+      const merged = yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        cutoffAt: "2026-01-01T00:07:00.000Z",
+      });
+      expect(merged.intent.cutoffAt).toBe("2026-01-01T00:05:00.000Z");
+
+      // Reset journal to no cutoff, let the race inject 00:05 after the drain reads it, and drain.
+      yield* store.deleteMeta("cascade:lead:t2");
+      raced = true;
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        sweepPending: true,
+        state: "prepared",
+        plan: {
+          effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+          actions: [],
+        },
+      });
+      raced = false;
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(raced).toBe(true);
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "cancelled" });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          racingStoreLayer.pipe(Layer.provide(baseStoreLayer)),
+          world.layer,
+          workflowsLayer,
+          cancelSpy(stopped),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "bootScan rolls back endedAt when recording terminal effects fails so the next scan retries cleanly",
+  () => {
+    const world = roundsWorld([
+      ["t1", "completed"],
+      ["t2", "cancelled"],
+    ]);
+    const tasks = world.threads.get("root")!.tasks;
+    tasks[0]!.startedAt = DateTime.makeUnsafe("2026-01-01T00:01:00.000Z");
+    tasks[1]!.startedAt = DateTime.makeUnsafe("2026-01-01T00:02:00.000Z");
+    tasks[1]!.completedAt = "2026-01-01T00:05:00.000Z";
+    const stopped: Array<string> = [];
+    let failOnce = true;
+    const baseStoreLayer = layerWithRoots(["root"]);
+    const flakyStoreLayer = Layer.effect(
+      OrchStore,
+      Effect.gen(function* () {
+        const base = yield* OrchStore;
+        return {
+          ...base,
+          questions: {
+            ...base.questions,
+            cancelAsked: (...args) =>
+              failOnce
+                ? Effect.sync(() => {
+                    failOnce = false;
+                  }).pipe(
+                    Effect.flatMap(() =>
+                      Effect.fail(new OrchStoreError({ message: "injected question write error" })),
+                    ),
+                  )
+                : base.questions.cancelAsked(...args),
+          },
+        };
+      }),
+    );
+    const fullLayer = Layer.mergeAll(
+      flakyStoreLayer.pipe(Layer.provide(baseStoreLayer)),
+      world.layer,
+      workflowsLayer,
+      cancelSpy(stopped),
+    );
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:07:00.000Z"));
+      const failure = yield* bootScan("boot").pipe(Effect.flip);
+      expect(failure.message).toContain("injected question write error");
+      // Rollback preserved endedAt = null so the next scan does not skip terminal effects.
+      expect(yield* store.getMember("lead")).toMatchObject({ taskId: "t2", endedAt: null });
+      expect(stopped).toEqual([]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "open" });
+
+      yield* bootScan("boot");
+      expect(yield* store.getMember("lead")).toMatchObject({
+        taskId: "t2",
+        endedAt: "2026-01-01T00:05:00.000Z",
+      });
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({
+        status: "cancelled",
+        closeReason: "asker cancelled",
+      });
+    }).pipe(Effect.provide(fullLayer));
+  },
+);
+
+it.effect(
+  "retiring an unbound cutoff cascade keeps a settled marker so late terminal events and slow drains leave resumed work intact",
+  () => {
+    const world = roundsWorld([
+      ["t1", "completed"],
+      ["t2", "cancelled"],
+    ]);
+    const tasks = world.threads.get("root")!.tasks;
+    tasks[0]!.startedAt = DateTime.makeUnsafe("2026-01-01T00:01:00.000Z");
+    tasks[1]!.startedAt = DateTime.makeUnsafe("2026-01-01T00:02:00.000Z");
+    // Task settles at 00:07 after an unbound Stop accepted at 00:05 and resumed work at 00:06.
+    tasks[1]!.completedAt = "2026-01-01T00:07:00.000Z";
+    const stopped: Array<string> = [];
+    const baseStoreLayer = layerWithRoots(["root"]);
+    let injectSlowDrainRead = false;
+    const racingStoreLayer = Layer.effect(
+      OrchStore,
+      Effect.gen(function* () {
+        const base = yield* OrchStore;
+        return {
+          ...base,
+          getMeta: (key) =>
+            base.getMeta(key).pipe(
+              Effect.flatMap((raw) => {
+                // Simulate a slower overlapping drain reading the pre-settled unbound row
+                // right before the first drain settles it.
+                if (key === "cascade:lead:t2" && injectSlowDrainRead && raw !== null) {
+                  injectSlowDrainRead = false;
+                  const preSettled = {
+                    ownerThreadId: "root",
+                    childThreadId: "lead",
+                    taskId: "t2",
+                    sweepPending: true,
+                  };
+                  return Effect.succeed(JSON.stringify(preSettled));
+                }
+                return Effect.succeed(raw);
+              }),
+            ),
+        };
+      }),
+    );
+    const fullLayer = Layer.mergeAll(
+      racingStoreLayer.pipe(Layer.provide(baseStoreLayer)),
+      world.layer,
+      workflowsLayer,
+      cancelSpy(stopped),
+    );
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* memberOnTask(store, "t1");
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:04:00.000Z"));
+      yield* askedBy(store, "q-old", "lead", "root", true);
+      yield* admitScript(jobs, "run-old", "full-access");
+
+      yield* recordCascadeIntent(store, {
+        ownerThreadId: "root",
+        childThreadId: "lead",
+        taskId: "t2",
+        sweepPending: true,
+        cutoffAt: "2026-01-01T00:05:00.000Z",
+      });
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:06:00.000Z"));
+      yield* askedBy(store, "q-new", "lead", "root", true);
+      yield* admitScript(jobs, "run-new", "full-access");
+
+      // First drain settles the unbound cutoff cascade and must retain a settled marker.
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-old")).toMatchObject({ status: "cancelled" });
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+
+      const stored = yield* store.getMeta("cascade:lead:t2");
+      expect(stored).not.toBeNull();
+      expect(JSON.parse(stored!)).toMatchObject({
+        state: "settled",
+        cutoffAt: "2026-01-01T00:05:00.000Z",
+      });
+
+      // An overlapping slow drain that read the row before settlement sees it settled in recordCutoff and exits.
+      injectSlowDrainRead = true;
+      expect(
+        yield* runCascade("cascade:lead:t2", {
+          ownerThreadId: "root",
+          childThreadId: "lead",
+          taskId: "t2",
+          sweepPending: true,
+        }),
+      ).toBe(true);
+      expect(injectSlowDrainRead).toBe(false);
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+
+      // A later bootScan / terminal settlement with completedAt 00:07 respects the settled marker.
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:07:00.000Z"));
+      yield* bootScan("boot");
+      expect(stopped).toEqual(["run-old"]);
+      expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+      expect(yield* store.getMember("lead")).toMatchObject({
+        taskId: "t2",
+        endedAt: "2026-01-01T00:07:00.000Z",
+      });
+    }).pipe(Effect.provide(fullLayer));
+  },
+);

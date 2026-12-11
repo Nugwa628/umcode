@@ -16,6 +16,7 @@ import {
   UPSTREAM_ROLES,
 } from "../wire.ts";
 import { ROLE_CATALOG, ROLE_GLYPH_KEYS, ROLE_TINT_KEYS, type RoleView } from "./catalog.ts";
+import { ownedParts } from "./parts.ts";
 import {
   checkGuidelineText,
   EMPTY_SUMMARY,
@@ -60,6 +61,7 @@ const seedRows: ReadonlyArray<RoleRow> = ROLE_CATALOG.map((role, index) => ({
   poolName: null,
   canDelegate: role.canDelegate,
   batchCompletions: role.batchCompletions,
+  ownedBy: role.ownedBy,
   sortKey: index,
   revision: 1,
   updatedAt: "",
@@ -187,6 +189,7 @@ const roleConfigViews = (
       poolName: row.poolName,
       canDelegate: row.canDelegate,
       batchCompletions: row.batchCompletions,
+      ownedBy: row.ownedBy,
       sortKey: row.sortKey,
       revision: row.revision,
       guidelines: EMPTY_SUMMARY,
@@ -245,9 +248,10 @@ const pickLabel = (label: string | undefined, current: string | undefined) => {
 const roleWrite = Effect.fn("OrchRoles.roleWrite")(function* (
   slug: string,
   body: RoleSaveRequest,
-  current: RoleRow | undefined,
+  roles: ReadonlyArray<RoleRow>,
   chain: ReadonlyArray<RoleChainEntry>,
 ): Effect.fn.Return<RoleWrite, RoleInvalid> {
+  const current = roles.find((role) => role.slug === slug);
   const label = pickLabel(body.label, current?.label);
   if (label === undefined) return yield* invalid("label", "A label is 1 to 40 characters.");
   const kind = current?.kind ?? "custom";
@@ -286,6 +290,22 @@ const roleWrite = Effect.fn("OrchRoles.roleWrite")(function* (
   if (poolName !== null && !POOL_PATTERN.test(poolName)) {
     return yield* invalid("poolName", "A pool name is 1 to 32 of a-z, 0-9, _ and -.");
   }
+  const canDelegate = body.canDelegate ?? current?.canDelegate ?? false;
+  const batchCompletions = body.batchCompletions ?? current?.batchCompletions ?? false;
+  if (current !== undefined && ownedParts(roles, current.slug).length > 0) {
+    if (!canDelegate) {
+      return yield* invalid("canDelegate", "A role with worker parts must be able to delegate.");
+    }
+    if (!batchCompletions) {
+      return yield* invalid(
+        "batchCompletions",
+        "A role with worker parts must batch its workers' completions.",
+      );
+    }
+  }
+  if (current?.ownedBy != null && canDelegate) {
+    return yield* invalid("canDelegate", "A worker part cannot delegate.");
+  }
   return {
     slug,
     label,
@@ -297,8 +317,8 @@ const roleWrite = Effect.fn("OrchRoles.roleWrite")(function* (
     chainJson: chainText(chain),
     maxConcurrent,
     poolName,
-    canDelegate: body.canDelegate ?? current?.canDelegate ?? false,
-    batchCompletions: body.batchCompletions ?? current?.batchCompletions ?? false,
+    canDelegate,
+    batchCompletions,
   } satisfies RoleWrite;
 });
 
@@ -320,7 +340,7 @@ export const saveRole = Effect.fn("OrchRoles.save")(function* (
     return yield* invalid("slug", "Core and preset roles cannot be created.");
   }
   const chain = yield* validateChain(body.chain);
-  const write = yield* roleWrite(slug, body, current, chain);
+  const write = yield* roleWrite(slug, body, roles, chain);
   yield* store.putRole(write, body.expectedRevision);
   const saved = yield* loadRoles();
   const summaries = yield* guidelineSummaries({

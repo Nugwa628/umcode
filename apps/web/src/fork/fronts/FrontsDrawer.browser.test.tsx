@@ -6,6 +6,7 @@ import { page } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { SidebarProvider } from "~/components/ui/sidebar";
+import { installFakeForkStream } from "../orchestration/opsFakeStream";
 import { OrchestratorWorkspace } from "../orchestration/OrchestratorWorkspace";
 
 let sequence = 0;
@@ -65,9 +66,6 @@ const originalFetch = globalThis.fetch;
 let installed = false;
 let wrapper: typeof fetch = originalFetch;
 
-const encoder = new TextEncoder();
-let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-
 function installStub(): Stub & Disposable {
   const stub: Stub = {
     items: [],
@@ -76,16 +74,21 @@ function installStub(): Stub & Disposable {
     listCalls: 0,
     posts: [],
     postResponse: { status: 200, body: null },
-    push: (revision) =>
-      controller?.enqueue(
-        encoder.encode(`data: ${JSON.stringify({ threadId: THREAD, revision })}\n\n`),
-      ),
+    push: (revision) => stream.emit({ _tag: "fronts", threadId: THREAD as ThreadId, revision }),
   };
+  const stream = installFakeForkStream((input, emit) => {
+    // The old stub answered `GET ops` with 404: the thread is in no orchestration.
+    for (const { threadId } of input.roots) emit({ _tag: "bound", threadId, rootThreadId: null });
+    for (const threadId of input.frontsThreadIds ?? []) {
+      emit({ _tag: "fronts", threadId, revision: stub.revision });
+    }
+  });
   current = stub;
   THREAD = `thread-fronts-${++sequence}`;
   ref = scopeThreadRef("environment-fronts" as EnvironmentId, THREAD as ThreadId);
   const disposable = Object.assign(stub, {
     [Symbol.dispose]: () => {
+      stream[Symbol.dispose]();
       globalThis.fetch = originalFetch;
       current = undefined;
     },
@@ -100,20 +103,6 @@ function installStub(): Stub & Disposable {
     if (active === undefined) return originalFetch(input, init);
     const request = new Request(input, init);
     const url = new URL(request.url);
-    if (url.pathname === "/api/fork/fronts/events") {
-      const body = new ReadableStream<Uint8Array>({
-        start(started) {
-          // Only the newest connection receives pushes.
-          controller = started;
-          started.enqueue(
-            encoder.encode(
-              `data: ${JSON.stringify({ threadId: THREAD, revision: active.revision })}\n\n`,
-            ),
-          );
-        },
-      });
-      return new Response(body, { headers: { "content-type": "text/event-stream" } });
-    }
     if (url.pathname === "/api/fork/fronts" && request.method === "GET") {
       active.listCalls++;
       return json(200, {

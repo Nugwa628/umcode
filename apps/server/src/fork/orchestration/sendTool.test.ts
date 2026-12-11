@@ -27,6 +27,7 @@ const ROOT2 = "thread:st-root2";
 const CHILD2 = "thread:st-child2";
 const ROOT_OFF = "thread:st-root-off";
 const CHILD_OFF = "thread:st-child-off";
+const REVIEWER = "thread:st-reviewer";
 
 interface Sent {
   readonly threadId: string;
@@ -71,7 +72,8 @@ const world = () =>
     .working(ROOT2)
     .working(CHILD2, lineage(ROOT2, ROOT2))
     .working(ROOT_OFF)
-    .working(CHILD_OFF, lineage(ROOT_OFF, ROOT_OFF));
+    .working(CHILD_OFF, lineage(ROOT_OFF, ROOT_OFF))
+    .idle(REVIEWER, lineage(ROOT, ROOT));
 
 const scriptMember = (threadId: string, parent: string, runId: string, depth: number) =>
   member(threadId, parent, ROOT, {
@@ -111,6 +113,11 @@ const setup = Effect.gen(function* () {
   yield* scriptMember(SCRIPT_BELOW, LEAD2, "child-below", 2);
   yield* member(CHILD2, ROOT2, ROOT2, { depth: 1 });
   yield* member(CHILD_OFF, ROOT_OFF, ROOT_OFF, { depth: 1 });
+  yield* member(REVIEWER, ROOT, ROOT, {
+    depth: 1,
+    roleSlug: "reviewer",
+    roleSource: "orch_delegate",
+  });
 });
 
 const provide = (fake: Phase3World, sent: Array<Sent>) =>
@@ -153,6 +160,14 @@ const refused = (threadId: string, target: string) =>
   send(threadId, { threadId: target }).pipe(
     Effect.map((outcome) => {
       expect(outcome.isFailure, `${threadId} -> ${target}`).toBe(true);
+      return outcome.message;
+    }),
+  );
+
+const refusedWith = (target: string, params: Record<string, unknown>) =>
+  send(ROOT, { threadId: target, ...params }).pipe(
+    Effect.map((outcome) => {
+      expect(outcome.isFailure).toBe(true);
       return outcome.message;
     }),
   );
@@ -276,4 +291,78 @@ it.effect("reads the live mode: a stale cache that over-grants is refused", () =
     expect(yield* refused(LEAD, WORKER)).toContain("do this work yourself");
     expect(sent).toEqual([]);
   }).pipe(provide(world(), sent));
+});
+
+const reviewerRuns = (fake: Phase3World, uses: number) => {
+  for (let ordinal = 1; ordinal <= uses; ordinal++) {
+    fake.run(REVIEWER, { id: `run-${ordinal}`, ordinal, status: "completed" });
+  }
+  return fake;
+};
+
+it.effect("sends to a reviewer with fewer than three reviews, whether idle or queued", () => {
+  const sent: Array<Sent> = [];
+  const fake = reviewerRuns(world(), 2);
+  return Effect.gen(function* () {
+    yield* setup;
+    for (const mode of [undefined, "auto", "queue"]) {
+      const outcome = yield* send(ROOT, { threadId: REVIEWER, ...(mode ? { mode } : {}) });
+      expect(outcome.isFailure, String(mode)).toBe(false);
+    }
+    expect(sent).toHaveLength(3);
+  }).pipe(provide(fake, sent));
+});
+
+it.effect(
+  "refuses a fourth review turn on a reviewer, telling the caller to delegate a fresh one",
+  () => {
+    const sent: Array<Sent> = [];
+    const fake = reviewerRuns(world(), 3);
+    return Effect.gen(function* () {
+      yield* setup;
+      for (const params of [{}, { mode: "auto" }, { mode: "queue" }]) {
+        const message = yield* refusedWith(REVIEWER, params);
+        expect(message).toContain("3-review reuse limit");
+        expect(message).toContain("t3_orch_delegate");
+      }
+      expect(sent).toEqual([]);
+    }).pipe(provide(fake, sent));
+  },
+);
+
+it.effect("still steers a running third review", () => {
+  const sent: Array<Sent> = [];
+  const fake = reviewerRuns(world(), 3).working(REVIEWER, lineage(ROOT, ROOT));
+  return Effect.gen(function* () {
+    yield* setup;
+    for (const mode of [undefined, "auto", "steer", "restart"]) {
+      const outcome = yield* send(ROOT, { threadId: REVIEWER, ...(mode ? { mode } : {}) });
+      expect(outcome.isFailure, String(mode)).toBe(false);
+    }
+    const queued = yield* send(ROOT, { threadId: REVIEWER, mode: "queue" });
+    expect(queued.isFailure).toBe(true);
+    for (const mode of [undefined, "steer"]) {
+      const fresh = yield* send(ROOT, {
+        threadId: REVIEWER,
+        freshContext: true,
+        ...(mode ? { mode } : {}),
+      });
+      expect(fresh.isFailure, `freshContext ${String(mode)}`).toBe(true);
+      expect(fresh.message).toContain("3-review reuse limit");
+    }
+    expect(sent).toHaveLength(4);
+  }).pipe(provide(fake, sent));
+});
+
+it.effect("does not limit sends to agents that are not reviewers", () => {
+  const sent: Array<Sent> = [];
+  const fake = reviewerRuns(world(), 3);
+  fake.run(LEAD, { id: "lead-1", ordinal: 1, status: "completed" });
+  fake.run(LEAD, { id: "lead-2", ordinal: 2, status: "completed" });
+  fake.run(LEAD, { id: "lead-3", ordinal: 3, status: "completed" });
+  return Effect.gen(function* () {
+    yield* setup;
+    const outcome = yield* send(ROOT, { threadId: LEAD, mode: "queue" });
+    expect(outcome.isFailure).toBe(false);
+  }).pipe(provide(fake, sent));
 });

@@ -1,4 +1,5 @@
 import { NodeId, ThreadId } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -13,8 +14,14 @@ import { liveRoleView } from "./roles/store.ts";
 import type { QuestionRow } from "./questionStore.ts";
 import { OrchStore, type MemberRow } from "./store.ts";
 import type { FlagRow } from "./todoStore.ts";
-import { shellFactsCache, shellFactsOf, type NodeShellFacts } from "./treeCache.ts";
-import { threadBurn } from "./usage/burn.ts";
+import {
+  readManyCached,
+  readShellFactsMany,
+  subagentKey,
+  subagentStatusCache,
+  type NodeShellFacts,
+} from "./treeCache.ts";
+import { threadBurn, type ThreadBurn } from "./usage/burn.ts";
 import {
   QUESTION_OPEN_PER_ROOT,
   TREE_NODE_LIMIT,
@@ -55,6 +62,7 @@ const TERMINAL_STATUS: ReadonlySet<NodeStatus> = new Set([
   "cancelled",
   "interrupted",
 ]);
+const ACTIVE_RUN_STATUS: ReadonlySet<NodeStatus> = new Set(["starting", "working", "waiting"]);
 
 export type TreeFocus = "all" | "leads" | "subtree";
 
@@ -82,13 +90,111 @@ export const isDescendantOf = Effect.fn("OrchTree.isDescendantOf")(function* (
   return false;
 });
 
+const LIVE_STATUS: ReadonlySet<NodeStatus> = new Set(["starting", "working", "waiting", "input"]);
+const COMPACT_TITLE_LIMIT = 80;
+
+/** Active nodes, their ancestors and the scope node, in the original tree order. */
+export const activeWithAncestors = (
+  nodes: ReadonlyArray<TreeNode>,
+  scopeThreadId: string,
+): ReadonlyArray<TreeNode> => {
+  const byThread = new Map(nodes.map((node) => [node.threadId as string, node] as const));
+  const kept = new Set<string>([scopeThreadId]);
+  for (const node of nodes) {
+    if (!LIVE_STATUS.has(node.status) && node.activeBackground <= 0) continue;
+    let cursor: TreeNode | undefined = node;
+    for (let hops = 0; cursor !== undefined && hops < MAX_WALK_HOPS; hops++) {
+      if (kept.has(cursor.threadId) && cursor !== node) break;
+      kept.add(cursor.threadId);
+      cursor = cursor.parentThreadId === null ? undefined : byThread.get(cursor.parentThreadId);
+    }
+  }
+  return nodes.filter((node) => kept.has(node.threadId));
+};
+
+/** Preorder with displayed depth: each node is followed by its subtree, and any orphan root starts at depth 0 so indentation never attaches it to an unrelated sibling. */
+export const orderDepthFirst = <T extends Pick<TreeNode, "threadId" | "parentThreadId">>(
+  nodes: ReadonlyArray<T>,
+): ReadonlyArray<{ readonly node: T; readonly depth: number }> => {
+  const presentIds = new Set<string>(nodes.map((node) => node.threadId));
+  const childrenByParent = new Map<string, Array<T>>();
+  const roots: Array<T> = [];
+  for (const node of nodes) {
+    if (node.parentThreadId === null || !presentIds.has(node.parentThreadId)) {
+      roots.push(node);
+      continue;
+    }
+    const siblings = childrenByParent.get(node.parentThreadId) ?? [];
+    siblings.push(node);
+    childrenByParent.set(node.parentThreadId, siblings);
+  }
+  const ordered: Array<{ readonly node: T; readonly depth: number }> = [];
+  const visited = new Set<string>();
+  const visit = (start: T) => {
+    const stack: Array<{ readonly node: T; readonly depth: number }> = [{ node: start, depth: 0 }];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (visited.has(current.node.threadId)) continue;
+      visited.add(current.node.threadId);
+      ordered.push(current);
+      const children = childrenByParent.get(current.node.threadId) ?? [];
+      for (let index = children.length - 1; index >= 0; index--) {
+        stack.push({ node: children[index]!, depth: current.depth + 1 });
+      }
+    }
+  };
+  for (const root of roots) visit(root);
+  for (const node of nodes) visit(node);
+  return ordered;
+};
+
+const compactTokens = (tokens: TreeNode["tokens"]): string => {
+  if (tokens.unknown) return "?";
+  const total = tokens.total;
+  if (total >= 1_000_000) return `${(total / 1_000_000).toFixed(1)}M tok`;
+  if (total >= 1_000) return `${(total / 1_000).toFixed(1)}k tok`;
+  return `${Math.round(total)} tok`;
+};
+
+/** One indented line per node: `[status] title (role · tokens) link`. */
+export const compactTreeLine = (
+  node: TreeNode,
+  baseDepth: number,
+  displayDepth?: number,
+): string => {
+  const flat = node.title.replace(/\s+/g, " ").trim();
+  const title =
+    flat.length > COMPACT_TITLE_LIMIT ? `${flat.slice(0, COMPACT_TITLE_LIMIT - 1)}…` : flat;
+  const extras = [
+    node.activeBackground > 0 ? ` · bg ${node.activeBackground}` : "",
+    node.pendingQuestion ? " · asks" : "",
+  ].join("");
+  const indentDepth = displayDepth ?? Math.max(0, node.depth - baseDepth);
+  const head = `${"  ".repeat(Math.max(0, indentDepth))}[${node.status}] ${title} (${
+    node.role?.slug ?? "agent"
+  } · ${compactTokens(node.tokens)}${extras})`;
+  return node.link === "" ? head : `${head} ${node.link}`;
+};
+
 /** Structure and counters only: no transcript text reaches the wire. */
 export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeRequest) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
+  const liveRunThreads: ReadonlySet<string> =
+    typeof threads.listLiveRunThreadIds === "function"
+      ? new Set(
+          yield* Effect.suspend(() => threads.listLiveRunThreadIds()).pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              () => Effect.succeed([] as ReadonlyArray<ThreadId>),
+            ),
+          ),
+        )
+      : new Set();
   const members = yield* store.membersOfRoot(request.rootThreadId, {
     limit: MEMBER_READ_LIMIT,
     liveFirst: true,
+    ...(liveRunThreads.size > 0 ? { extraLiveThreadIds: [...liveRunThreads] } : {}),
   });
   const byThread = new Map(members.map((row) => [row.threadId, row] as const));
   const children = new Map<string, Array<string>>();
@@ -132,60 +238,42 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
         scopeThreadId: request.scopeThreadId,
         byThread,
         questioned: new Set([...asked.keys(), ...toAnswer.keys()]),
+        liveRunThreads,
       })
     : wanted;
-  const owners = new Map<string, ReadonlyMap<string, string>>();
-  const records = new Map<string, string>();
+  const owners = new Map<string, Set<string>>();
   for (const id of picked) {
     const row = byThread.get(id);
     if (row === undefined || row.taskId === null) continue;
-    const taskIds = owners.get(row.parentThreadId);
-    owners.set(
-      row.parentThreadId,
-      new Map([...(taskIds ?? []), [row.taskId, row.threadId] as const]),
-    );
+    const taskIds = owners.get(row.parentThreadId) ?? new Set<string>();
+    taskIds.add(row.taskId);
+    owners.set(row.parentThreadId, taskIds);
   }
-  yield* Effect.forEach(
-    owners,
-    ([owner, tasks]) =>
-      threads
-        .getThreadRecords(ThreadId.make(owner), ["subagents"], {
-          subagentIds: [...tasks.keys()].map((task) => NodeId.make(task)),
-        })
-        .pipe(
-          Effect.map(({ subagents }) => {
-            for (const task of subagents) records.set(task.id, task.status);
-          }),
-          Effect.ignore,
-        ),
-    { concurrency: 8, discard: true },
-  );
-  const marks = yield* treeMarks(picked);
-  const rawNodes = yield* Effect.forEach(
-    picked,
-    (id) =>
-      nodeOf(
-        threads,
-        id,
-        byThread.get(id) ?? null,
-        request.rootThreadId,
-        records,
-        asked.get(id) ?? null,
-        toAnswer.get(id) ?? 0,
-      ).pipe(
-        Effect.map((node): OpsTreeNode | null =>
-          node === null
-            ? null
-            : {
-                ...node,
-                todo: marks.todos.get(id) ?? null,
-                flags: marks.flags.get(id) ?? [],
-              },
-        ),
-      ),
+  const records = yield* readTaskStatuses(threads, owners);
+  const shells = yield* readShellFactsMany(threads, picked);
+  const readable = picked.flatMap((id) => {
+    const facts = shells.get(id) ?? null;
+    return facts === null ? [] : [{ id, facts }];
+  });
+  const burned = yield* Effect.forEach(
+    readable,
+    ({ id, facts }) => Effect.map(threadBurn(id), (usage) => ({ id, facts, usage })),
     { concurrency: 8 },
   );
-  const builtNodes = rawNodes.filter((node): node is OpsTreeNode => node !== null);
+  const marks = yield* treeMarks(picked);
+  const builtNodes: ReadonlyArray<OpsTreeNode> = burned.map(({ id, facts, usage }) => {
+    const node = nodeOf(
+      facts,
+      id,
+      byThread.get(id) ?? null,
+      request.rootThreadId,
+      records,
+      asked.get(id) ?? null,
+      toAnswer.get(id) ?? 0,
+      usage,
+    );
+    return { ...node, todo: marks.todos.get(id) ?? null, flags: marks.flags.get(id) ?? [] };
+  });
   const progress =
     request.progress === true
       ? yield* buildProgress({
@@ -203,6 +291,7 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
           return nodeProgress === undefined ? node : { ...node, progress: nodeProgress };
         });
   const active = yield* store.activeCount(request.rootThreadId);
+  yield* Effect.annotateCurrentSpan({ nodes: nodes.length, truncated });
   return { nodes, truncated, active };
 });
 
@@ -297,8 +386,9 @@ const pickWithinLimit = Effect.fn("OrchTree.pick")(function* (input: {
   readonly scopeThreadId: string;
   readonly byThread: ReadonlyMap<string, MemberRow>;
   readonly questioned: ReadonlySet<string>;
+  readonly liveRunThreads: ReadonlySet<string>;
 }) {
-  const { store, wanted, scopeThreadId, byThread, questioned } = input;
+  const { store, wanted, scopeThreadId, byThread, questioned, liveRunThreads } = input;
   const inScope = new Set(wanted);
   const flagged = new Set((yield* store.todos.openFlags(wanted)).map((flag) => flag.threadId));
   const chosen = new Set<string>();
@@ -315,7 +405,9 @@ const pickWithinLimit = Effect.fn("OrchTree.pick")(function* (input: {
     for (const link of chain) chosen.add(link);
   };
   take(scopeThreadId);
-  for (const id of wanted) if (byThread.get(id)?.endedAt === null) take(id);
+  for (const id of wanted) {
+    if (byThread.get(id)?.endedAt === null || liveRunThreads.has(id)) take(id);
+  }
   for (const id of wanted) if (questioned.has(id) || flagged.has(id)) take(id);
   for (const id of wanted) take(id);
   return wanted.filter((id) => chosen.has(id));
@@ -324,7 +416,6 @@ const pickWithinLimit = Effect.fn("OrchTree.pick")(function* (input: {
 /** Each member's open assigned todo (in progress first) and its open flags. */
 const treeMarks = Effect.fn("OrchTree.marks")(function* (threadIds: ReadonlyArray<string>) {
   const store = yield* OrchStore;
-  const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
   const todos = new Map<string, NonNullable<TreeNode["todo"]>>();
   const owned = yield* store.todos.openOwnedBy(threadIds);
   for (const row of owned.toSorted(
@@ -336,74 +427,125 @@ const treeMarks = Effect.fn("OrchTree.marks")(function* (threadIds: ReadonlyArra
   const flags = new Map<string, Array<TreeFlag>>();
   for (const flag of yield* store.todos.openFlags(threadIds)) {
     const list = flags.get(flag.threadId) ?? [];
-    list.push(treeFlagOf(flag, nowMs));
+    list.push(treeFlagOf(flag));
     flags.set(flag.threadId, list);
   }
   return { todos, flags };
 });
 
-const treeFlagOf = (flag: FlagRow, nowMs: number): TreeFlag => {
+const treeFlagOf = (flag: FlagRow): TreeFlag => {
   const since = flag.kind === "quiet" ? Number(flag.episode) : Date.parse(flag.raisedAt);
   const tokens = num(flag.detail.tokens);
   const items = num(flag.detail.items);
   return {
     kind: flag.kind,
-    ...(Number.isFinite(since) ? { sinceMs: Math.max(0, nowMs - since) } : {}),
+    ...(Number.isFinite(since) ? { sinceAt: since } : {}),
     ...(flag.detail.bgUnknown === true ? { bgUnknown: true as const } : {}),
     ...(tokens === undefined ? {} : { tokens }),
     ...(items === undefined ? {} : { items }),
   };
 };
 
-const readShellFacts = (threads: Threads, threadId: string) =>
-  shellFactsCache.get(
-    threadId,
-    Effect.suspend(() =>
-      threads.getThreadShell(ThreadId.make(threadId)).pipe(
-        Effect.map((shell) => (shell === null ? null : shellFactsOf(shell))),
-        Effect.orElseSucceed(() => null),
+/** Each picked task's status by task id, from the subagent cache and one records read per owner for the misses. */
+const readTaskStatuses = Effect.fn("OrchTree.taskStatuses")(function* (
+  threads: Threads,
+  owners: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+  const statuses = new Map<string, string>();
+  yield* Effect.forEach(
+    owners,
+    ([owner, tasks]) =>
+      readManyCached(
+        subagentStatusCache,
+        [...tasks].map((task) => subagentKey(owner, task)),
+        (misses) =>
+          threads
+            .getThreadRecords(ThreadId.make(owner), ["subagents"], {
+              subagentIds: misses.map((key) => NodeId.make(key.slice(owner.length + 1))),
+            })
+            .pipe(
+              Effect.map(
+                ({ subagents }) =>
+                  new Map(
+                    subagents.map((task) => [subagentKey(owner, task.id), task.status] as const),
+                  ),
+              ),
+              Effect.orElseSucceed(() => new Map<string, string>()),
+            ),
+        () => true,
+        () => Effect.undefined,
+      ).pipe(
+        Effect.map((found) => {
+          for (const [key, status] of found) {
+            if (status !== undefined) statuses.set(key.slice(owner.length + 1), status);
+          }
+        }),
       ),
-    ),
-    (value) => value !== null,
+    { concurrency: 8, discard: true },
   );
+  return statuses;
+});
+
+const parseIsoMs = (iso: string | null | undefined): number | null => {
+  if (iso == null) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+};
 
 const resolveNodeStatus = (input: {
   readonly taskStatus: string | undefined;
   readonly ended: boolean;
+  readonly endedAtMs: number | null;
   readonly facts: NodeShellFacts;
   readonly openQuestion: QuestionRow | null;
 }): NodeStatus => {
-  const { taskStatus, ended, facts, openQuestion } = input;
+  const { taskStatus, ended, endedAtMs, facts, openQuestion } = input;
+  const liveRun =
+    facts.activityRunStatus !== null
+      ? RUN_STATUS[facts.activityRunStatus]
+      : facts.activeRunId !== null
+        ? RUN_STATUS[facts.status]
+        : undefined;
+  const liveRunActive = liveRun !== undefined && ACTIVE_RUN_STATUS.has(liveRun);
   const settled: NodeStatus =
     taskStatus !== undefined
       ? (TASK_STATUS[taskStatus] ?? "idle")
       : ended
         ? (RUN_STATUS[facts.status] ?? "completed")
         : (RUN_STATUS[facts.activityRunStatus ?? facts.status] ?? "idle");
-  const waitingOnParent = openQuestion?.blocking === true && TERMINAL_STATUS.has(settled);
-  return facts.pendingRequestKind !== null && !ended
+  const newerRound =
+    ended &&
+    facts.activityRunStartedAtMs !== null &&
+    endedAtMs !== null &&
+    facts.activityRunStartedAtMs >= endedAtMs;
+  const liveRunOverrides =
+    liveRunActive &&
+    (settled === "completed" || settled === "idle" || (TERMINAL_STATUS.has(settled) && newerRound));
+  const effective: NodeStatus = liveRunOverrides ? liveRun : settled;
+  const waitingOnParent = openQuestion?.blocking === true && TERMINAL_STATUS.has(effective);
+  return facts.pendingRequestKind !== null &&
+    ((!ended && !TERMINAL_STATUS.has(settled)) || liveRunOverrides)
     ? "input"
     : waitingOnParent
       ? "waiting"
-      : settled;
+      : effective;
 };
 
-const nodeOf = Effect.fn("OrchTree.node")(function* (
-  threads: Threads,
+const nodeOf = (
+  facts: NodeShellFacts,
   threadId: string,
   row: MemberRow | null,
   rootThreadId: string,
   taskStatuses: ReadonlyMap<string, string>,
   openQuestion: QuestionRow | null,
   questionsToAnswer: number,
-) {
+  usage: ThreadBurn,
+): TreeNode => {
   const id = ThreadId.make(threadId);
-  const facts = yield* readShellFacts(threads, threadId);
-  if (facts === null) return null;
-  const usage = yield* threadBurn(threadId);
   const status = resolveNodeStatus({
     taskStatus: row?.taskId == null ? undefined : taskStatuses.get(row.taskId),
     ended: row?.endedAt != null,
+    endedAtMs: parseIsoMs(row?.endedAt),
     facts,
     openQuestion,
   });
@@ -450,4 +592,4 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
     endedAt: row?.endedAt ?? null,
   };
   return rootThreadId === threadId ? { ...node, kind: "root" as const } : node;
-});
+};

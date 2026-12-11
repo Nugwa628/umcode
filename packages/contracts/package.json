@@ -18,6 +18,18 @@
     "./relay": {
       "types": "./src/relay.ts",
       "import": "./src/relay.ts"
+    },
+    "./fork/opsWire": {
+      "types": "./src/fork/opsWire.ts",
+      "import": "./src/fork/opsWire.ts"
+    },
+    "./fork/planWire": {
+      "types": "./src/fork/planWire.ts",
+      "import": "./src/fork/planWire.ts"
+    },
+    "./fork/orchestrationStream": {
+      "types": "./src/fork/orchestrationStream.ts",
+      "import": "./src/fork/orchestrationStream.ts"
     }
   },
   "scripts": {

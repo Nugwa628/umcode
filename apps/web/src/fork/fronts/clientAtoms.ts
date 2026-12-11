@@ -6,24 +6,25 @@ import { Atom } from "effect/reactivity";
 
 import * as PrimaryEnvironmentHttpLayer from "../../environments/primary/httpLayer";
 import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
-import { frontsStreamAt, postFrontAt, type FrontsMutation } from "./client";
+import { opsStoreFor } from "../orchestration/opsStore";
+import { frontsStreamFrom, postFrontAt, type FrontsMutation } from "./client";
 import type { FrontsRetireRequest, FrontsUnparkRequest } from "./wire";
 
 const FRONTS_PATH = "/api/fork/fronts";
 
 const frontsRuntime = Atom.runtime(PrimaryEnvironmentHttpLayer.layer);
 
+/** The thread's open fronts: one read on mount, then one per revision the environment's shared stream announces. */
 export const frontsAtomFamily = Atom.family((key: string) => {
-  const { threadId } = parseThreadKey(key);
+  const { environmentId, threadId } = parseThreadKey(key);
   // The primary environment may be off; then there is nothing to show.
   const stream = Effect.try({
-    try: () => ({
-      list: resolvePrimaryEnvironmentHttpUrl(FRONTS_PATH, { threadId }),
-      events: resolvePrimaryEnvironmentHttpUrl(`${FRONTS_PATH}/events`, { threadId }),
-    }),
+    try: () => resolvePrimaryEnvironmentHttpUrl(FRONTS_PATH, { threadId }),
     catch: () => "primary environment off" as const,
   }).pipe(
-    Effect.map(frontsStreamAt),
+    Effect.map((list) =>
+      frontsStreamFrom(opsStoreFor(environmentId).frontsRevisions(threadId), list),
+    ),
     Effect.orElseSucceed(() => Stream.empty),
     Stream.unwrap,
   );

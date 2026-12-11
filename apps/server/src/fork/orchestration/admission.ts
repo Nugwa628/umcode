@@ -35,7 +35,17 @@ import { setPlanMetadataListener } from "./membership.ts";
 import { cachedMembership, registerAdmittedWorker, rootModeOf } from "./membershipCache.ts";
 import { bootPlanRecover, handlePlanMetadataUpdate } from "./plan.ts";
 import { putCooldown } from "./roles/cooldowns.ts";
-import { OrchStore, OrchStoreError, type ReservationKind, type ReservationRow } from "./store.ts";
+import {
+  OrchStore,
+  OrchStoreError,
+  type ReservationKind,
+  type ReservationRow,
+  type ResourceHolder,
+  type RoleRow,
+} from "./store.ts";
+import { linkOf } from "./context.ts";
+import { exclusiveHoldText } from "./planWire.ts";
+import { partLaunchRefusal, visibleTo } from "./roles/parts.ts";
 import { isPreExecutionFailure, limitReasonOf, cooldownFromFailure } from "./roles/cooldowns.ts";
 import { providerSnapshot } from "./roles/cache.ts";
 import {
@@ -69,7 +79,8 @@ export type Slot =
   | { readonly _tag: "Reserved"; readonly row: ReservationRow; readonly replay: boolean }
   | { readonly _tag: "Terminal"; readonly row: ReservationRow }
   | { readonly _tag: "Full"; readonly active: number; readonly limit: number }
-  | { readonly _tag: "RoleFull"; readonly cap: RoleCapView };
+  | { readonly _tag: "RoleFull"; readonly cap: RoleCapView }
+  | { readonly _tag: "ResourceHeld"; readonly resource: string; readonly holder: ResourceHolder };
 
 export interface RoleCapView {
   readonly name: string;
@@ -89,6 +100,7 @@ export interface SlotRequest {
   readonly roleSource?: string | null | undefined;
   readonly routeJson?: string | null | undefined;
   readonly reviewSubject?: string | null | undefined;
+  readonly exclusiveResource?: string | null | undefined;
   readonly childThreadId?: string | undefined;
 }
 
@@ -123,6 +135,21 @@ export const roleFullText = (cap: RoleCapView): string =>
     ? `Pool ${cap.name} already runs ${cap.limit} agents (its limit); wait for one to finish or cancel one.`
     : `Role ${cap.name} already runs ${cap.limit} agents (its limit); wait for one to finish or cancel one.`;
 
+export const resourceHeldText = (
+  resource: string,
+  holder: ResourceHolder,
+  formatLink: (threadId: string) => string = linkOf,
+): string => {
+  const held = `${exclusiveHoldText({ kind: "resource", key: resource })} is held by`;
+  const by =
+    holder.kind === "node"
+      ? `running plan node "${holder.nodeId}"${holder.threadId === null ? "" : ` (${formatLink(holder.threadId)})`}`
+      : holder.threadId === null
+        ? "another delegation that is still starting"
+        : `delegation ${formatLink(holder.threadId)}`;
+  return `The ${held} ${by}; wait until it finishes, then delegate again.`;
+};
+
 /** Takes the root lock only for the count and one insert; the launch runs after it is released. */
 export const reserveSlot = Effect.fn("OrchAdmission.reserve")(function* (input: SlotRequest) {
   const store = yield* OrchStore;
@@ -136,17 +163,25 @@ export const reserveSlot = Effect.fn("OrchAdmission.reserve")(function* (input: 
     input.rootThreadId,
     Effect.gen(function* () {
       const cap = roleCapOf(input.roleSlug ?? null);
+      const owned = roleRow(input.roleSlug ?? null)?.ownedBy != null;
       const reserved = yield* store.reserve(
         { ...input, id, leaseUntil },
-        limit,
+        owned ? null : limit,
         cap === undefined ? null : { slugs: cap.slugs, limit: cap.view.limit },
       );
       if (reserved === "role_full") return { _tag: "RoleFull", cap: cap!.view } as Slot;
       if (reserved === "full") {
         return {
           _tag: "Full",
-          active: yield* store.activeCount(input.rootThreadId),
+          active: yield* store.activeCount(input.rootThreadId, { treeCapped: true }),
           limit,
+        } as Slot;
+      }
+      if ("resourceHeld" in reserved) {
+        return {
+          _tag: "ResourceHeld",
+          resource: input.exclusiveResource!,
+          holder: reserved.resourceHeld,
         } as Slot;
       }
       if (reserved.row.state === "released") return { _tag: "Terminal", row: reserved.row } as Slot;
@@ -393,6 +428,7 @@ export const sweep = Effect.fn("OrchAdmission.sweep")(function* () {
   yield* store.pruneReleased(
     DateTime.formatIso(DateTime.subtract(at, { milliseconds: PRUNE_AFTER_MS })),
   );
+  yield* store.pruneOrphanRoutes();
 });
 
 const rootOfCaller = (callerThreadId: string) => {
@@ -434,6 +470,20 @@ export const checkFence = Effect.fn("OrchAdmission.checkFence")(function* (
   return { ok: true } as const;
 });
 
+const scriptPartRefusal = (
+  callerThreadId: string,
+  target: RoleRow,
+  roles: ReadonlyArray<RoleRow>,
+  maxDepth: number,
+): string | null =>
+  partLaunchRefusal({
+    callerRoleSlug: cachedMembership(callerThreadId)?.roleSlug ?? null,
+    target,
+    roles,
+    childDepth: maxDepth,
+    maxDepth,
+  });
+
 const makeScriptHooks = Effect.gen(function* () {
   const store = yield* OrchStore;
   const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
@@ -443,6 +493,20 @@ const makeScriptHooks = Effect.gen(function* () {
       if (root === undefined) return { ok: true } as const;
       if (barrierOver(attempt.callerThreadId) !== undefined) {
         return { ok: false, reason: CANCELLING_REASON } as const;
+      }
+      if (attempt.roleSlug != null) {
+        const roles = yield* loadRoles();
+        const target = roles.find((candidate) => candidate.slug === attempt.roleSlug);
+        if (target !== undefined) {
+          const mode = rootModeOf(root) ?? (yield* store.getMode(root));
+          const refusal = scriptPartRefusal(
+            attempt.callerThreadId,
+            target,
+            roles,
+            mode?.maxDepth ?? 1,
+          );
+          if (refusal !== null) return { ok: false, reason: refusal } as const;
+        }
       }
       const slot = yield* reserveSlot({
         rootThreadId: root,
@@ -462,6 +526,13 @@ const makeScriptHooks = Effect.gen(function* () {
       }
       if (slot._tag === "RoleFull") {
         return { ok: false, hold: "capacity", reason: roleFullText(slot.cap) } as const;
+      }
+      if (slot._tag === "ResourceHeld") {
+        return {
+          ok: false,
+          hold: "capacity",
+          reason: resourceHeldText(slot.resource, slot.holder),
+        } as const;
       }
       if (slot._tag === "Terminal") {
         return { ok: false, reason: "this attempt already ran." } as const;
@@ -539,13 +610,28 @@ const makeScriptHooks = Effect.gen(function* () {
       : Effect.fn("OrchAdmission.route")(
           function* (request: Parameters<NonNullable<ScriptHooks["route"]>>[0]) {
             const roles = yield* loadRoles();
-            if (!roles.some((role) => role.slug === request.roleSlug)) {
+            const callerRoleSlug = cachedMembership(request.callerThreadId)?.roleSlug ?? null;
+            const role = roles.find((candidate) => candidate.slug === request.roleSlug);
+            if (role === undefined) {
               return {
                 kind: "refused",
-                message: `Unknown role ${request.roleSlug}; roles: ${roles.map((role) => role.slug).join(", ")}.`,
+                message: `Unknown role ${request.roleSlug}; roles: ${roles
+                  .filter(visibleTo(callerRoleSlug))
+                  .map((candidate) => candidate.slug)
+                  .join(", ")}.`,
               } satisfies ScriptRoute;
             }
             const root = rootOfCaller(request.callerThreadId) ?? null;
+            const mode = root === null ? null : (rootModeOf(root) ?? (yield* store.getMode(root)));
+            const partRefusal = scriptPartRefusal(
+              request.callerThreadId,
+              role,
+              roles,
+              mode?.maxDepth ?? 1,
+            );
+            if (partRefusal !== null) {
+              return { kind: "refused", message: partRefusal } satisfies ScriptRoute;
+            }
             const projects = yield* ProjectService.ProjectService;
             const project = yield* projects.getById(request.projectId as never).pipe(
               Effect.map(Option.getOrUndefined),

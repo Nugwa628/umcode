@@ -1,3 +1,8 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- the cache validates a checkout file with a plain lstat.
+import * as NodeFS from "node:fs";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- the cache key joins a plain host path.
+import * as NodePath from "node:path";
+
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -121,6 +126,53 @@ export const readRepoGuideline = (
           ).pipe(Effect.as(repoSection(slug, "unreadable")));
         }),
       );
+
+const GUIDELINE_CACHE_LIMIT = 256;
+const guidelineCache = new Map<
+  string,
+  { readonly signature: string; readonly section: RepoSection }
+>();
+
+export const resetGuidelineCacheForTests = (): void => guidelineCache.clear();
+
+/** Null when the file cannot be stat'ed for a reason other than being absent, so the caller reads uncached. */
+const signatureOf = async (checkout: string, slug: string): Promise<string | null> => {
+  try {
+    const stat = await NodeFS.promises.lstat(NodePath.join(checkout, rolePath(slug)));
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  } catch (error) {
+    return codeOf(error) === "ENOENT" ? "ENOENT" : null;
+  }
+};
+
+/** `readRepoGuideline` behind a process-wide cache that re-reads only when the file's stat signature moves; an absent file is cached too. */
+export const readRepoGuidelineCached = (
+  checkout: string,
+  slug: string,
+  options?: OpenBeneathOptions,
+): Effect.Effect<RepoSection> =>
+  slug !== ALL_ROLES && !ROLE_SLUG_PATTERN.test(slug)
+    ? readRepoGuideline(checkout, slug, options)
+    : Effect.gen(function* () {
+        const signature = yield* Effect.promise(() => signatureOf(checkout, slug));
+        if (signature === null) return yield* readRepoGuideline(checkout, slug, options);
+        const key = `${checkout}\u0000${slug}`;
+        const hit = guidelineCache.get(key);
+        guidelineCache.delete(key);
+        if (hit?.signature === signature) {
+          guidelineCache.set(key, hit);
+          return hit.section;
+        }
+        const section = yield* readRepoGuideline(checkout, slug, options);
+        if (section.status !== "unreadable") {
+          guidelineCache.set(key, { signature, section });
+          if (guidelineCache.size > GUIDELINE_CACHE_LIMIT) {
+            const oldest = guidelineCache.keys().next().value;
+            if (oldest !== undefined) guidelineCache.delete(oldest);
+          }
+        }
+        return section;
+      });
 
 export interface GuidelineRoleInput {
   readonly slug: string;
@@ -348,15 +400,10 @@ export const guidelineContext = Effect.fn("OrchGuidelines.context")(function* (
 ) {
   const store = yield* OrchStore;
   const rows = input.rows ?? (yield* store.listRoleGuidelines(input.root));
-  const memo = new Map<string, RepoSection>();
   const repoOf = Effect.fn("OrchGuidelines.repo")(function* (slug: string) {
     if (input.remote === true) return repoSection(slug, "remote");
     if (input.cwd === null) return repoSection(slug, "no_checkout");
-    const cached = memo.get(slug);
-    if (cached !== undefined) return cached;
-    const read = yield* readRepoGuideline(input.cwd, slug);
-    memo.set(slug, read);
-    return read;
+    return yield* readRepoGuidelineCached(input.cwd, slug);
   });
   const allRepo = yield* repoOf(ALL_ROLES);
   const sharedRepo: SharedRepoGuideline =

@@ -12,8 +12,73 @@ it("queues a running-turn follow-up by default and steers on the alternate", () 
   expect(resolveComposerDispatchMode(running)).toBe("queue");
   expect(resolveComposerDispatchMode({ ...running, alternateModifier: true })).toBe("steer");
   expect(resolveComposerDispatchMode({ ...running, activeTurnDefault: "steer" })).toBe("steer");
-  expect(resolveComposerDispatchMode({ running: false, alternateModifier: false })).toBe("auto");
+  expect(resolveComposerDispatchMode({ ...running, activeTurnDefault: "restart" })).toBe("restart");
+  expect(resolveComposerDispatchMode({ ...running, canSteer: false })).toBe("queue");
   expect(alternateComposerDispatchAction()).toBe("steer");
+});
+
+it("redirects an approval with a steer and restarts on an explicit interrupt", () => {
+  const running = { running: true, alternateModifier: false };
+  for (const alternateModifier of [false, true]) {
+    for (const interrupt of [false, true]) {
+      expect(
+        resolveComposerDispatchMode({
+          ...running,
+          alternateModifier,
+          interrupt,
+          approvalRedirect: true,
+          activeTurnDefault: "queue",
+        }),
+      ).toBe("steer");
+    }
+  }
+  expect(resolveComposerDispatchMode({ ...running, interrupt: true })).toBe("restart");
+  expect(
+    resolveComposerDispatchMode({ ...running, alternateModifier: true, interrupt: true }),
+  ).toBe("restart");
+  expect(
+    resolveComposerDispatchMode({
+      ...running,
+      canSteer: false,
+      approvalRedirect: true,
+      interrupt: true,
+    }),
+  ).toBe("queue");
+  expect(resolveComposerDispatchMode({ ...running, canSteer: false, approvalRedirect: true })).toBe(
+    "queue",
+  );
+  expect(resolveComposerDispatchMode({ ...running, canSteer: true, approvalRedirect: true })).toBe(
+    "steer",
+  );
+  expect(resolveComposerDispatchMode({ ...running, canSteer: false, interrupt: true })).toBe(
+    "restart",
+  );
+  expect(
+    resolveComposerDispatchMode({
+      ...running,
+      alternateModifier: true,
+      canSteer: false,
+      interrupt: true,
+    }),
+  ).toBe("restart");
+  expect(
+    resolveComposerDispatchMode({
+      running: false,
+      alternateModifier: false,
+      approvalRedirect: true,
+    }),
+  ).toBe("start");
+});
+
+it("starts an idle thread immediately regardless of modifier or default", () => {
+  expect(resolveComposerDispatchMode({ running: false, alternateModifier: false })).toBe("start");
+  expect(
+    resolveComposerDispatchMode({
+      running: false,
+      alternateModifier: true,
+      activeTurnDefault: "steer",
+    }),
+  ).toBe("start");
 });
 
 it("blocks steering for explicit compaction, and for automatic compaction unless the provider takes steers then", () => {

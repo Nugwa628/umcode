@@ -560,7 +560,9 @@ it.effect(
       yield* seed;
       raiseBarrier(["lead"], "subtree-stop");
       const created = yield* store.reserve(reservation("res-1", "leaf"), 5);
-      if (typeof created === "string") return yield* Effect.die("reservation refused");
+      if (typeof created === "string" || !("row" in created)) {
+        return yield* Effect.die("reservation refused");
+      }
       const row = created.row;
       const entered = yield* Deferred.make<void>();
       const gate = yield* Deferred.make<void>();

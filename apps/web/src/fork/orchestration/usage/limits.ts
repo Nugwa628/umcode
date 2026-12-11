@@ -75,7 +75,7 @@ export function formatRemaining(until: string, now: number): string {
   return rest === 0 ? `${hours}h` : `${hours}h ${rest}m`;
 }
 
-const isLive = (cooldown: CooldownView, now: number) => Date.parse(cooldown.until) > now;
+export const isLive = (cooldown: CooldownView, now: number) => Date.parse(cooldown.until) > now;
 
 /** Live cooldowns of one instance; `*` model entries cool the whole instance. */
 export const cooldownsOf = (
@@ -87,15 +87,24 @@ export const cooldownsOf = (
     (cooldown) => cooldown.providerInstanceId === instanceId && isLive(cooldown, now),
   );
 
+/** Live cooldowns that stop `model` on the instance, longest first. */
+export const blockingCooldowns = (
+  cooldowns: ReadonlyArray<CooldownView>,
+  instanceId: string,
+  model: string,
+  now: number,
+): ReadonlyArray<CooldownView> =>
+  cooldownsOf(cooldowns, instanceId, now)
+    .filter((cooldown) => cooldown.model === model || cooldown.model === "*")
+    .toSorted((a, b) => Date.parse(b.until) - Date.parse(a.until));
+
 export function cooldownFor(
   cooldowns: ReadonlyArray<CooldownView>,
   instanceId: string,
   model: string,
   now: number,
 ): CooldownView | undefined {
-  return cooldownsOf(cooldowns, instanceId, now).find(
-    (cooldown) => cooldown.model === model || cooldown.model === "*",
-  );
+  return blockingCooldowns(cooldowns, instanceId, model, now)[0];
 }
 
 export const COOLDOWN_REASON_LABEL: Record<CooldownView["reason"], string> = {

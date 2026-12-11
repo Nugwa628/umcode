@@ -4,6 +4,7 @@ import {
   PLAN_NODE_HEIGHT,
   PLAN_NODE_WIDTH,
   buildPlanTree,
+  hideDonePlanView,
   layoutPlanDag,
   planCardChips,
   planCompletion,
@@ -12,7 +13,9 @@ import {
   readyPlanNodeIds,
   visibleTreeRows,
   type PlanDagLayout,
+  type PlanDagOrientation,
   type PlanTreeNode,
+  type PositionedPlanNode,
 } from "./planDag";
 import {
   emptyPlanView,
@@ -279,6 +282,419 @@ describe("layoutPlanDag", () => {
       "horizontal",
     );
     expect(reversed).toEqual(forward);
+  });
+});
+
+const ORIENTATIONS = ["horizontal", "vertical"] as const;
+const CROSS_GAP = 20;
+
+const crossCenter = (node: PositionedPlanNode, orientation: PlanDagOrientation) =>
+  orientation === "vertical" ? node.x + node.width / 2 : node.y + node.height / 2;
+
+const crossSizeOf = (orientation: PlanDagOrientation) =>
+  orientation === "vertical" ? PLAN_NODE_WIDTH : PLAN_NODE_HEIGHT;
+
+const nodesById = (layout: PlanDagLayout) =>
+  new Map(layout.nodes.map((node) => [node.nodeId, node] as const));
+
+const samplePath = (path: string): Array<readonly [number, number]> => {
+  const tokens = path.trim().split(/\s+/);
+  const points: Array<readonly [number, number]> = [];
+  let cursor: readonly [number, number] = [0, 0];
+  let i = 0;
+  const pair = (): readonly [number, number] => [Number(tokens[i++]), Number(tokens[i++])];
+  while (i < tokens.length) {
+    const command = tokens[i++];
+    if (command === "M") {
+      cursor = pair();
+      points.push(cursor);
+    } else if (command === "L") {
+      const end = pair();
+      const start = cursor;
+      for (let s = 1; s <= 32; s += 1) {
+        const t = s / 32;
+        points.push([start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t]);
+      }
+      cursor = end;
+    } else if (command === "C") {
+      const [c1, c2, end] = [pair(), pair(), pair()];
+      const start = cursor;
+      for (let s = 1; s <= 32; s += 1) {
+        const t = s / 32;
+        const u = 1 - t;
+        const at = (k: 0 | 1) =>
+          u * u * u * start[k] + 3 * u * u * t * c1[k] + 3 * u * t * t * c2[k] + t * t * t * end[k];
+        points.push([at(0), at(1)]);
+      }
+      cursor = end;
+    } else {
+      throw new Error(`unexpected path command ${command}`);
+    }
+  }
+  return points;
+};
+
+const forwardEdgesThroughCards = (layout: PlanDagLayout): Array<string> => {
+  const hits: Array<string> = [];
+  for (const edge of layout.edges) {
+    if (edge.isBackEdge) continue;
+    const points = samplePath(edge.path);
+    for (const node of layout.nodes) {
+      if (node.nodeId === edge.from || node.nodeId === edge.to) continue;
+      const inside = points.some(
+        ([x, y]) =>
+          x > node.x + 0.5 &&
+          x < node.x + node.width - 0.5 &&
+          y > node.y + 0.5 &&
+          y < node.y + node.height - 0.5,
+      );
+      if (inside) hits.push(`${edge.id} crosses ${node.nodeId}`);
+    }
+  }
+  return hits;
+};
+
+describe("layoutPlanDag grouping", () => {
+  it("keeps a node that awaits one prerequisite directly beside it on the same line", () => {
+    const plan = makePlan(
+      [
+        makeNode("a", 1),
+        makeNode("b", 2),
+        makeNode("c", 3),
+        makeNode("x", 4),
+        makeNode("y", 5),
+        makeNode("z", 6),
+      ],
+      [
+        makeEdge("a", "b"),
+        makeEdge("b", "c"),
+        makeEdge("x", "y"),
+        makeEdge("c", "z"),
+        makeEdge("y", "z"),
+      ],
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 6);
+      const byId = nodesById(layout);
+      const cross = (id: string) => crossCenter(byId.get(id)!, orientation);
+      for (const [pred, node] of [
+        ["a", "b"],
+        ["b", "c"],
+        ["x", "y"],
+      ] as const) {
+        expect(byId.get(node)!.rank).toBe(byId.get(pred)!.rank + 1);
+        expect(cross(node)).toBe(cross(pred));
+      }
+      expect(byId.get("x")!.rank).toBe(1);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+    }
+  });
+
+  it("places two prerequisites of one node next to each other and centers the node between them", () => {
+    const plan = makePlan(
+      [
+        makeNode("p1", 1),
+        makeNode("o1", 2),
+        makeNode("p2", 3),
+        makeNode("o2", 4),
+        makeNode("c", 5),
+      ],
+      [makeEdge("p1", "c"), makeEdge("p2", "c"), makeEdge("o1", "o2")],
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 5);
+      const byId = nodesById(layout);
+      const p1 = byId.get("p1")!;
+      const p2 = byId.get("p2")!;
+      expect(Math.abs(p1.order - p2.order)).toBe(1);
+      expect(Math.abs(crossCenter(p1, orientation) - crossCenter(p2, orientation))).toBe(
+        crossSizeOf(orientation) + CROSS_GAP,
+      );
+      expect(crossCenter(byId.get("c")!, orientation)).toBe(
+        (crossCenter(p1, orientation) + crossCenter(p2, orientation)) / 2,
+      );
+    }
+  });
+
+  it("stacks two nodes that await the same two prerequisites symmetrically without overlap", () => {
+    const plan = makePlan(
+      [makeNode("p1", 1), makeNode("p2", 2), makeNode("c1", 3), makeNode("c2", 4)],
+      [makeEdge("p1", "c1"), makeEdge("p2", "c1"), makeEdge("p1", "c2"), makeEdge("p2", "c2")],
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 4);
+      const byId = nodesById(layout);
+      const cross = (id: string) => crossCenter(byId.get(id)!, orientation);
+      expect(Math.abs(cross("c1") - cross("c2"))).toBeGreaterThanOrEqual(
+        crossSizeOf(orientation) + CROSS_GAP,
+      );
+      expect((cross("c1") + cross("c2")) / 2).toBe((cross("p1") + cross("p2")) / 2);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+    }
+  });
+
+  it("pulls a short branch right to hug the gate it shares with a longer chain", () => {
+    const plan = makePlan(
+      [
+        makeNode("a1", 1),
+        makeNode("a2", 2),
+        makeNode("a3", 3),
+        makeNode("a4", 4),
+        makeNode("b1", 5),
+        makeNode("b2", 6),
+        makeNode("gate", 7),
+      ],
+      [
+        makeEdge("a1", "a2"),
+        makeEdge("a2", "a3"),
+        makeEdge("a3", "a4"),
+        makeEdge("a4", "gate"),
+        makeEdge("b1", "b2"),
+        makeEdge("b2", "gate"),
+      ],
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 7);
+      const byId = nodesById(layout);
+      expect(byId.get("gate")!.rank).toBe(4);
+      expect(byId.get("b2")!.rank).toBe(3);
+      expect(byId.get("b1")!.rank).toBe(2);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+    }
+  });
+
+  it("lays out a 50-node multi-wave plan with no overlapping cards and no edge through a card", () => {
+    const ids: Array<string> = [];
+    const edges: Array<PlanEdgeView> = [];
+    const add = (id: string, ...deps: Array<string>) => {
+      ids.push(id);
+      for (const dep of deps) edges.push(makeEdge(dep, id));
+    };
+    const range = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, i) => `${prefix}${String(i).padStart(2, "0")}`);
+    add("c0");
+    add("c1", "c0");
+    add("c2", "c1");
+    add("c3", "c2");
+    const roots = range("r", 15);
+    for (const root of roots) add(root);
+    add("g1", ...roots, "c3");
+    const wave = range("w", 10);
+    for (const id of wave) add(id, "g1");
+    add("s0", "w00");
+    add("s1", "s0");
+    add("s2", "s1");
+    add("b0");
+    add("b1", "b0");
+    add("g2", ...wave, "s2", "b1", "c1");
+    add("k0", "w03", "w04");
+    add("k1", "w03", "w04");
+    const finals = range("f", 10);
+    for (const [i, id] of finals.entries()) {
+      add(id, "g2", ...(i === 0 ? ["k0"] : i === 1 ? ["k1"] : []));
+    }
+    add("done", ...finals, "c0");
+    add("audit", "r07", "s1");
+    expect(ids).toHaveLength(50);
+    const plan = makePlan(
+      ids.map((id, i) => makeNode(id, i)),
+      edges,
+    );
+    const depsOf = new Map<string, Array<string>>();
+    for (const edge of edges)
+      depsOf.set(edge.nodeId, [...(depsOf.get(edge.nodeId) ?? []), edge.dependsOn]);
+
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 50);
+      expect(layout.hasCycles).toBe(false);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+      const byId = nodesById(layout);
+      const rankOf = (id: string) => byId.get(id)!.rank;
+      for (const root of roots) expect(rankOf(root)).toBe(rankOf("g1") - 1);
+      expect(rankOf("b1")).toBe(rankOf("g2") - 1);
+      expect(rankOf("b0")).toBe(rankOf("b1") - 1);
+      for (const [id, deps] of depsOf) {
+        if (deps.length === 1) expect(rankOf(id)).toBe(rankOf(deps[0]!) + 1);
+      }
+    }
+  });
+
+  it("keeps gates level across asymmetric multi-wave chains instead of drifting wave after wave", () => {
+    const waves = 5;
+    const ids: Array<string> = ["g0"];
+    const edges: Array<PlanEdgeView> = [];
+    for (let w = 1; w <= waves; w += 1) {
+      const gate = `g${w}`;
+      const prev = `g${w - 1}`;
+      for (let b = 0; b < 2; b += 1) {
+        const chain = [`w${w}d${b}a`, `w${w}d${b}b`, `w${w}d${b}c`];
+        ids.push(...chain);
+        edges.push(makeEdge(prev, chain[0]!), makeEdge(chain[0]!, chain[1]!));
+        edges.push(makeEdge(chain[1]!, chain[2]!), makeEdge(chain[2]!, gate));
+      }
+      for (let b = 0; b < 4; b += 1) {
+        const shallow = `w${w}s${b}`;
+        ids.push(shallow);
+        edges.push(makeEdge(prev, shallow), makeEdge(shallow, gate));
+      }
+      ids.push(gate);
+    }
+    const plan = makePlan(
+      ids.map((id, i) => makeNode(id, i)),
+      edges,
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, ids.length);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+      const byId = nodesById(layout);
+      const gateCenters = Array.from({ length: waves + 1 }, (_, w) =>
+        crossCenter(byId.get(`g${w}`)!, orientation),
+      );
+      expect(Math.abs(gateCenters[waves]! - gateCenters[0]!)).toBeLessThanOrEqual(100);
+      expect(Math.max(...gateCenters) - Math.min(...gateCenters)).toBeLessThanOrEqual(100);
+    }
+  });
+
+  it("runs long bypass edges and stacked parallel corridors as flat rails around a tall wave", () => {
+    const spine = Array.from({ length: 11 }, (_, i) => `s${i}`);
+    const wave = Array.from({ length: 10 }, (_, i) => `w${i}`);
+    const edges: Array<PlanEdgeView> = [];
+    for (let i = 1; i < spine.length; i += 1) {
+      if (i === 5 || i === 6) continue;
+      edges.push(makeEdge(spine[i - 1]!, spine[i]!));
+    }
+    for (const id of wave) edges.push(makeEdge("s4", id), makeEdge(id, "s6"));
+    const bypasses = [
+      ["s0", "s10"],
+      ["s0", "s9"],
+      ["s1", "s10"],
+    ] as const;
+    for (const [from, to] of bypasses) edges.push(makeEdge(from, to));
+    const ids = [...spine.filter((id) => id !== "s5"), ...wave];
+    const plan = makePlan(
+      ids.map((id, i) => makeNode(id, i)),
+      edges,
+    );
+    const rails = (layout: PlanDagLayout, edgeId: string): Array<number> => {
+      const edge = layout.edges.find((candidate) => candidate.id === edgeId)!;
+      const tokens = edge.path.trim().split(/\s+/);
+      const crosses: Array<number> = [];
+      for (let i = 0; i < tokens.length; i += 1) {
+        if (tokens[i] !== "C") continue;
+        crosses.push(Number(tokens[i + (layout.orientation === "vertical" ? 5 : 6)]));
+      }
+      return crosses.slice(0, -1);
+    };
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, ids.length);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+      for (const [from, to] of bypasses) {
+        const corridor = rails(layout, `${from}>${to}`);
+        expect(corridor.length).toBeGreaterThanOrEqual(7);
+        expect(new Set(corridor).size).toBe(1);
+      }
+    }
+  });
+
+  it("lays out zero-edge nodes in a compact shelf below the connected graph", () => {
+    const ids = ["root", ...Array.from({ length: 8 }, (_, i) => `m${i}`), "gate"];
+    const edges = [
+      ...ids.slice(1, 9).map((id) => makeEdge("root", id)),
+      ...ids.slice(1, 9).map((id) => makeEdge(id, "gate")),
+    ];
+    const loose = Array.from({ length: 6 }, (_, i) => `loose${i}`);
+    const plan = makePlan(
+      [...ids, ...loose].map((id, i) => makeNode(id, i)),
+      edges,
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, ids.length + loose.length);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+      const byId = nodesById(layout);
+      const connected = ids.map((id) => byId.get(id)!);
+      const shelf = loose.map((id) => byId.get(id)!);
+      const connectedBottom = Math.max(...connected.map((node) => node.y + node.height));
+      for (const node of shelf) expect(node.y).toBeGreaterThanOrEqual(connectedBottom);
+      expect(new Set(shelf.map((node) => node.y)).size).toBeLessThanOrEqual(2);
+      expect(new Set(shelf.map((node) => `${node.rank}:${node.order}`)).size).toBe(loose.length);
+    }
+  });
+
+  it("starts the shelf at the padding origin when every node is isolated", () => {
+    const plan = makePlan(Array.from({ length: 6 }, (_, i) => makeNode(`n${i}`, i)));
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 6);
+      expect(Math.min(...layout.nodes.map((node) => node.x))).toBe(16);
+      expect(Math.min(...layout.nodes.map((node) => node.y))).toBe(16);
+      expect(new Set(layout.nodes.map((node) => node.y)).size).toBe(2);
+    }
+  });
+
+  it("swaps adjacent nodes to remove a crossing that barycenter sweeps leave behind", () => {
+    const edgeList =
+      "u0>l0,u0>l3,u1>l1,u1>l2,u1>l5,u2>l2,u2>l3,u2>l4,u3>l2,u3>l3,u4>l2,u4>l3,u4>l5,u5>l0,u5>l3,u5>l4";
+    const pairs = edgeList.split(",").map((pair) => pair.split(">") as [string, string]);
+    const ids = ["u", "l"].flatMap((prefix) =>
+      Array.from({ length: 6 }, (_, i) => `${prefix}${i}`),
+    );
+    const plan = makePlan(
+      ids.map((id, i) => makeNode(id, i)),
+      pairs.map(([from, to]) => makeEdge(from, to)),
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      const orderOf = new Map(layout.nodes.map((node) => [node.nodeId, node.order] as const));
+      let crossings = 0;
+      for (const [i, [a, b]] of pairs.entries()) {
+        for (const [x, y] of pairs.slice(i + 1)) {
+          if ((orderOf.get(a)! - orderOf.get(x)!) * (orderOf.get(b)! - orderOf.get(y)!) < 0) {
+            crossings += 1;
+          }
+        }
+      }
+      expect(crossings).toBeLessThanOrEqual(8);
+    }
+  });
+
+  it("keeps cyclic plans readable in both orientations", () => {
+    const plan = makePlan(
+      [
+        makeNode("a", 1),
+        makeNode("b", 2),
+        makeNode("c", 3),
+        makeNode("d", 4),
+        makeNode("x", 5),
+        makeNode("loop", 6),
+      ],
+      [
+        makeEdge("a", "b"),
+        makeEdge("b", "c"),
+        makeEdge("c", "a"),
+        makeEdge("c", "d"),
+        makeEdge("x", "d"),
+        makeEdge("a", "d"),
+        makeEdge("loop", "loop"),
+      ],
+    );
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 6);
+      expect(layout.hasCycles).toBe(true);
+      expect(layout.edges.filter((edge) => edge.isBackEdge).map((edge) => edge.id)).toEqual([
+        "c<a",
+        "loop<loop",
+      ]);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+    }
   });
 });
 
@@ -552,6 +968,38 @@ describe("readyPlanNodeIds", () => {
     expect([...readyPlanNodeIds(plan)].toSorted()).toEqual(["other-slot", "spent"]);
   });
 
+  it("withholds nodes whose exclusive resource is held by a running node", () => {
+    const res = (id: PlanNodeId, over: Partial<PlanNodeView> = {}): PlanNodeView => ({
+      ...makeNode(id, 0),
+      exclusiveResource: "gpu",
+      ...over,
+    });
+    const held = makePlan([
+      res("holder", { status: "running" }),
+      res("waiting"),
+      res("other", { exclusiveResource: "db" }),
+      makeNode("plain", 1),
+    ]);
+    expect([...readyPlanNodeIds(held)].toSorted()).toEqual(["other", "plain"]);
+
+    const released = makePlan([
+      res("holder", { status: "done" }),
+      res("waiting"),
+      res("other", { exclusiveResource: "db" }),
+    ]);
+    expect([...readyPlanNodeIds(released)].toSorted()).toEqual(["other", "waiting"]);
+  });
+
+  it("excludes pending-review work nodes but keeps approved siblings and exempt kinds", () => {
+    const plan = makePlan([
+      { ...makeNode("pending", 0), reviewPending: true },
+      { ...makeNode("approved", 1), reviewPending: false },
+      makeNode("legacy", 2),
+      { ...makeNode("hf", 3, "hotfix"), reviewPending: true },
+    ]);
+    expect([...readyPlanNodeIds(plan)].toSorted()).toEqual(["approved", "hf", "legacy"]);
+  });
+
   it("ignores edges that reference missing nodes", () => {
     const plan = makePlan([makeNode("a", 0)], [makeEdge("ghost", "a")]);
     expect([...readyPlanNodeIds(plan)]).toEqual(["a"]);
@@ -579,6 +1027,80 @@ describe("readyPlanNodeIds", () => {
   });
 });
 
+describe("hideDonePlanView", () => {
+  const withStatus = (node: PlanNodeView, status: PlanNodeView["status"]): PlanNodeView => ({
+    ...node,
+    status,
+  });
+  const plan = {
+    ...makePlan(
+      [
+        withStatus(makeNode("d1", 0), "done"),
+        withStatus(makeNode("d2", 1), "done"),
+        withStatus(makeNode("ms", 2, "milestone"), "done"),
+        withStatus(makeNode("run", 3), "running"),
+        makeNode("pend", 4),
+        withStatus(makeNode("blk", 5), "blocked"),
+        withStatus(makeNode("fail", 6), "failed"),
+      ],
+      [
+        makeEdge("d1", "d2"),
+        makeEdge("d2", "ms"),
+        makeEdge("d2", "run"),
+        makeEdge("ms", "run"),
+        makeEdge("ms", "pend"),
+        makeEdge("run", "pend"),
+        makeEdge("pend", "blk"),
+        makeEdge("blk", "fail"),
+      ],
+    ),
+    counts: { ...emptyPlanView().counts, done: 3, running: 1, pending: 1, blocked: 1, failed: 1 },
+  };
+
+  it("drops done nodes and their edges but keeps the milestone anchor and active nodes", () => {
+    const view = hideDonePlanView(plan);
+    expect(view.nodes.map((node) => node.nodeId)).toEqual(["ms", "run", "pend", "blk", "fail"]);
+    expect(view.edges.map((edge) => [edge.dependsOn, edge.nodeId])).toEqual([
+      ["ms", "run"],
+      ["ms", "pend"],
+      ["run", "pend"],
+      ["pend", "blk"],
+      ["blk", "fail"],
+    ]);
+  });
+
+  it("leaves counts and the rest of the plan intact", () => {
+    const view = hideDonePlanView(plan);
+    expect(view).not.toBe(plan);
+    expect(view).toEqual({ ...plan, nodes: view.nodes, edges: view.edges });
+    expect(view.counts).toBe(plan.counts);
+  });
+
+  it("returns the same plan when nothing is done", () => {
+    const active = makePlan(
+      [makeNode("a", 0), makeNode("m", 1, "milestone")],
+      [makeEdge("a", "m")],
+    );
+    expect(hideDonePlanView(active)).toBe(active);
+    const milestoneOnly = makePlan([withStatus(makeNode("m", 0, "milestone"), "done")]);
+    expect(hideDonePlanView(milestoneOnly)).toBe(milestoneOnly);
+  });
+
+  it("still lays out and builds a tree once done nodes are gone", () => {
+    const view = hideDonePlanView(plan);
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(view, orientation);
+      assertValidLayout(layout, 5);
+      expect(layout.edges).toHaveLength(5);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+    }
+    const tree = buildPlanTree(view);
+    expect(tree.nodeCount).toBe(5);
+    expect(tree.roots.map((root) => root.nodeId)).toEqual(["ms"]);
+    expect(collectPrimaryIds(tree.roots).toSorted()).toEqual(["blk", "fail", "ms", "pend", "run"]);
+  });
+});
+
 describe("planCompletion and card chips", () => {
   const done = (over: Partial<PlanNodeView>): PlanNodeView => ({
     ...makeNode("x"),
@@ -600,6 +1122,42 @@ describe("planCompletion and card chips", () => {
     expect(planStatusLabel(done({}), false)).toBe("done");
     expect(planStatusLabel(makeNode("x"), true)).toBe("ready");
     expect(planStatusLabel(makeNode("x"), false)).toBe("pending");
+  });
+
+  it("emits a truncated resource chip right after the slot chip", () => {
+    const node: PlanNodeView = {
+      ...makeNode("x", 0, "review"),
+      reviewSlot: "a",
+      exclusiveResource: "gpu",
+    };
+    expect(planCardChips(node, "done", 0).map((chip) => chip.key)).toEqual(["slot", "resource"]);
+    const long = planCardChips(
+      { ...makeNode("z"), exclusiveResource: "a-very-long-resource" },
+      "pending",
+      0,
+    );
+    expect(long.map((chip) => chip.text)).toEqual(["res a-very-lo…"]);
+    const short = planCardChips({ ...makeNode("y"), exclusiveResource: "gpu" }, "pending", 0);
+    expect(short.map((chip) => [chip.key, chip.text])).toEqual([["resource", "res gpu"]]);
+  });
+
+  it("adds a review chip while a review is pending and the node is not done", () => {
+    const pending = { ...makeNode("x"), reviewPending: true };
+    expect(planCardChips(pending, "pending", 0).map((chip) => [chip.key, chip.text])).toEqual([
+      ["review", "review"],
+    ]);
+    expect(planCardChips({ ...pending, status: "done" }, "done", 0)).toEqual([]);
+    expect(planCardChips({ ...makeNode("x"), reviewPending: false }, "pending", 0)).toEqual([]);
+  });
+
+  it("adds a compacted count chip on milestones only", () => {
+    const milestone = { ...makeNode("m", 0, "milestone"), status: "done" as const };
+    expect(planCardChips({ ...milestone, compactedCount: 42 }, "done", 0)).toMatchObject([
+      { key: "compacted", text: "✓ 42" },
+    ]);
+    expect(planCardChips({ ...milestone, compactedCount: 0 }, "done", 0)[0]?.text).toBe("✓ 0");
+    expect(planCardChips(milestone, "done", 0)).toEqual([]);
+    expect(planCardChips({ ...makeNode("x"), compactedCount: 3 }, "pending", 0)).toEqual([]);
   });
 
   it("keeps chips in priority order and drops those that do not fit", () => {
@@ -626,7 +1184,13 @@ describe("planCompletion and card chips", () => {
 describe("planNodeTone", () => {
   it("colors cards by status", () => {
     expect(planNodeTone("done", "lane").card).toContain("fill-success/10");
-    expect(planNodeTone("running", "build").card).toContain("stroke-info/50");
+    expect(planNodeTone("running", "build")).toEqual({
+      card: "fill-orange-500/10 stroke-orange-500/50",
+      accent: "fill-orange-500",
+      pill: "fill-orange-500/15",
+      pillText: "fill-orange-700 dark:fill-orange-400",
+    });
+    expect(planNodeTone("running", "lane").accent).not.toBe(planNodeTone("blocked", "lane").accent);
     expect(planNodeTone("pending", "lane").accent).toContain("muted-foreground");
     expect(planNodeTone("failed", "lane").accent).toBe("fill-destructive");
     expect(planNodeTone("blocked", "lane").accent).toBe("fill-warning");
@@ -639,11 +1203,36 @@ describe("planNodeTone", () => {
     expect(ready.accent).toBe("fill-primary");
     expect(ready).not.toEqual(waiting);
     expect(planNodeTone("running", "lane", true)).toEqual(planNodeTone("running", "lane"));
-    expect(planNodeTone("pending", "decision", true).accent).toBe("fill-warning");
+    expect(planNodeTone("pending", "decision", true).accent).toBe("fill-purple-500");
   });
 
-  it("marks pending decisions amber", () => {
-    expect(planNodeTone("pending", "decision").accent).toBe("fill-warning");
+  it("tones hotfix warning while pending or running, then by status", () => {
+    const warning = planNodeTone("blocked", "lane");
+    expect(planNodeTone("pending", "hotfix")).toEqual(warning);
+    expect(planNodeTone("pending", "hotfix", true)).toEqual(warning);
+    expect(planNodeTone("running", "hotfix")).toEqual(warning);
+    expect(planNodeTone("done", "hotfix")).toEqual(planNodeTone("done", "lane"));
+    expect(planNodeTone("failed", "hotfix").accent).toBe("fill-destructive");
+    expect(planNodeTone("blocked", "hotfix")).toEqual(warning);
+  });
+
+  it("tones milestone success in every status", () => {
+    const success = planNodeTone("done", "lane");
+    for (const status of ["pending", "running", "done", "failed", "blocked"] as const) {
+      expect(planNodeTone(status, "milestone")).toEqual(success);
+    }
+  });
+
+  it("marks pending decisions bright purple", () => {
+    expect(planNodeTone("pending", "decision")).toEqual({
+      card: "fill-purple-500/12 stroke-purple-500/70",
+      accent: "fill-purple-500",
+      pill: "fill-purple-500/18",
+      pillText: "fill-purple-700 dark:fill-purple-300",
+    });
+    expect(planNodeTone("pending", "decision", true)).toEqual(planNodeTone("pending", "decision"));
     expect(planNodeTone("done", "decision").accent).toBe("fill-success");
+    expect(planNodeTone("blocked", "decision").accent).toBe("fill-warning");
+    expect(planNodeTone("pending", "lane").accent).not.toBe("fill-purple-500");
   });
 });

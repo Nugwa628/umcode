@@ -1,13 +1,14 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
+import { secondTick } from "@t3tools/client-runtime/clock";
 import {
   AuthOrchestrationOperateScope,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { use, useEffect, useState } from "react";
+import { use, useState, useSyncExternalStore } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -95,16 +96,19 @@ const steersOf = (steers: ReadonlyArray<ScriptTimelineSteer> | undefined, bar: T
     (steer) => steer.callName === bar.callName && steer.attemptIndex === bar.attempt,
   );
 
-/** A clock for running bars that ticks once a second, and only while something is running. */
-function useNow(live: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a timer is an external system; running bars grow with the clock
-  useEffect(() => {
-    if (!live) return;
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, [live]);
-  return now;
+const NO_SUBSCRIBE = () => () => {};
+
+/** The shared wall-clock second while live, so running bars grow; frozen at the run's end once ended. */
+function useNow(endedAt: string | null): number {
+  const live = endedAt === null;
+  const [mountedAt] = useState(() => Date.now());
+  const endedMs = live ? Number.NaN : Date.parse(endedAt);
+  const frozen = () => (Number.isNaN(endedMs) ? mountedAt : endedMs);
+  return useSyncExternalStore(
+    live ? secondTick.subscribe : NO_SUBSCRIBE,
+    live ? secondTick.getSnapshot : frozen,
+    live ? secondTick.getSnapshot : frozen,
+  );
 }
 
 function useOpenWorker(threadRef: ScopedThreadRef) {
@@ -344,8 +348,7 @@ export function TimelineView({
   readonly onSteer: (request: SteerRequest) => Promise<SteerOutcome>;
 }) {
   const canOperate = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
-  const live = timeline.endedAt === null;
-  const now = useNow(live);
+  const now = useNow(timeline.endedAt);
   const layout = buildTimelineLayout(timeline, now);
   return (
     <div className="flex flex-col gap-3 text-sm" aria-label="Script timeline" role="group">

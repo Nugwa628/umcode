@@ -117,6 +117,89 @@ class WorktreeSetupScriptFailedError extends Schema.TaggedError<WorktreeSetupScr
 }
 
 /** Runs that ended without completing: their provider turn may still project as running. */
+/** History a native session already holds, apart from the run being started. */
+export interface NativeHistoryScope {
+  readonly runId: RunId;
+  readonly providerThreadId: OrchestrationV2ProviderThread["id"];
+  readonly nativeInputRunIds: ReadonlySet<RunId>;
+  readonly legacyInputRunIds: ReadonlySet<RunId>;
+  readonly legacyRecoveredRunIds: ReadonlySet<RunId>;
+  readonly coveredItemIds: ReadonlySet<string>;
+  readonly deliveredItemIds: ReadonlySet<string>;
+}
+
+export function nativeHistoryTokens(
+  history: ReadonlyArray<OrchestrationV2TurnItem>,
+  scope: NativeHistoryScope,
+): number {
+  return history.reduce((sum, item) => {
+    const acceptedNatively =
+      item.providerThreadId === scope.providerThreadId &&
+      item.runId !== null &&
+      (scope.nativeInputRunIds.has(item.runId) ||
+        (scope.legacyInputRunIds.has(item.runId) &&
+          !scope.coveredItemIds.has(item.id) &&
+          !scope.legacyRecoveredRunIds.has(item.runId)));
+    if (item.runId === scope.runId || (!acceptedNatively && !scope.deliveredItemIds.has(item.id)))
+      return sum;
+    const historical = historicalMessage(item);
+    const nativeAttachments =
+      item.type === "user_message" && acceptedNatively
+        ? attachmentTokenAllowance(item.attachments)
+        : 0;
+    return (
+      sum + (historical === null ? 0 : estimateTextTokens(historical.text)) + nativeAttachments
+    );
+  }, 0);
+}
+
+/** `nativeHistoryTokens` over the thread's history, reading only the rows it can count. */
+export const estimateNativeHistoryTokens = Effect.fn(
+  "ProviderTurnStartService.estimateNativeHistoryTokens",
+)(function* (
+  store: ProjectionStore.ProjectionStoreV2["Service"],
+  threadId: ThreadId,
+  scope: NativeHistoryScope,
+) {
+  const history = yield* store.getTurnStartHistory(
+    threadId,
+    [...scope.nativeInputRunIds, ...scope.legacyInputRunIds],
+    { turnItemIds: [...scope.deliveredItemIds] },
+  );
+  return nativeHistoryTokens(history, scope);
+});
+
+/** History a resume-fallback summary covers: kept runs from the context boundary up to `before`. */
+export const readRecoveryHistory = Effect.fn("ProviderTurnStartService.readRecoveryHistory")(
+  function* (
+    store: ProjectionStore.ProjectionStoreV2["Service"],
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+    before: Pick<OrchestrationV2Run, "ordinal">,
+  ) {
+    const boundary = contextBoundaryOrdinal({
+      runs,
+      turnItems: yield* store.getFreshRunPrompts(
+        threadId,
+        runs.filter((source) => source.freshContext === true),
+      ),
+    });
+    const history = yield* store.getTurnStartHistory(
+      threadId,
+      runs
+        .filter(
+          (source) =>
+            source.ordinal >= boundary &&
+            source.ordinal < before.ordinal &&
+            source.status !== "rolled_back",
+        )
+        .map((source) => source.id),
+      { runless: boundary === 0 },
+    );
+    return { boundary, history };
+  },
+);
+
 const NON_COMPLETING_TERMINAL_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
   "failed",
   "interrupted",
@@ -1524,31 +1607,17 @@ export const layer: Layer.Layer<
             .map((source) => source.id),
         );
         // Row identity survives recovery; only accepted native input and delivered history occupy the new session.
-        const nativeContextEstimate = Effect.gen(function* () {
-          return sameNativeThread
-            ? (yield* projectionStore.getTurnStartHistory(input.threadId)).reduce((sum, item) => {
-                const acceptedNatively =
-                  item.providerThreadId === providerThread.id &&
-                  item.runId !== null &&
-                  (nativeInputRunIds.has(item.runId) ||
-                    (legacyInputRunIds.has(item.runId) &&
-                      !coveredItemIds.has(item.id) &&
-                      !legacyRecoveredRunIds.has(item.runId)));
-                if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
-                  return sum;
-                const historical = historicalMessage(item);
-                const nativeAttachments =
-                  item.type === "user_message" && acceptedNatively
-                    ? attachmentTokenAllowance(item.attachments)
-                    : 0;
-                return (
-                  sum +
-                  (historical === null ? 0 : estimateTextTokens(historical.text)) +
-                  nativeAttachments
-                );
-              }, 0)
-            : 0;
-        });
+        const nativeContextEstimate = sameNativeThread
+          ? estimateNativeHistoryTokens(projectionStore, input.threadId, {
+              runId: run.id,
+              providerThreadId: providerThread.id,
+              nativeInputRunIds,
+              legacyInputRunIds,
+              legacyRecoveredRunIds,
+              coveredItemIds,
+              deliveredItemIds,
+            })
+          : Effect.succeed(0);
         const modelContextWindow =
           knownModelWindow ??
           (handoffUsage !== null || reuseTelemetry ? previousUsage?.maxTokens : undefined);
@@ -1659,8 +1728,12 @@ export const layer: Layer.Layer<
             type: "provider_resume_fallback",
           });
           const createdAt = yield* DateTime.now;
-          const history = yield* projectionStore.getTurnStartHistory(input.threadId);
-          const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
+          const { boundary, history } = yield* readRecoveryHistory(
+            projectionStore,
+            input.threadId,
+            projection.runs,
+            run,
+          );
           const from = Math.max(1, boundary);
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
@@ -1680,17 +1753,7 @@ export const layer: Layer.Layer<
                     projection.thread,
                   )
                 : []),
-              ...history.filter((item) =>
-                item.runId === null
-                  ? boundary === 0
-                  : projection.runs.some(
-                      (source) =>
-                        source.id === item.runId &&
-                        source.ordinal >= boundary &&
-                        source.ordinal < run.ordinal &&
-                        source.status !== "rolled_back",
-                    ),
-              ),
+              ...history,
             ],
             createdAt,
           });

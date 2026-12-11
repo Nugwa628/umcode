@@ -3,17 +3,20 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { attemptKeyOf } from "../workflows/names.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
-import { bubbledKey, reconcile } from "./bubbleUp.ts";
+import { pendingParents, queued } from "./bubbleQueue.ts";
+import { bubbledKey, bubbleLayer, reconcile, requestBubble } from "./bubbleUp.ts";
+import { makeLayer as makeHubLayer } from "./opsHub.ts";
 import { deliver } from "./outbox.ts";
 import { putMember } from "./membershipCache.ts";
 import { endMember, member, Phase3World, seedTodos } from "./phase3.testkit.ts";
 import { layerMemory, OrchStore, OrchStoreError, type OutboxRow } from "./store.ts";
 import { statusNoteFor } from "./status.ts";
-import { layerWithRoots } from "./testkit.ts";
+import { FakeRouting, layerWithRoots } from "./testkit.ts";
 import { isOpenTodo } from "./todoStore.ts";
 import { afterAgentWrite, logTodo, ownerTodoAction, upsertTodo } from "./todos.ts";
 
@@ -22,8 +25,14 @@ const CHILD = "thread:bub-child";
 const OTHER = "thread:bub-other";
 const GRAND = "thread:bub-grand";
 
-const provide = (world: Phase3World, base: typeof layerMemory = layerMemory) =>
-  Effect.provide(Layer.mergeAll(layerWithRoots([ROOT], base), world.layer));
+const provide = (world: Phase3World, base: typeof layerMemory = layerMemory) => {
+  const services = Layer.mergeAll(
+    layerWithRoots([ROOT], base),
+    world.layer,
+    new FakeRouting().layer(),
+  );
+  return Effect.provide(makeHubLayer().pipe(Layer.provideMerge(services)));
+};
 
 const openOn = (threadId: string) =>
   Effect.gen(function* () {
@@ -711,3 +720,265 @@ it.effect(
     }).pipe(provide(world));
   },
 );
+
+const spied = (world: Phase3World) => {
+  const subagentReads = new Map<string, number>();
+  const metaManyCalls: Array<number> = [];
+  const gate: { afterChildrenRead: Effect.Effect<void> | null } = { afterChildrenRead: null };
+  const store = Layer.effect(
+    OrchStore,
+    Effect.map(OrchStore, (inner) =>
+      OrchStore.of({
+        ...inner,
+        metaMany: (keys) => {
+          metaManyCalls.push(keys.length);
+          return inner.metaMany(keys);
+        },
+        membersByParent: (parentThreadId) =>
+          inner
+            .membersByParent(parentThreadId)
+            .pipe(Effect.tap(() => gate.afterChildrenRead ?? Effect.void)),
+      }),
+    ),
+  ).pipe(Layer.provide(layerMemory));
+  const threads = Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.map(ThreadManagementService.ThreadManagementService, (inner) =>
+      ThreadManagementService.ThreadManagementService.of({
+        ...inner,
+        getThreadRecords: (id, fields, filter) => {
+          if ((fields as ReadonlyArray<string>).includes("subagents"))
+            subagentReads.set(String(id), (subagentReads.get(String(id)) ?? 0) + 1);
+          return inner.getThreadRecords(id, fields, filter);
+        },
+      }),
+    ),
+  ).pipe(Layer.provide(world.layer));
+  return {
+    subagentReads,
+    metaManyCalls,
+    gate,
+    layer: Layer.mergeAll(layerWithRoots([ROOT], store), threads),
+  };
+};
+
+const reset = Effect.sync(() => {
+  pendingParents.clear();
+  queued.clear();
+});
+
+it.effect("already bubbled episodes cost one record read and one metaMany call per pass", () => {
+  const world = new Phase3World().idle(ROOT);
+  ended(world, CHILD, "task-c");
+  const spy = spied(world);
+  return Effect.gen(function* () {
+    yield* reset;
+    const store = yield* OrchStore;
+    yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
+    yield* endMember(CHILD);
+    yield* store.setMeta(bubbledKey(`${CHILD}:task-c`), "2026-12-04T00:00:00.000Z");
+    expect(yield* reconcile(ROOT)).toEqual([]);
+    expect(spy.subagentReads.get(ROOT)).toBe(1);
+    expect(spy.metaManyCalls).toEqual([1]);
+    expect(pendingParents.has(ROOT)).toBe(false);
+    ended(world, OTHER, "task-o");
+    yield* member(OTHER, ROOT, ROOT, { taskId: "task-o" });
+    yield* endMember(OTHER);
+    expect(yield* reconcile(ROOT)).toHaveLength(1);
+    expect(spy.subagentReads.get(ROOT)).toBe(2);
+    expect(spy.metaManyCalls).toEqual([1, 2]);
+  }).pipe(Effect.provide(spy.layer));
+});
+
+it.effect("a parent stays pending while a child is unfinished and leaves once all bubbled", () => {
+  const world = new Phase3World().idle(ROOT).working(CHILD);
+  world.task(ROOT, { id: "task-c", childThreadId: CHILD, status: "running" });
+  return Effect.gen(function* () {
+    yield* reset;
+    yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
+    yield* reconcile(ROOT);
+    expect(pendingParents.has(ROOT)).toBe(true);
+    world.idle(CHILD).task(ROOT, {
+      id: "task-c",
+      childThreadId: CHILD,
+      status: "completed",
+      result: "done",
+    });
+    yield* endMember(CHILD);
+    expect(yield* reconcile(ROOT)).toHaveLength(1);
+    expect(pendingParents.has(ROOT)).toBe(false);
+  }).pipe(provide(world));
+});
+
+it.effect("a terminal child event adds its parent to the pending set and the queue", () =>
+  Effect.gen(function* () {
+    yield* reset;
+    requestBubble(ROOT);
+    expect([...pendingParents.keys()]).toEqual([ROOT]);
+    expect([...queued]).toEqual([ROOT]);
+  }),
+);
+
+it.effect(
+  "boot seeds the set from candidates, settled ones drop out, and each tick reconciles only pending parents",
+  () => {
+    const MID_A = "thread:bub-mid-a";
+    const MID_B = "thread:bub-mid-b";
+    const LEAF_A = "thread:bub-leaf-a";
+    const LEAF_B = "thread:bub-leaf-b";
+    const DONE_PARENT = "thread:bub-done-parent";
+    const DONE_CHILD = "thread:bub-done-child";
+    const world = new Phase3World().idle(ROOT);
+    for (const [mid, leaf] of [
+      [MID_A, LEAF_A],
+      [MID_B, LEAF_B],
+    ] as const) {
+      world
+        .working(mid)
+        .working(leaf)
+        .task(ROOT, { id: `task-${mid}`, childThreadId: mid, status: "running" })
+        .task(mid, { id: `task-${leaf}`, childThreadId: leaf, status: "running" });
+    }
+    world
+      .idle(DONE_PARENT)
+      .idle(DONE_CHILD)
+      .task(ROOT, { id: "task-done-parent", childThreadId: DONE_PARENT, status: "completed" })
+      .task(DONE_PARENT, { id: "task-done-child", childThreadId: DONE_CHILD, status: "completed" });
+    const spy = spied(world);
+    return Effect.gen(function* () {
+      yield* reset;
+      const store = yield* OrchStore;
+      for (const [mid, leaf] of [
+        [MID_A, LEAF_A],
+        [MID_B, LEAF_B],
+      ] as const) {
+        yield* member(mid, ROOT, ROOT, { taskId: `task-${mid}` });
+        yield* member(leaf, mid, ROOT, { taskId: `task-${leaf}` });
+      }
+      yield* member(DONE_PARENT, ROOT, ROOT, { taskId: "task-done-parent" });
+      yield* member(DONE_CHILD, DONE_PARENT, ROOT, { taskId: "task-done-child" });
+      yield* endMember(DONE_PARENT);
+      yield* endMember(DONE_CHILD);
+      const at = "2026-12-04T00:00:00.000Z";
+      yield* store.setMeta(bubbledKey(`${DONE_PARENT}:task-done-parent`), at);
+      yield* store.setMeta(bubbledKey(`${DONE_CHILD}:task-done-child`), at);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* Layer.build(bubbleLayer);
+          yield* TestClock.adjust("1 second");
+          const pending = [ROOT, MID_A, MID_B];
+          expect([...pendingParents.keys()].toSorted()).toEqual(pending.toSorted());
+          expect([...spy.subagentReads.keys()].toSorted()).toEqual(
+            [...pending, DONE_PARENT].toSorted(),
+          );
+          spy.subagentReads.clear();
+          yield* TestClock.adjust("1 minute");
+          expect([...spy.subagentReads.entries()].toSorted()).toEqual(
+            pending.toSorted().map((id) => [id, 1]),
+          );
+        }),
+      );
+    }).pipe(Effect.provide(spy.layer));
+  },
+);
+
+it.effect(
+  "a parent dropped without a pass is re-seeded and reconciled after 10 minutes, not before",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(CHILD);
+    world.task(ROOT, { id: "task-c", childThreadId: CHILD, status: "running" });
+    const spy = spied(world);
+    return Effect.gen(function* () {
+      yield* reset;
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* Layer.build(bubbleLayer);
+          yield* TestClock.adjust("1 second");
+          expect(spy.subagentReads.get(ROOT)).toBe(1);
+          pendingParents.delete(ROOT);
+          queued.clear();
+          spy.subagentReads.clear();
+          yield* TestClock.adjust("598 seconds");
+          expect(spy.subagentReads.size).toBe(0);
+          expect(pendingParents.has(ROOT)).toBe(false);
+          yield* TestClock.adjust("2 seconds");
+          expect(spy.subagentReads.get(ROOT)).toBe(1);
+          expect(pendingParents.has(ROOT)).toBe(true);
+        }),
+      );
+    }).pipe(Effect.provide(spy.layer));
+  },
+);
+
+it.effect("a reused child whose member task_id lags still bubbles its second episode", () => {
+  const world = new Phase3World().idle(ROOT);
+  ended(world, CHILD, "task-1");
+  return Effect.gen(function* () {
+    yield* reset;
+    const store = yield* OrchStore;
+    yield* member(CHILD, ROOT, ROOT, { taskId: "task-1" });
+    yield* endMember(CHILD);
+    expect(yield* reconcile(ROOT)).toMatchObject([{ episode: `${CHILD}:task-1` }]);
+    yield* upsertTodo(store, CHILD, { id: "late", title: "Late" });
+    ended(world, CHILD, "task-2");
+    yield* endMember(CHILD);
+    expect(yield* store.getMember(CHILD)).toMatchObject({ taskId: "task-1" });
+    expect(yield* reconcile(ROOT)).toMatchObject([{ episode: `${CHILD}:task-2`, moved: 1 }]);
+    expect((yield* openOn(ROOT)).map((row) => row.title)).toEqual(["Late"]);
+  }).pipe(provide(world));
+});
+
+it.effect("the boot seed finds a lagging reused child's unbubbled episode after a restart", () => {
+  const world = new Phase3World().idle(ROOT);
+  ended(world, CHILD, "task-1");
+  return Effect.gen(function* () {
+    yield* reset;
+    const store = yield* OrchStore;
+    yield* member(CHILD, ROOT, ROOT, { taskId: "task-1" });
+    yield* endMember(CHILD);
+    yield* reconcile(ROOT);
+    yield* upsertTodo(store, CHILD, { id: "late", title: "Late" });
+    ended(world, CHILD, "task-2");
+    yield* reset;
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Layer.build(bubbleLayer);
+        yield* TestClock.adjust("1 second");
+        expect((yield* openOn(ROOT)).map((row) => row.title)).toEqual(["Late"]);
+        expect(yield* store.getMeta(bubbledKey(`${CHILD}:task-2`))).not.toBeNull();
+      }),
+    );
+  }).pipe(provide(world));
+});
+
+it.effect("a stale pass never evicts a parent re-requested or found pending while it ran", () => {
+  const world = new Phase3World().idle(ROOT).working(CHILD);
+  world.task(ROOT, { id: "task-c", childThreadId: CHILD, status: "running" });
+  const spy = spied(world);
+  const stalePass = Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    spy.gate.afterChildrenRead = Deferred.succeed(entered, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+    );
+    const fiber = yield* reconcile(ROOT).pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.await(entered);
+    spy.gate.afterChildrenRead = null;
+    return Deferred.succeed(release, undefined).pipe(Effect.andThen(Fiber.join(fiber)));
+  });
+  return Effect.gen(function* () {
+    yield* reset;
+    const finish = yield* stalePass;
+    requestBubble(ROOT);
+    expect(yield* finish).toEqual([]);
+    expect(pendingParents.has(ROOT)).toBe(true);
+    expect(yield* reconcile(ROOT)).toEqual([]);
+    expect(pendingParents.has(ROOT)).toBe(false);
+    const finishAgain = yield* stalePass;
+    yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
+    yield* reconcile(ROOT);
+    expect(yield* finishAgain).toEqual([]);
+    expect(pendingParents.has(ROOT)).toBe(true);
+  }).pipe(Effect.provide(spy.layer));
+});

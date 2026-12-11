@@ -6,19 +6,32 @@ import { m, type MessageResolver } from "../../i18n/messages";
 export interface UserMessageIntentBadgePresentation {
   readonly label: string;
   readonly accessibilityLabel: string;
+  /** Set when the unread steer can be delivered now by interrupting the run. */
+  readonly accessibilityHint?: string;
+}
+
+export function isUnreadSteer(
+  intent: OrchestrationV2UserMessageInputIntent | undefined,
+  unread: boolean,
+): boolean {
+  return unread && (intent === "steer" || intent === "promoted_queued_to_steer");
 }
 
 export function resolveUserMessageIntentBadge(
   intent: OrchestrationV2UserMessageInputIntent | undefined,
   unread = false,
+  interruptible = false,
   resolve: MessageResolver = m,
 ): UserMessageIntentBadgePresentation | null {
-  if (unread && (intent === "steer" || intent === "promoted_queued_to_steer")) {
+  if (isUnreadSteer(intent, unread)) {
     return {
       label: resolve(msg("Steer · waiting to be read")),
       accessibilityLabel: resolve(
         msg("Steer waiting for the agent to read it after the running command finishes"),
       ),
+      ...(interruptible
+        ? { accessibilityHint: resolve(msg("Tap to interrupt and deliver it now")) }
+        : {}),
     };
   }
   switch (intent) {

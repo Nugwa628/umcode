@@ -29,7 +29,9 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { Tool } from "effect/ai";
 
+import * as McpInvocationContext from "../../../mcp/McpInvocationContext.ts";
 import type { McpInvocationScope } from "../../../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../../../mcp/McpToolAccess.ts";
 import { liveThreadShell } from "../../../mcp/McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "../../../mcp/OrchestratorMcpService.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -42,13 +44,17 @@ import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskServ
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
+import { resourceHeldText } from "../admission.ts";
 import { delegateRouted, failoverClientRequestId } from "../delegate.ts";
 import { applyMode } from "../membership.ts";
+import { initPlan, resetPlanRuntimeForTests } from "../plan.ts";
+import { member, Phase3World } from "../phase3.testkit.ts";
+import { approvePlanForTest } from "../planV9.testkit.ts";
 import { OrchStore } from "../store.ts";
 import { layerMemoryBare, layerWithRoots } from "../testkit.ts";
 import type { RoleChainEntry } from "../wire.ts";
 import { resetLiveRolesForTests } from "./cache.ts";
-import { OrchRolesToolkit } from "./mcp.ts";
+import { OrchRolesToolkit, rolesHandlersLayer } from "./mcp.ts";
 import { resetRolesSnapshotForTests, saveRole } from "./store.ts";
 
 const parentThreadId = ThreadId.make("thread:roles-parent");
@@ -738,5 +744,413 @@ describe("tool schemas", () => {
   it("keeps t3_orch_roles read-only and t3_orch_delegate destructive like delegate_task", () => {
     expect(Context.get(tools.t3_orch_roles.annotations, Tool.Readonly)).toBe(true);
     expect(Context.get(tools.t3_orch_delegate.annotations, Tool.Destructive)).toBe(true);
+  });
+});
+
+const PART_ROOT = "thread:part-root";
+const PART_LEAD = "thread:part-lead";
+const PART_LEAD_DEEP = "thread:part-lead-deep";
+const PART_FANOUT = "thread:part-fanout";
+const PART_FANOUT_SHARD = "thread:part-fanout-shard";
+const WORKER_SLUG = "mechanical-implementer";
+
+const partSubagentOf = (parent: string) =>
+  ({
+    lineage: {
+      rootThreadId: ThreadId.make(PART_ROOT),
+      parentThreadId: ThreadId.make(parent),
+      relationshipToParent: "subagent",
+    },
+  }) as never;
+
+const partThreadsLayer = Layer.effect(
+  ThreadManagementService.ThreadManagementService,
+  Effect.map(ThreadManagementService.ThreadManagementService, (service) => ({
+    ...service,
+    hasReceipt: () => Effect.succeed(false),
+  })),
+).pipe(
+  Layer.provide(
+    new Phase3World()
+      .working(PART_ROOT)
+      .working(PART_LEAD, partSubagentOf(PART_ROOT))
+      .working(PART_LEAD_DEEP, partSubagentOf(PART_LEAD))
+      .working(PART_FANOUT, partSubagentOf(PART_ROOT))
+      .working(PART_FANOUT_SHARD, partSubagentOf(PART_FANOUT)).layer,
+  ),
+);
+
+const partLayer = McpToolAccess.HandlersLayer.layer(rolesHandlersLayer).pipe(
+  Layer.provideMerge(
+    Layer.mergeAll(
+      partThreadsLayer,
+      layerWithRoots([PART_ROOT]),
+      Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+        delegateTask: () =>
+          Effect.succeed({
+            taskId: NodeId.make("node:part-task"),
+            childThreadId: ThreadId.make("thread:part-child"),
+            childRunId: null,
+            childNodeId: NodeId.make("node:part-child-root"),
+            status: "running",
+            workState: "working",
+            hasPendingChildRuns: false,
+            latestTerminalRunId: null,
+            latestTerminalStatus: null,
+            latestTerminalSummary: null,
+            latestTerminalResultContextTransferId: null,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5",
+            summary: null,
+            resultContextTransferId: null,
+            hasPendingQuestion: false,
+            pendingApproval: null,
+            waitTimedOut: false,
+          } as never),
+      }),
+      ServerSettings.layerTest(settings),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.succeed([]),
+        refreshInstance: () => Effect.succeed([]),
+        refreshWorkspaceSnapshot: () => Effect.succeed([]),
+      }),
+      Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+        list: () => Effect.succeed([]),
+        get: (instanceId) => Effect.succeed({ instanceId } as never),
+      }),
+      Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+    ),
+  ),
+);
+
+const partSetup = Effect.gen(function* () {
+  resetRolesSnapshotForTests();
+  resetLiveRolesForTests();
+  resetPlanRuntimeForTests();
+  yield* member(PART_LEAD, PART_ROOT, PART_ROOT, { roleSlug: "lead", roleSource: "orch_delegate" });
+  yield* member(PART_LEAD_DEEP, PART_LEAD, PART_ROOT, {
+    roleSlug: "lead",
+    roleSource: "orch_delegate",
+  });
+  yield* member(PART_FANOUT, PART_ROOT, PART_ROOT, {
+    roleSlug: "fanout-orchestrator",
+    roleSource: "orch_delegate",
+  });
+  yield* member(PART_FANOUT_SHARD, PART_FANOUT, PART_ROOT, {
+    roleSlug: "fanout-orchestrator",
+    roleSource: "orch_delegate",
+  });
+});
+
+const callPartTool = (
+  tool: "t3_orch_roles" | "t3_orch_delegate",
+  threadId: string,
+  params: Record<string, unknown>,
+) =>
+  Effect.gen(function* () {
+    const toolkit = yield* OrchRolesToolkit;
+    const parts = yield* toolkit
+      .handle(tool, params as never)
+      .pipe(Stream.unwrap, Stream.runCollect);
+    return parts.at(-1)!;
+  }).pipe(
+    Effect.provideService(McpInvocationContext.McpInvocationContext, {
+      environmentId: EnvironmentId.make("environment:part"),
+      requestNamespace: `provider:${threadId}`,
+      thread: {
+        threadId: ThreadId.make(threadId),
+        providerSessionId: `provider:${threadId}`,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+      client: undefined,
+      capabilities: new Set(["orchestration" as const]),
+      issuedAt: 0,
+    } as never),
+  );
+
+const delegatePart = (threadId: string, role: string, extra: Record<string, unknown> = {}) =>
+  callPartTool("t3_orch_delegate", threadId, { role, task: "Apply the recipe.", ...extra }).pipe(
+    Effect.map((last) => {
+      expect(last.isFailure, role).toBe(true);
+      return String((last.result as OrchestratorMcpFailure).message);
+    }),
+  );
+
+const decodeRolesResult = Schema.decodeUnknownSync(
+  OrchRolesToolkit.tools.t3_orch_roles.successSchema,
+);
+
+const visibleRoles = (threadId: string) =>
+  callPartTool("t3_orch_roles", threadId, {}).pipe(
+    Effect.map((last) => {
+      expect(last.isFailure).toBe(false);
+      return decodeRolesResult(last.result).roles;
+    }),
+  );
+
+describe("fan-out worker parts through the orchestration handlers", () => {
+  it.effect("shows the worker part, tagged with its owner, only to the fan-out", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      for (const threadId of [PART_ROOT, PART_LEAD]) {
+        const roles = yield* visibleRoles(threadId);
+        expect(
+          roles.map((role) => role.slug),
+          threadId,
+        ).not.toContain(WORKER_SLUG);
+        expect(
+          roles.every((role) => !("ownedBy" in role)),
+          threadId,
+        ).toBe(true);
+      }
+      const seen = yield* visibleRoles(PART_FANOUT);
+      expect(seen.find((role) => role.slug === WORKER_SLUG)).toMatchObject({
+        ownedBy: "fanout-orchestrator",
+      });
+      expect(seen.filter((role) => role.slug !== WORKER_SLUG)).toHaveLength(
+        (yield* visibleRoles(PART_ROOT)).length,
+      );
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("refuses the worker part from the root and a lead, naming the fan-out owner", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      for (const threadId of [PART_ROOT, PART_LEAD]) {
+        const message = yield* delegatePart(threadId, WORKER_SLUG);
+        expect(message, threadId).toContain(
+          "`mechanical-implementer` is the worker part of `fanout-orchestrator`; only a fanout-orchestrator launches it.",
+        );
+      }
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("lets a depth-1 fan-out launch a depth-2 fan-out shard", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      const last = yield* callPartTool("t3_orch_delegate", PART_FANOUT, {
+        role: "fanout-orchestrator",
+        task: "Shard the sweep.",
+      });
+      expect(last.isFailure, JSON.stringify(last.result)).toBe(false);
+      expect(last.result).toMatchObject({
+        taskId: "node:part-task",
+        route: { roleSlug: "fanout-orchestrator" },
+      });
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("refuses a depth-2 fan-out launching another fan-out and names its worker part", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      expect(yield* delegatePart(PART_FANOUT_SHARD, "fanout-orchestrator")).toContain(
+        "You are a fan-out; launch lanes as `mechanical-implementer`, not another fan-out.",
+      );
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("refuses a fan-out the child depth cannot let delegate", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      expect(yield* delegatePart(PART_LEAD_DEEP, "fanout-orchestrator")).toContain(
+        "`fanout-orchestrator` must launch its workers, but a child here is at depth 3 of 3 and cannot delegate.",
+      );
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("lets the fan-out past the launch gate for its own worker part", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      const last = yield* callPartTool("t3_orch_delegate", PART_FANOUT, {
+        role: WORKER_SLUG,
+        task: "Apply the recipe.",
+      });
+      expect(last.isFailure, JSON.stringify(last.result)).toBe(false);
+      expect(last.result).toMatchObject({
+        taskId: "node:part-task",
+        route: { roleSlug: WORKER_SLUG },
+      });
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("never lists the worker part in an unknown-role error, except to its owner", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      for (const threadId of [PART_ROOT, PART_LEAD]) {
+        const message = yield* delegatePart(threadId, "ghost-role");
+        expect(message, threadId).toContain("Unknown role ghost-role. Roles: ");
+        expect(message, threadId).not.toContain(WORKER_SLUG);
+        expect(message, threadId).toContain("fanout-orchestrator");
+      }
+      expect(yield* delegatePart(PART_FANOUT, "ghost-role")).toContain(WORKER_SLUG);
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("leaves a plan node unbound when the launch is refused", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      const store = yield* OrchStore;
+      const view = yield* initPlan({
+        rootThreadId: PART_ROOT,
+        callerId: PART_ROOT,
+        title: "Part gate",
+        nodes: [{ nodeId: "seam-a", title: "Seam A", kind: "seam" }],
+      });
+      const planId = view.plan!.planId;
+      yield* approvePlanForTest(PART_ROOT, planId);
+      const before = yield* store.plans.getNode(planId, "seam-a");
+      const message = yield* delegatePart(PART_ROOT, WORKER_SLUG, { planNodeId: "seam-a" });
+      expect(message).toContain("is the worker part of `fanout-orchestrator`");
+      const after = yield* store.plans.getNode(planId, "seam-a");
+      expect(after).toEqual(before);
+      expect(after).toMatchObject({ status: "pending", threadId: null });
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect(
+    "replays a recorded clientRequestId through t3_orch_delegate even if maxDepth shrinks",
+    () =>
+      Effect.gen(function* () {
+        yield* partSetup;
+        const store = yield* OrchStore;
+        const first = yield* callPartTool("t3_orch_delegate", PART_LEAD, {
+          role: "fanout-orchestrator",
+          task: "Apply the recipe.",
+          clientRequestId: "fanout-replay-1",
+        });
+        expect(first.isFailure).toBe(false);
+        const mode = (yield* store.getMode(PART_ROOT))!;
+        yield* store.putMode(
+          PART_ROOT,
+          { enabled: true, maxDepth: 2, source: "owner" },
+          mode.revision,
+        );
+        const replay = yield* callPartTool("t3_orch_delegate", PART_LEAD, {
+          role: "fanout-orchestrator",
+          task: "Apply the recipe.",
+          clientRequestId: "fanout-replay-1",
+        });
+        expect(replay.isFailure).toBe(false);
+        expect(
+          yield* delegatePart(PART_LEAD, "fanout-orchestrator", {
+            clientRequestId: "fanout-new-2",
+          }),
+        ).toContain("at depth 2 of 2 and cannot delegate");
+      }).pipe(Effect.provide(partLayer)),
+  );
+});
+
+describe("ad-hoc exclusiveResource through t3_orch_delegate", () => {
+  const resourceSchema = () =>
+    Schema.decodeUnknownExit(OrchRolesToolkit.tools.t3_orch_delegate.parametersSchema as never);
+
+  const liveHolds = (resource: string) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      return (yield* store.liveReservations(PART_ROOT)).filter(
+        (row) => row.exclusiveResource === resource,
+      );
+    });
+
+  it.effect("admits one holder at a time, per resource, and again after the holder finishes", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      const store = yield* OrchStore;
+      const hold = { role: "implementer", task: "Build it.", exclusiveResource: "cargo-build" };
+      const first = yield* callPartTool("t3_orch_delegate", PART_LEAD, hold);
+      expect(first.isFailure, JSON.stringify(first.result)).toBe(false);
+      const refused = yield* callPartTool("t3_orch_delegate", PART_LEAD, hold);
+      expect(refused.isFailure).toBe(true);
+      expect((refused.result as OrchestratorMcpFailure).message).toBe(
+        resourceHeldText("cargo-build", { kind: "delegate", threadId: "thread:part-child" }),
+      );
+      expect((refused.result as OrchestratorMcpFailure).message).toContain('"cargo-build"');
+      expect(yield* liveHolds("cargo-build")).toHaveLength(1);
+      for (const extra of [{ exclusiveResource: "gpu" }, {}]) {
+        const other = yield* callPartTool("t3_orch_delegate", PART_LEAD, {
+          role: "implementer",
+          task: "Build something else.",
+          ...extra,
+        });
+        expect(other.isFailure, JSON.stringify(other.result)).toBe(false);
+      }
+      for (const row of yield* liveHolds("cargo-build")) {
+        yield* store.releaseReservation(row.id, "terminal");
+      }
+      const again = yield* callPartTool("t3_orch_delegate", PART_LEAD, hold);
+      expect(again.isFailure, JSON.stringify(again.result)).toBe(false);
+      expect(yield* liveHolds("cargo-build")).toHaveLength(1);
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it.effect("refuses exclusiveResource together with planNodeId before touching the plan", () =>
+    Effect.gen(function* () {
+      yield* partSetup;
+      const message = yield* delegatePart(PART_ROOT, "implementer", {
+        planNodeId: "seam-a",
+        exclusiveResource: "cargo-build",
+      });
+      expect(message).toBe(
+        "exclusiveResource cannot be combined with planNodeId; declare exclusiveResource on the plan node instead.",
+      );
+      expect(yield* liveHolds("cargo-build")).toHaveLength(0);
+    }).pipe(Effect.provide(partLayer)),
+  );
+
+  it("validates exclusiveResource like a plan node's", () => {
+    const decode = resourceSchema();
+    const base = { role: "implementer", task: "x" };
+    expect(decode({ ...base, exclusiveResource: "cargo-build" })._tag).toBe("Success");
+    expect(decode({ ...base, exclusiveResource: "a.b:c_d-1".replace("_", "-") })._tag).toBe(
+      "Success",
+    );
+    for (const bad of ["Cargo", "cargo build", "", "x".repeat(49), "cargo/build"]) {
+      expect(decode({ ...base, exclusiveResource: bad })._tag, bad).toBe("Failure");
+    }
+  });
+
+  it.effect("re-reserves the resource on the failover attempt without blocking itself", () => {
+    const h = replayHarness();
+    return Effect.gen(function* () {
+      resetRolesSnapshotForTests();
+      resetLiveRolesForTests();
+      yield* saveRole("reviewer", {
+        chain: [
+          { providerInstanceId: "claudeAgent", model: "claude-opus-4" },
+          { providerInstanceId: "antigravity", model: "gemini-3-pro" },
+        ] as never,
+        expectedRevision: 1,
+      });
+      const store = yield* OrchStore;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const heldDuringFirst: Array<unknown> = [];
+      const run = (next: OrchestratorMcpDelegateTaskInput) =>
+        next.target?.providerInstanceId === "claudeAgent"
+          ? store.resourceHolder(parentThreadId, "cargo-build").pipe(
+              Effect.tap((holder) => Effect.sync(() => heldDuringFirst.push(holder))),
+              Effect.orDie,
+              Effect.andThen(
+                Effect.fail(
+                  new OrchestratorMcpFailure({ code: "provider_unavailable", message: "busy" }),
+                ),
+              ),
+            )
+          : service.delegateTask(scope, next);
+      const role = { roleSlug: "reviewer", exclusiveResource: "cargo-build" };
+      const delegated = yield* delegateRouted(scope, request as never, run, role);
+      expect(delegated.result.providerInstanceId).toBe("antigravity");
+      expect(heldDuringFirst).toMatchObject([{ kind: "delegate" }]);
+      const holds = (yield* store.liveReservations(parentThreadId)).filter(
+        (row) => row.exclusiveResource === "cargo-build",
+      );
+      expect(holds).toHaveLength(1);
+      const second = yield* delegateRouted(
+        scope,
+        { task: "Another.", clientRequestId: "second" } as never,
+        run,
+        role,
+      ).pipe(Effect.flip);
+      expect(second.message).toContain('"cargo-build"');
+    }).pipe(Effect.provide(h.layer));
   });
 });

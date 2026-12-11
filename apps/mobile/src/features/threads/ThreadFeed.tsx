@@ -339,7 +339,8 @@ import {
   resolveWorkspaceRelativeFilePath,
 } from "../files/filePath";
 import { waitForThreadShell, watchShownPage } from "./threadForkNavigation";
-import { resolveUserMessageIntentBadge } from "./userMessageIntentBadge";
+import { IntentBadgeView, UnreadSteerInterruptAction } from "./UnreadSteerInterruptAction";
+import { isUnreadSteer, resolveUserMessageIntentBadge } from "./userMessageIntentBadge";
 import { fileChipClipboardPath, fileChipMenu, resolveFileChipTarget } from "./fileChipMenu";
 import { useFileChipShare } from "./useFileChipShare";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
@@ -2420,13 +2421,11 @@ function renderFeedEntry(
           : null);
       const foldExpanded = foldRowId !== null && (props.expandedWorkRows[foldRowId] ?? false);
       const bubbleBodyVisible = foldRowId === null || foldExpanded;
-      const intentBadge = props.userMessageGrouping.continuesSteer
-        ? null
-        : resolveUserMessageIntentBadge(
-            message.inputIntent,
-            message.projectedItem?.item.status === "pending",
-            props.m,
-          );
+      const intentUnread = message.projectedItem?.item.status === "pending";
+      const intentBadge =
+        props.userMessageGrouping.continuesSteer && !intentUnread
+          ? null
+          : resolveUserMessageIntentBadge(message.inputIntent, intentUnread, false, props.m);
       const referenceIds = new Set(
         collectComposerContextReferences(message.text).map((reference) => reference.contextId),
       );
@@ -2667,16 +2666,17 @@ function renderFeedEntry(
                 />
               ) : null}
               {intentBadge ? (
-                <View
-                  accessible
-                  accessibilityLabel={intentBadge.accessibilityLabel}
-                  className="flex-row items-center gap-1"
-                >
-                  <SymbolView name="arrow.uturn.forward" size={12} tintColor={iconSubtleColor} />
-                  <Text className="font-t3-medium text-xs text-foreground-secondary">
-                    {intentBadge.label}
-                  </Text>
-                </View>
+                isUnreadSteer(message.inputIntent, intentUnread) ? (
+                  <UnreadSteerInterruptAction
+                    environmentId={props.environmentId}
+                    threadId={props.threadId}
+                    messageId={message.id}
+                    intent={message.inputIntent}
+                    iconColor={iconSubtleColor}
+                  />
+                ) : (
+                  <IntentBadgeView badge={intentBadge} iconColor={iconSubtleColor} />
+                )
               ) : null}
               {intentBadge ? (
                 <Text

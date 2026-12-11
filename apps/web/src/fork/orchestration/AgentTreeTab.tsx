@@ -1,6 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomValue } from "@effect/atom-react";
 import { toServerClock } from "@t3tools/client-runtime/clock";
-import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -13,7 +19,7 @@ import {
   SquareIcon,
   XIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -21,18 +27,19 @@ import { Input } from "~/components/ui/input";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { toastManager } from "~/components/ui/toast";
 import { useDeadlinePassed } from "~/hooks/useDeadline";
+import { useNowMinute } from "~/hooks/useNowMinute";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { threadEnvironment } from "~/state/threads";
 import { cn, randomUUID } from "~/lib/utils";
 import { useEnvironmentScope } from "~/state/session";
-import { AGENT_NODE_WIDTH, layoutAgentTree, type PositionedAgentNode } from "./agentTreeLayout";
+import { AGENT_NODE_WIDTH, layoutAgentTree } from "./agentTreeLayout";
 import {
   AgentNodeTodosPopover,
   AgentTreeTodosPanel,
   summarizeTodosByThread,
   type ThreadTodoSummary,
 } from "./AgentTreeTodosPanel";
-import { cancelAgentNow, resumeMemberNow } from "./clientAtoms";
+import { cancelAgentNow, opsTodosAtom, opsTreeAtom, resumeMemberNow } from "./clientAtoms";
 import {
   formatRelativeTime,
   isActiveTreeNode,
@@ -40,14 +47,15 @@ import {
   isWorkingTreeNode,
   needsAttentionTreeNode,
 } from "./deckState";
-import { flagLabel } from "./holds";
+import { flagLabelAt } from "./holds";
 import { NodeGraphCanvas } from "./NodeGraphCanvas";
 import { NodeProgress } from "./NodeProgress";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
+import { QUESTION_ACCENT, QUESTION_BORDER_CLASS, QUESTION_LABEL_STYLE } from "./questionTone";
+import { isAwaitingQuestion, oldestAskerOf } from "./questionsLogic";
 import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
 import {
   type AgentTreeFilter,
-  type AgentViewNode,
   buildForest,
   formatTokens,
   nextRecentlyEndedExpiryMs,
@@ -91,10 +99,60 @@ const STATUS_VARIANT: Record<
 const EMPTY_NOTE_WIDTH = 264;
 const EMPTY_NOTE_GAP = 32;
 
+const NO_TREE: ReadonlyArray<TreeNode> = [];
+const NO_TODOS: ReadonlyArray<TodoItem> = [];
+
+const readClientNow = () => Date.now();
+// The compiler caches this per tree, so the reading refreshes with each snapshot rather than once per mount.
+const readClientNowFor = (_tree: ReadonlyArray<TreeNode>) => Date.now();
+
+const todoIndexes = new WeakMap<ReadonlyArray<TodoItem>, ReturnType<typeof buildTodoIndex>>();
+
+// Cached per todos array: the tree refetches far more often than todos change, and cards compare the per-thread slices by identity.
+function indexTodos(todos: ReadonlyArray<TodoItem>) {
+  const cached = todoIndexes.get(todos);
+  if (cached !== undefined) return cached;
+  const built = buildTodoIndex(todos);
+  todoIndexes.set(todos, built);
+  return built;
+}
+
+function buildTodoIndex(todos: ReadonlyArray<TodoItem>) {
+  const byThread = new Map<string, Array<TodoItem>>();
+  for (const todo of todos) {
+    const bucket = byThread.get(todo.threadId);
+    if (bucket === undefined) byThread.set(todo.threadId, [todo]);
+    else bucket.push(todo);
+  }
+  const summaryByThread = summarizeTodosByThread(todos);
+  let totalOpen = 0;
+  let anyNeedsOwner = false;
+  for (const summary of summaryByThread.values()) {
+    totalOpen += summary.openCount;
+    if (summary.hasNeedsOwner) anyNeedsOwner = true;
+  }
+  return { byThread, summaryByThread, totalOpen, anyNeedsOwner };
+}
+
+const titlesOf = (tree: ReadonlyArray<TreeNode>) =>
+  new Map(tree.map((node) => [node.threadId as string, node.title]));
+
+const sameTitles = (a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>) => {
+  if (a.size !== b.size) return false;
+  for (const [id, title] of a) if (b.get(id) !== title) return false;
+  return true;
+};
+
+/** Keeps the lookup's identity until a title is added, removed or renamed, so cards that read it stay put. */
+function useStableTitles(tree: ReadonlyArray<TreeNode>): ReadonlyMap<string, string> {
+  const [titles, setTitles] = useState(() => titlesOf(tree));
+  const next = titlesOf(tree);
+  if (!sameTitles(titles, next)) setTitles(next);
+  return titles;
+}
+
 export function AgentTreeTab({
   root,
-  tree,
-  todos,
   openPaneCount,
   onOpenAgent,
   onOpenCoordinator,
@@ -103,11 +161,8 @@ export function AgentTreeTab({
   onOpenScripts,
   onOpenTodosTab,
   onFocusAsker,
-  onRefreshOps,
 }: {
   readonly root: ScopedThreadRef;
-  readonly tree: ReadonlyArray<TreeNode>;
-  readonly todos: ReadonlyArray<TodoItem>;
   readonly openPaneCount: number;
   readonly onOpenAgent: (threadId: string) => void;
   readonly onOpenCoordinator: () => void;
@@ -116,8 +171,10 @@ export function AgentTreeTab({
   readonly onOpenScripts: () => void;
   readonly onOpenTodosTab?: () => void;
   readonly onFocusAsker: (threadId: string) => void;
-  readonly onRefreshOps: () => void;
 }) {
+  const viewerKey = threadKey(root);
+  const tree = useAtomValue(opsTreeAtom(viewerKey)) ?? NO_TREE;
+  const todos = useAtomValue(opsTodosAtom(viewerKey)) ?? NO_TODOS;
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
   const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
   const [filter, setFilter] = useState<AgentTreeFilter>("active");
@@ -144,30 +201,15 @@ export function AgentTreeTab({
   };
 
   const searching = query.trim().length > 0;
-  const readClock = (expiry: number | null) => ({
-    environmentId: root.environmentId,
-    tree,
-    filter,
-    searching,
-    expiry,
-    clientNowMs: Date.now(),
-    offsetMs: toServerClock(root.environmentId, 0),
-  });
-  const [clock, setClock] = useState(() => readClock(null));
-  const serverNowMs = clock.clientNowMs + clock.offsetMs;
+  const [readAtMs, setReadAtMs] = useState(readClientNow);
+  const titles = useStableTitles(tree);
+  const offsetMs = toServerClock(root.environmentId, 0);
+  const serverNowMs = Math.max(readAtMs, readClientNowFor(tree)) + offsetMs;
   const nextServerExpiry =
     filter === "active" && !searching ? nextRecentlyEndedExpiryMs(tree, serverNowMs) : null;
-  const nextDeadline = nextServerExpiry === null ? null : nextServerExpiry - clock.offsetMs;
-  const expired = useDeadlinePassed(nextDeadline);
-  if (
-    clock.environmentId !== root.environmentId ||
-    clock.tree !== tree ||
-    clock.filter !== filter ||
-    clock.searching !== searching ||
-    (expired && clock.expiry !== nextDeadline)
-  ) {
-    setClock(() => readClock(expired ? nextDeadline : null));
-  }
+  const nextDeadline = nextServerExpiry === null ? null : nextServerExpiry - offsetMs;
+  // A passed deadline re-reads the clock, which moves the next deadline on; tree changes re-read it through readClientNowFor.
+  if (useDeadlinePassed(nextDeadline)) setReadAtMs(readClientNow);
   const view = viewAgentTree(buildForest(tree), root.threadId, {
     filter,
     query,
@@ -182,15 +224,13 @@ export function AgentTreeTab({
   const rootPlaced = placedByKey.get(root.threadId);
   const noteGap = showNote ? EMPTY_NOTE_WIDTH + EMPTY_NOTE_GAP : 0;
   const contentWidth = layout.width + noteGap;
-  const titles = new Map(tree.map((node) => [node.threadId as string, node.title]));
   const titleOf = (threadId: string) => titles.get(threadId) ?? "Agent";
-  const todoSummaryByThread = summarizeTodosByThread(todos);
-  let totalOpenTodos = 0;
-  let anyNeedsOwnerTodo = false;
-  for (const summary of todoSummaryByThread.values()) {
-    totalOpenTodos += summary.openCount;
-    if (summary.hasNeedsOwner) anyNeedsOwnerTodo = true;
-  }
+  const {
+    byThread: todosByThread,
+    summaryByThread: todoSummaryByThread,
+    totalOpen: totalOpenTodos,
+    anyNeedsOwner: anyNeedsOwnerTodo,
+  } = indexTodos(todos);
   const openNodeOrCoordinator = (threadId: string) =>
     threadId === root.threadId ? onOpenCoordinator() : onOpenAgent(threadId);
   const todosDrawer = todosPanel.open ? (
@@ -231,7 +271,6 @@ export function AgentTreeTab({
           environmentId: root.environmentId,
           input: { threadId: root.threadId, keepDelegatedTasks: true },
         });
-        onRefreshOps();
         if (result._tag === "Failure") {
           toastManager.add({ type: "error", title: `Could not stop ${node.title}` });
         }
@@ -240,11 +279,7 @@ export function AgentTreeTab({
       const taskId = node.taskId;
       if (taskId === null) return;
       const result = await cancelAgentNow({ threadId: root.threadId, taskId });
-      if (result._tag === "Done") {
-        onRefreshOps();
-        return;
-      }
-      onRefreshOps();
+      if (result._tag === "Done") return;
       toastManager.add({
         type: "error",
         title: `Could not stop ${node.title}`,
@@ -259,7 +294,6 @@ export function AgentTreeTab({
         threadId: node.threadId,
         clientRequestId: randomUUID(),
       });
-      onRefreshOps();
       if (result._tag === "Done") return;
       toastManager.add({
         type: "error",
@@ -272,6 +306,12 @@ export function AgentTreeTab({
             : (result.message ?? "It can't be resumed right now."),
       });
     });
+
+  const stopNode = (node: TreeNode) => void stop(node);
+  const resumeNode = (node: TreeNode) => void resume(node);
+  const toggleCollapse = (key: string) => setCollapsed((current) => toggle(current, key));
+  const toggleHistory = (key: string) => setExpanded((current) => toggle(current, key));
+  const openTodosFor = (threadId: string) => setTodosPanel({ open: true, threadId });
 
   const pillCount = (id: AgentTreeFilter) =>
     id === "active"
@@ -418,36 +458,74 @@ export function AgentTreeTab({
               })}
             </svg>
 
-            {layout.nodes.map((placed) => (
-              <AgentNodeCard
-                key={placed.key}
-                placed={placed}
-                rootThreadId={root.threadId}
-                tree={tree}
-                todos={todos}
-                titleOf={titleOf}
-                todoSummary={
-                  placed.view.kind === "thread"
-                    ? todoSummaryByThread.get(placed.view.node.threadId)
-                    : undefined
-                }
-                filter={filter}
-                searching={searching}
-                expanded={expanded}
-                canOperate={canOperate}
-                stopping={stopping}
-                resuming={resuming}
-                onOpen={openNodeOrCoordinator}
-                onOpenTodos={(threadId) => setTodosPanel({ open: true, threadId })}
-                onToggleCollapse={(key) => setCollapsed((current) => toggle(current, key))}
-                onToggleHistory={(key) => setExpanded((current) => toggle(current, key))}
-                onStop={(node) => void stop(node)}
-                onResume={(node) => void resume(node)}
-                onAddSplit={onAddSplit}
-                onOpenScripts={onOpenScripts}
-                onFocusAsker={onFocusAsker}
-              />
-            ))}
+            {layout.nodes.map((placed) => {
+              const item = placed.view;
+              if (item.kind === "script") {
+                const workers = item.children.filter((child) => child.kind === "thread");
+                return (
+                  <ScriptNodeCard
+                    key={placed.key}
+                    viewKey={item.key}
+                    scriptRunId={item.scriptRunId}
+                    x={placed.x}
+                    y={placed.y}
+                    height={placed.height}
+                    collapsed={placed.collapsed}
+                    childCount={item.children.length}
+                    workerCount={workers.length}
+                    liveCount={
+                      workers.filter(
+                        (child) => child.kind === "thread" && isActiveTreeNode(child.node),
+                      ).length
+                    }
+                    hidden={item.hidden}
+                    historyOpen={expanded.has(item.key)}
+                    filter={filter}
+                    searching={searching}
+                    onToggleCollapse={toggleCollapse}
+                    onToggleHistory={toggleHistory}
+                    onOpenScripts={onOpenScripts}
+                  />
+                );
+              }
+              const { node } = item;
+              return (
+                <AgentNodeCard
+                  key={placed.key}
+                  node={node}
+                  environmentId={root.environmentId}
+                  x={placed.x}
+                  y={placed.y}
+                  height={placed.height}
+                  collapsed={placed.collapsed}
+                  childCount={item.children.length}
+                  hidden={item.hidden}
+                  historyOpen={expanded.has(item.key)}
+                  isRoot={node.threadId === root.threadId}
+                  asker={
+                    (node.questionsToAnswer ?? 0) > 0
+                      ? oldestAskerOf(tree, node.threadId)
+                      : undefined
+                  }
+                  todos={todosByThread.get(node.threadId) ?? NO_TODOS}
+                  todoSummary={todoSummaryByThread.get(node.threadId)}
+                  titleOf={titleOf}
+                  filter={filter}
+                  searching={searching}
+                  canOperate={canOperate}
+                  stopBusy={stopping.has(node.threadId)}
+                  resumeBusy={resuming.has(node.threadId)}
+                  onOpen={openNodeOrCoordinator}
+                  onOpenTodos={openTodosFor}
+                  onToggleCollapse={toggleCollapse}
+                  onToggleHistory={toggleHistory}
+                  onStop={stopNode}
+                  onResume={resumeNode}
+                  onAddSplit={onAddSplit}
+                  onFocusAsker={onFocusAsker}
+                />
+              );
+            })}
 
             {showNote && liveRoot !== null ? (
               <EmptyNote
@@ -535,19 +613,211 @@ function EmptyNote({
   );
 }
 
-function AgentNodeCard({
-  placed,
-  rootThreadId,
-  tree,
-  todos,
-  titleOf,
-  todoSummary,
+function CollapseChevron({
+  viewKey,
+  label,
+  collapsed,
+  childCount,
+  onToggle,
+}: {
+  readonly viewKey: string;
+  readonly label: string;
+  readonly collapsed: boolean;
+  readonly childCount: number;
+  readonly onToggle: (key: string) => void;
+}) {
+  if (childCount === 0) return null;
+  return (
+    <button
+      type="button"
+      aria-label={`${collapsed ? "Expand" : "Collapse"} ${label}`}
+      aria-expanded={!collapsed}
+      className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-0.5 text-muted-foreground hover:text-foreground"
+      onClick={() => onToggle(viewKey)}
+    >
+      {collapsed ? (
+        <ChevronRightIcon className="size-3.5" />
+      ) : (
+        <ChevronDownIcon className="size-3.5" />
+      )}
+      {collapsed ? <span className="font-mono text-3xs">{childCount}</span> : null}
+    </button>
+  );
+}
+
+const showsHistoryPill = (
+  hidden: number,
+  open: boolean,
+  filter: AgentTreeFilter,
+  searching: boolean,
+) => !searching && filter !== "all" && (hidden > 0 || open);
+
+function HistoryPill({
+  viewKey,
+  hidden,
+  open,
   filter,
   searching,
-  expanded,
+  onToggle,
+}: {
+  readonly viewKey: string;
+  readonly hidden: number;
+  readonly open: boolean;
+  readonly filter: AgentTreeFilter;
+  readonly searching: boolean;
+  readonly onToggle: (key: string) => void;
+}) {
+  if (!showsHistoryPill(hidden, open, filter, searching)) return null;
+  const label = open ? "hide done" : `+${hidden} ${filter === "active" ? "done" : "hidden"}`;
+  return (
+    <button
+      type="button"
+      data-umcode-tree-history={viewKey}
+      aria-label={
+        open
+          ? "Hide completed agents under this node"
+          : `Show ${hidden} ${filter === "active" ? "completed" : "hidden"} agents under this node`
+      }
+      className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-3xs leading-none text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      onClick={() => onToggle(viewKey)}
+    >
+      {label}
+    </button>
+  );
+}
+
+const ScriptNodeCard = memo(function ScriptNodeCard({
+  viewKey,
+  scriptRunId,
+  x,
+  y,
+  height,
+  collapsed,
+  childCount,
+  workerCount,
+  liveCount,
+  hidden,
+  historyOpen,
+  filter,
+  searching,
+  onToggleCollapse,
+  onToggleHistory,
+  onOpenScripts,
+}: {
+  readonly viewKey: string;
+  readonly scriptRunId: string;
+  readonly x: number;
+  readonly y: number;
+  readonly height: number;
+  readonly collapsed: boolean;
+  readonly childCount: number;
+  readonly workerCount: number;
+  readonly liveCount: number;
+  readonly hidden: number;
+  readonly historyOpen: boolean;
+  readonly filter: AgentTreeFilter;
+  readonly searching: boolean;
+  readonly onToggleCollapse: (key: string) => void;
+  readonly onToggleHistory: (key: string) => void;
+  readonly onOpenScripts: () => void;
+}) {
+  return (
+    <article
+      data-umcode-tree-node={viewKey}
+      data-umcode-tree-script={scriptRunId}
+      data-node-graph-node=""
+      className="absolute flex cursor-pointer flex-col justify-center gap-1 rounded-lg border border-dashed border-border bg-card/80 px-2 py-1.5 hover:border-solid hover:bg-card"
+      style={{ left: x, top: y, width: AGENT_NODE_WIDTH, height }}
+      onClick={(event) => {
+        if ((event.target as Element).closest("button") === null) onOpenScripts();
+      }}
+    >
+      <div className="flex items-center gap-1.5">
+        <CollapseChevron
+          viewKey={viewKey}
+          label="script workers"
+          collapsed={collapsed}
+          childCount={childCount}
+          onToggle={onToggleCollapse}
+        />
+        <PlayIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+        <button
+          type="button"
+          className="min-w-0 flex-1 truncate text-left font-mono text-xs"
+          onClick={onOpenScripts}
+        >
+          script {scriptRunId.slice(0, 8)}
+        </button>
+        <span className="shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
+          {liveCount > 0 ? `${liveCount} live` : `${workerCount} workers`}
+        </span>
+      </div>
+      {showsHistoryPill(hidden, historyOpen, filter, searching) ? (
+        <div className="flex items-center">
+          <HistoryPill
+            viewKey={viewKey}
+            hidden={hidden}
+            open={historyOpen}
+            filter={filter}
+            searching={searching}
+            onToggle={onToggleHistory}
+          />
+        </div>
+      ) : null}
+    </article>
+  );
+});
+
+// Only this leaf ticks: a flag's quiet age is relative to the clock, while the node itself stays identity-stable.
+function NodeFlags({
+  flags,
+  environmentId,
+}: {
+  readonly flags: TreeNode["flags"];
+  readonly environmentId: EnvironmentId;
+}) {
+  const nowMinute = useNowMinute();
+  const nowMs = toServerClock(environmentId, Date.parse(`${nowMinute}:00Z`));
+  const summary = flags.map((flag) => flagLabelAt(flag, nowMs)).join(" · ");
+  return (
+    <SharedTooltipTrigger
+      render={
+        <span
+          tabIndex={0}
+          aria-label={summary}
+          className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        />
+      }
+      side="bottom"
+      label={summary}
+    >
+      <Badge size="sm" variant="warning" data-umcode-tree-flags>
+        {flags.length} {flags.length === 1 ? "flag" : "flags"}
+      </Badge>
+    </SharedTooltipTrigger>
+  );
+}
+
+const AgentNodeCard = memo(function AgentNodeCard({
+  node,
+  environmentId,
+  x,
+  y,
+  height,
+  collapsed,
+  childCount,
+  hidden,
+  historyOpen,
+  isRoot,
+  asker,
+  todos,
+  todoSummary,
+  titleOf,
+  filter,
+  searching,
   canOperate,
-  stopping,
-  resuming,
+  stopBusy,
+  resumeBusy,
   onOpen,
   onOpenTodos,
   onToggleCollapse,
@@ -555,21 +825,27 @@ function AgentNodeCard({
   onStop,
   onResume,
   onAddSplit,
-  onOpenScripts,
   onFocusAsker,
 }: {
-  readonly placed: PositionedAgentNode;
-  readonly rootThreadId: string;
-  readonly tree: ReadonlyArray<TreeNode>;
+  readonly node: TreeNode;
+  readonly environmentId: EnvironmentId;
+  readonly x: number;
+  readonly y: number;
+  readonly height: number;
+  readonly collapsed: boolean;
+  readonly childCount: number;
+  readonly hidden: number;
+  readonly historyOpen: boolean;
+  readonly isRoot: boolean;
+  readonly asker: TreeNode | undefined;
   readonly todos: ReadonlyArray<TodoItem>;
-  readonly titleOf: (threadId: string) => string;
   readonly todoSummary: ThreadTodoSummary | undefined;
+  readonly titleOf: (threadId: string) => string;
   readonly filter: AgentTreeFilter;
   readonly searching: boolean;
-  readonly expanded: ReadonlySet<string>;
   readonly canOperate: boolean;
-  readonly stopping: ReadonlySet<string>;
-  readonly resuming: ReadonlySet<string>;
+  readonly stopBusy: boolean;
+  readonly resumeBusy: boolean;
   readonly onOpen: (threadId: string) => void;
   readonly onOpenTodos: (threadId: string) => void;
   readonly onToggleCollapse: (key: string) => void;
@@ -577,74 +853,18 @@ function AgentNodeCard({
   readonly onStop: (node: TreeNode) => void;
   readonly onResume: (node: TreeNode) => void;
   readonly onAddSplit: (threadId: string) => void;
-  readonly onOpenScripts: () => void;
   readonly onFocusAsker: (threadId: string) => void;
 }) {
-  const { view } = placed;
-  const style = { left: placed.x, top: placed.y, width: AGENT_NODE_WIDTH, height: placed.height };
-  const canCollapse = view.children.length > 0;
-  const chevron = canCollapse ? (
-    <button
-      type="button"
-      aria-label={`${placed.collapsed ? "Expand" : "Collapse"} ${view.kind === "thread" ? view.node.title : "script workers"}`}
-      aria-expanded={!placed.collapsed}
-      className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-0.5 text-muted-foreground hover:text-foreground"
-      onClick={() => onToggleCollapse(view.key)}
-    >
-      {placed.collapsed ? (
-        <ChevronRightIcon className="size-3.5" />
-      ) : (
-        <ChevronDownIcon className="size-3.5" />
-      )}
-      {placed.collapsed ? <span className="font-mono text-3xs">{view.children.length}</span> : null}
-    </button>
-  ) : null;
-  const historyPill = historyPillOf(view, filter, searching, expanded, onToggleHistory);
-
-  if (view.kind === "script") {
-    const workers = view.children.filter((child) => child.kind === "thread");
-    const live = workers.filter(
-      (child) => child.kind === "thread" && isActiveTreeNode(child.node),
-    ).length;
-    return (
-      <article
-        data-umcode-tree-node={view.key}
-        data-umcode-tree-script={view.scriptRunId}
-        data-node-graph-node=""
-        className="absolute flex cursor-pointer flex-col justify-center gap-1 rounded-lg border border-dashed border-border bg-card/80 px-2 py-1.5 hover:border-solid hover:bg-card"
-        style={style}
-        onClick={(event) => {
-          if ((event.target as Element).closest("button") === null) onOpenScripts();
-        }}
-      >
-        <div className="flex items-center gap-1.5">
-          {chevron}
-          <PlayIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-          <button
-            type="button"
-            className="min-w-0 flex-1 truncate text-left font-mono text-xs"
-            onClick={onOpenScripts}
-          >
-            script {view.scriptRunId.slice(0, 8)}
-          </button>
-          <span className="shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
-            {live > 0 ? `${live} live` : `${workers.length} workers`}
-          </span>
-        </div>
-        {historyPill === null ? null : <div className="flex items-center">{historyPill}</div>}
-      </article>
-    );
-  }
-
-  const { node } = view;
-  const isRoot = node.threadId === rootThreadId;
-  const accent = isRoot
-    ? "var(--umcode-orch-accent)"
-    : node.status === "completed"
-      ? "var(--success)"
-      : node.role === null
-        ? "var(--border)"
-        : ROLE_TINT_COLOR[node.role.tint];
+  const awaitingQuestion = isAwaitingQuestion(node);
+  const accent = awaitingQuestion
+    ? QUESTION_ACCENT
+    : isRoot
+      ? "var(--umcode-orch-accent)"
+      : node.status === "completed"
+        ? "var(--success)"
+        : node.role === null
+          ? "var(--border)"
+          : ROLE_TINT_COLOR[node.role.tint];
   const active = isActiveTreeNode(node);
   const working = isWorkingTreeNode(node);
   const rel = formatRelativeTime(working ? node.startedAt : (node.endedAt ?? node.startedAt));
@@ -652,10 +872,8 @@ function AgentNodeCard({
     node.kind !== "script_worker" && (isRoot ? active : working && node.taskId !== null);
   const backgroundLabel = `${node.activeBackground} background ${node.activeBackground === 1 ? "task" : "tasks"} still running`;
   const resumable = node.kind !== "script_worker" && !stoppable && isStoppedTreeNode(node);
-  const stopBusy = stopping.has(node.threadId);
-  const resumeBusy = resuming.has(node.threadId);
-  const flagCount = node.flags.length;
-  const flagSummary = node.flags.map(flagLabel).join(" · ");
+  // The chip only reads the nodes that ask this one, so it takes the asker rather than the whole tree.
+  const askers = asker === undefined ? NO_TREE : [asker];
 
   return (
     <article
@@ -667,9 +885,11 @@ function AgentNodeCard({
         "absolute flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-card text-card-foreground shadow-xs/5 transition-colors hover:bg-accent/30",
         active ? "border-border" : "border-border/60",
         node.status === "completed" && "border-success/50",
-        needsAttentionTreeNode(node) && "border-warning/60",
+        awaitingQuestion
+          ? QUESTION_BORDER_CLASS
+          : needsAttentionTreeNode(node) && "border-warning/60",
       )}
-      style={style}
+      style={{ left: x, top: y, width: AGENT_NODE_WIDTH, height }}
       onClick={(event) => {
         if ((event.target as Element).closest("button") === null) onOpen(node.threadId);
       }}
@@ -680,7 +900,13 @@ function AgentNodeCard({
         className="flex min-h-0 flex-1 flex-col justify-between gap-1 px-2 py-1.5"
       >
         <div className="flex items-center gap-1.5">
-          {chevron}
+          <CollapseChevron
+            viewKey={node.threadId}
+            label={node.title}
+            collapsed={collapsed}
+            childCount={childCount}
+            onToggle={onToggleCollapse}
+          />
           {isRoot ? (
             <NetworkIcon aria-hidden className="size-4 shrink-0" style={{ color: accent }} />
           ) : (
@@ -699,7 +925,12 @@ function AgentNodeCard({
           >
             {isRoot ? `Coordinator · ${node.title}` : node.title}
           </SharedTooltipTrigger>
-          <Badge size="sm" variant={STATUS_VARIANT[node.status]} data-umcode-tree-status>
+          <Badge
+            size="sm"
+            variant={awaitingQuestion ? "label" : STATUS_VARIANT[node.status]}
+            style={awaitingQuestion ? QUESTION_LABEL_STYLE : undefined}
+            data-umcode-tree-status
+          >
             {STATUS_TEXT[node.status]}
           </Badge>
         </div>
@@ -729,23 +960,9 @@ function AgentNodeCard({
         <div className="flex min-h-5 items-center gap-1.5">
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
             <WaitingOnParentMark node={node} titleOf={titleOf} />
-            <QuestionsFromChildrenChip node={node} tree={tree} onFocusAsker={onFocusAsker} />
-            {flagCount > 0 ? (
-              <SharedTooltipTrigger
-                render={
-                  <span
-                    tabIndex={0}
-                    aria-label={flagSummary}
-                    className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  />
-                }
-                side="bottom"
-                label={flagSummary}
-              >
-                <Badge size="sm" variant="warning" data-umcode-tree-flags>
-                  {flagCount} {flagCount === 1 ? "flag" : "flags"}
-                </Badge>
-              </SharedTooltipTrigger>
+            <QuestionsFromChildrenChip node={node} tree={askers} onFocusAsker={onFocusAsker} />
+            {node.flags.length > 0 ? (
+              <NodeFlags flags={node.flags} environmentId={environmentId} />
             ) : null}
             {node.activeBackground > 0 ? (
               <SharedTooltipTrigger
@@ -764,7 +981,14 @@ function AgentNodeCard({
                 </Badge>
               </SharedTooltipTrigger>
             ) : null}
-            {historyPill}
+            <HistoryPill
+              viewKey={node.threadId}
+              hidden={hidden}
+              open={historyOpen}
+              filter={filter}
+              searching={searching}
+              onToggle={onToggleHistory}
+            />
           </div>
           <div className="ml-auto flex shrink-0 items-center">
             <AgentNodeTodosPopover
@@ -843,32 +1067,4 @@ function AgentNodeCard({
       </div>
     </article>
   );
-}
-
-function historyPillOf(
-  view: AgentViewNode,
-  filter: AgentTreeFilter,
-  searching: boolean,
-  expanded: ReadonlySet<string>,
-  onToggle: (key: string) => void,
-) {
-  if (searching || filter === "all") return null;
-  const open = expanded.has(view.key);
-  if (view.hidden === 0 && !open) return null;
-  const label = open ? "hide done" : `+${view.hidden} ${filter === "active" ? "done" : "hidden"}`;
-  return (
-    <button
-      type="button"
-      data-umcode-tree-history={view.key}
-      aria-label={
-        open
-          ? "Hide completed agents under this node"
-          : `Show ${view.hidden} ${filter === "active" ? "completed" : "hidden"} agents under this node`
-      }
-      className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-3xs leading-none text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-      onClick={() => onToggle(view.key)}
-    >
-      {label}
-    </button>
-  );
-}
+});
