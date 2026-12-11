@@ -188,6 +188,11 @@ const MAX_CONSECUTIVE_OUTCOME_RESUMES = 3;
 const DEFAULT_OUTCOME_RESUME_BACKOFF_MILLIS = 1_000;
 const MAX_TRACKED_TOOL_OWNERS = 4_096;
 
+function formatSilence(millis: number): string {
+  const minutes = Math.max(1, Math.round(millis / 60_000));
+  return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+}
+
 // pi-agent-core agents (oh-my-pi) end a turn while background work runs and reject
 // prompts until it finishes; the prompt is resent rather than failing the turn.
 function isAgentBusyPromptError(error: EffectAcpErrors.AcpError): boolean {
@@ -778,7 +783,8 @@ export interface AcpAdapterV2Flavor {
   /**
    * Finalize a settled turn held only by running commands once the session has been silent for
    * `timeout`, so a command that never reports back cannot leave the thread in Working forever.
-   * Other holds (questions, schedules, subagents) keep the turn open as before.
+   * With `promptInactivityTimeout`, an open prompt held only by such commands fails after the
+   * same silence instead. Other holds (questions, schedules, subagents) keep the turn open.
    */
   readonly postSettleCommandHold?: {
     readonly timeout: Duration.Input;
@@ -826,6 +832,7 @@ export interface AcpAdapterV2Flavor {
   /**
    * Fails a dispatched prompt after this long with no update for its session while no
    * agent request, tool or subagent is open, and replaces the agent before the next turn.
+   * Running `postSettleCommandHold` commands extend the silence allowed to their `timeout`.
    */
   readonly promptInactivityTimeout?: Duration.Input;
   /** First wait before resending a prompt after a resumable outcome failure; doubles per consecutive resend, up to 4x. Defaults to 1 second. */
@@ -5927,6 +5934,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ...(childSessionIds.size === 0 ? {} : { childSessionIds }),
               }),
             );
+            let idledSubagent = false;
             for (const [taskId, candidate] of candidates) {
               if (!(yield* isTurnActive)) return;
               const { subagent } = candidate;
@@ -5947,6 +5955,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   childSessionId: subagent.childSessionId,
                   result: null,
                 });
+                idledSubagent = true;
                 continue;
               }
               if (subagent.task.status === "idle" && atWork.has(taskId)) {
@@ -5993,6 +6002,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   result: null,
                 });
               }
+            }
+            if (
+              idledSubagent &&
+              (yield* isTurnActive) &&
+              ![...context.subagents.values()].some((subagent) =>
+                acpSubagentStatusBlocksTurnSettlement(subagent.task.status),
+              )
+            ) {
+              context.lastProgressAt = yield* Clock.currentTimeMillis;
             }
             if (hadDeferredWork && (yield* isTurnActive) && !hasDeferredBackgroundWork(context)) {
               yield* rearmDeferredFinalize(context);
@@ -10592,20 +10610,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Deferred.succeed(context.completed, undefined).pipe(Effect.ignore);
         });
 
+        const isHeldCommand = (tool: AcpToolCallState) =>
+          toolStatus(tool.status) === "running" &&
+          flavor.postSettleCommandHold?.isCommand(tool) === true;
+        const failRunningCommands = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          const running = [...context.tools.values()].filter(isHeldCommand);
+          for (const tool of running) yield* emitTool(context, { ...tool, status: "failed" });
+          return running.map((tool) => tool.toolCallId);
+        });
         const heldTurnSettlement = (context: ActiveAcpTurn, reason: AcpHeldTurn["reason"]) =>
           flavor.settleHeldTurn?.({
             reason,
             sessionId: context.nativeThreadId,
             delegatedChild: context.input.appThread.lineage.relationshipToParent === "subagent",
-            failRunningCommands: Effect.fnUntraced(function* () {
-              const running = [...context.tools.values()].filter(
-                (tool) =>
-                  toolStatus(tool.status) === "running" &&
-                  flavor.postSettleCommandHold?.isCommand(tool) === true,
-              );
-              for (const tool of running) yield* emitTool(context, tool, "failed");
-              return running.map((tool) => tool.toolCallId);
-            }),
+            failRunningCommands: () => failRunningCommands(context),
             finalize: (status, failure) => finalizeTurn(context, status, failure),
           }) ?? Effect.undefined;
         const runHeldTurnSettlement = (settle: Effect.Effect<void>, held: () => boolean) =>
@@ -10654,8 +10672,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (hold === undefined) return;
             if (!context.promptSettled || context.finalized) return;
             const timeoutMillis = Duration.toMillis(hold.timeout);
-            const isRunningCommand = (tool: AcpToolCallState) =>
-              toolStatus(tool.status) === "running" && hold.isCommand(tool);
             let quietSince = yield* Clock.currentTimeMillis;
             // Armed even without a command yet: a pending reply can still start one.
             yield* Effect.gen(function* () {
@@ -10668,8 +10684,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   continue;
                 }
                 if (
-                  context.tools.values().some(isRunningCommand) &&
-                  !hasDeferredBackgroundWork(context, isRunningCommand)
+                  context.tools.values().some(isHeldCommand) &&
+                  !hasDeferredBackgroundWork(context, isHeldCommand)
                 ) {
                   const expiredGeneration = context.backgroundFinalizeGeneration;
                   const expiredProgressAt = context.lastProgressAt;
@@ -10686,8 +10702,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       context.promptSettled &&
                       !context.finalized &&
                       !context.interrupted &&
-                      context.tools.values().some(isRunningCommand) &&
-                      !hasDeferredBackgroundWork(context, isRunningCommand),
+                      context.tools.values().some(isHeldCommand) &&
+                      !hasDeferredBackgroundWork(context, isHeldCommand),
                   );
                   if (context.finalized) return;
                 }
@@ -10698,19 +10714,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           },
         );
 
-        const promptInactivityPaused = Effect.fn("AcpAdapterV2.promptInactivityPaused")(function* (
+        const commandHoldMillis =
+          flavor.postSettleCommandHold === undefined
+            ? undefined
+            : Duration.toMillis(flavor.postSettleCommandHold.timeout);
+
+        /** `commands`: only running `postSettleCommandHold` commands hold the prompt open. */
+        const promptInactivityPause = Effect.fn("AcpAdapterV2.promptInactivityPause")(function* (
           context: ActiveAcpTurn,
         ) {
-          if (openAgentRequests.size > 0) return true;
-          if ((yield* Ref.get(pendingRuntimeRequests)).size > 0) return true;
+          if (openAgentRequests.size > 0) return "held" as const;
+          if ((yield* Ref.get(pendingRuntimeRequests)).size > 0) return "held" as const;
+          for (const subagent of context.subagents.values()) {
+            if (acpSubagentStatusBlocksTurnSettlement(subagent.task.status)) return "held" as const;
+          }
+          let commands = false;
           for (const tool of context.tools.values()) {
             const status = toolStatus(tool.status);
-            if (status === "pending" || status === "running" || status === "waiting") return true;
+            if (status !== "pending" && status !== "running" && status !== "waiting") continue;
+            if (!isHeldCommand(tool)) return "held" as const;
+            commands = true;
           }
-          for (const subagent of context.subagents.values()) {
-            if (acpSubagentStatusBlocksTurnSettlement(subagent.task.status)) return true;
-          }
-          return false;
+          return commands ? ("commands" as const) : ("idle" as const);
         });
 
         /**
@@ -10723,6 +10748,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           timeoutMillis: number,
           dispatched: Deferred.Deferred<void, never>,
         ) {
+          const initialLimitMillis =
+            commandHoldMillis === undefined
+              ? timeoutMillis
+              : Math.min(timeoutMillis, commandHoldMillis);
           const retired = yield* runRuntimeCallbackAtGeneration(
             generation,
             Effect.gen(function* () {
@@ -10731,14 +10760,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 context.interrupted ||
                 context.promptDispatched !== dispatched
               )
-                return "done" as const;
-              if ((yield* Ref.get(activeTurn)) !== context) return "done" as const;
-              if (yield* Deferred.isDone(context.promptWireSettled)) return "done" as const;
+                return { _tag: "done" as const };
+              if ((yield* Ref.get(activeTurn)) !== context) return { _tag: "done" as const };
+              if (yield* Deferred.isDone(context.promptWireSettled))
+                return { _tag: "done" as const };
               const now = yield* Clock.currentTimeMillis;
-              if (context.lastProgressAt + timeoutMillis > now) return "rearm" as const;
-              if (yield* promptInactivityPaused(context)) {
+              const pause = yield* promptInactivityPause(context);
+              if (pause === "held") {
                 context.lastProgressAt = now;
-                return "rearm" as const;
+                return { _tag: "rearm" as const, limitMillis: initialLimitMillis };
+              }
+              // A silent command gets the command hold, counted from the agent's last progress.
+              const commandHold = pause === "commands" ? commandHoldMillis : undefined;
+              const limitMillis = commandHold ?? timeoutMillis;
+              if (context.lastProgressAt + limitMillis > now) {
+                return { _tag: "rearm" as const, limitMillis };
               }
               context.inactivityWatchdog = undefined;
               openAgentRequests.clear();
@@ -10746,7 +10782,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* advanceRuntimeCallbackGeneration;
               yield* requireRuntimeRestart;
               yield* cancelPendingRuntimeRequests();
+              yield* failRunningCommands(context);
               yield* terminalizeOpenForegroundTools(context, "failed");
+              // The agent still awaited the command, so a reply its log shows as done is not the end.
+              if (commandHold !== undefined) {
+                yield* finalizeTurn(
+                  context,
+                  "failed",
+                  makeProviderFailure({
+                    class: "provider_error",
+                    message: `A command ${flavor.runtimeHarness ?? driver} ran sent nothing for ${formatSilence(commandHold)}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
+                  }),
+                );
+                return { _tag: "retired" as const, timeoutMillis: limitMillis };
+              }
               // Bounded: it runs under the transition permit that Stop and the next turn wait on.
               const checkPromptOutcome = context.inactivityOutcomeCheck;
               const recorded =
@@ -10763,37 +10812,35 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     );
               if (recorded === "completed") {
                 yield* finalizeTurn(context, "completed");
-                return "retired" as const;
+                return { _tag: "retired" as const, timeoutMillis: limitMillis };
               }
-              const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
               yield* finalizeTurn(
                 context,
                 "failed",
                 recorded?.failure ??
                   makeProviderFailure({
                     class: "provider_error",
-                    message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
+                    message: `${flavor.runtimeHarness ?? driver} sent nothing for ${formatSilence(timeoutMillis)}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
                   }),
                 recorded === undefined
                   ? undefined
                   : { threadDisposition: recorded.threadDisposition },
               );
-              return "retired" as const;
+              return { _tag: "retired" as const, timeoutMillis: limitMillis };
             }),
           );
-          if (Option.isNone(retired) || retired.value !== "retired") {
-            return Option.getOrElse(retired, () => "done" as const);
-          }
+          if (Option.isNone(retired)) return { _tag: "done" as const };
+          if (retired.value._tag !== "retired") return retired.value;
           yield* Effect.logWarning("orchestration-v2.acp-prompt-inactive", {
             driver,
             providerSessionId: input.providerSessionId,
             providerTurnId: context.providerTurnId,
-            timeoutMillis,
+            timeoutMillis: retired.value.timeoutMillis,
           });
           if (runtimeScope !== undefined) {
             yield* Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
           }
-          return "retired" as const;
+          return retired.value;
         });
 
         const watchPromptInactivity = Effect.fn("AcpAdapterV2.watchPromptInactivity")(function* (
@@ -10806,9 +10853,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const dispatchedAt = yield* Clock.currentTimeMillis;
           if (context.promptDispatched !== dispatched) return;
           context.lastProgressAt = dispatchedAt;
+          const initialLimitMillis =
+            commandHoldMillis === undefined
+              ? timeoutMillis
+              : Math.min(timeoutMillis, commandHoldMillis);
+          // Re-evaluate against the shorter limit whenever real progress advances the clock.
+          let checkedProgressAt: number | undefined;
+          let checkedLimitMillis = initialLimitMillis;
           while (context.promptDispatched === dispatched) {
             const sliceStartedAt = yield* Clock.currentTimeMillis;
-            const remaining = context.lastProgressAt + timeoutMillis - sliceStartedAt;
+            const limit =
+              checkedProgressAt === context.lastProgressAt
+                ? checkedLimitMillis
+                : initialLimitMillis;
+            const remaining = context.lastProgressAt + limit - sliceStartedAt;
             if (remaining > 0) {
               const slice = Math.min(remaining, ACP_PROMPT_INACTIVITY_SLICE_MILLIS);
               yield* Effect.sleep(Duration.millis(slice));
@@ -10826,7 +10884,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const outcome = yield* runtimeTransitionPermit.withPermit(
               retireInactivePrompt(context, generation, timeoutMillis, dispatched),
             );
-            if (outcome !== "rearm") return;
+            if (outcome._tag !== "rearm") return;
+            checkedProgressAt = context.lastProgressAt;
+            checkedLimitMillis = outcome.limitMillis;
           }
         });
 

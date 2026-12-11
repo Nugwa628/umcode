@@ -93,6 +93,7 @@ import {
   type AcpAdapterV2RuntimeInput,
   type AcpAdapterV2SubagentUpdate,
 } from "@t3tools/provider-acp/server/adapter";
+import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 
 import { appendUserInputAttachmentPaths } from "../../provider/userInputAttachments.ts";
 
@@ -626,6 +627,11 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
   readonly cancelled?: Deferred.Deferred<void>;
   readonly followAgentWorkState?: boolean;
   readonly sessionScope?: Scope.Scope;
+  /** Holds silent `execute` tools for 30 minutes (or a custom duration), as Antigravity does. */
+  readonly commandHold?: boolean | Duration.Input;
+  readonly replyEndsWithUsageUpdate?: boolean;
+  readonly extractSubagentUpdate?: AcpAdapterV2Flavor["extractSubagentUpdate"];
+  readonly subagentsOutlivingPrompt?: AcpAdapterV2Flavor["subagentsOutlivingPrompt"];
 }) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const natives: Array<AcpSessionRuntime.AcpSessionRuntime["Service"]> = [];
@@ -640,6 +646,21 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
         ? {}
         : { watchPromptOutcome: input.watchPromptOutcome }),
       ...(input.followAgentWorkState === true ? { followAgentWorkState: true } : {}),
+      ...(input.replyEndsWithUsageUpdate === true ? { replyEndsWithUsageUpdate: true } : {}),
+      ...(input.extractSubagentUpdate === undefined
+        ? {}
+        : { extractSubagentUpdate: input.extractSubagentUpdate }),
+      ...(input.subagentsOutlivingPrompt === undefined
+        ? {}
+        : { subagentsOutlivingPrompt: input.subagentsOutlivingPrompt }),
+      ...(input.commandHold !== undefined && input.commandHold !== false
+        ? {
+            postSettleCommandHold: {
+              timeout: input.commandHold === true ? "30 minutes" : input.commandHold,
+              isCommand: (tool: AcpToolCallState) => tool.kind === "execute",
+            },
+          }
+        : {}),
       makeRuntime: makeMockRuntime({
         childProcessSpawner,
         mockAgentPath: yield* bundledMockAgentPath,
@@ -679,13 +700,33 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
     ? opened
     : opened.pipe(Effect.provideService(Scope.Scope, input.sessionScope));
   const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
-  const startTurn = (ordinal: number) =>
+  const startTurn = (ordinal: number, options?: { readonly delegatedChild?: boolean }) =>
     DateTime.now.pipe(
-      Effect.flatMap((now) =>
-        runtime.startTurn(
-          makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal }),
-        ),
-      ),
+      Effect.flatMap((now) => {
+        const turn = makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal,
+        });
+        return runtime.startTurn(
+          options?.delegatedChild === true
+            ? {
+                ...turn,
+                appThread: {
+                  ...turn.appThread,
+                  lineage: {
+                    parentThreadId: ThreadId.make("thread-acp-prompt-inactivity-parent"),
+                    relationshipToParent: "subagent",
+                    rootThreadId: ThreadId.make("thread-acp-prompt-inactivity-parent"),
+                  },
+                },
+              }
+            : turn,
+        );
+      }),
     );
   return {
     runtime,
@@ -7303,6 +7344,353 @@ describe("AcpAdapterV2", () => {
         assert.equal(next?.status, "completed");
       }).pipe(Effect.provide(layerTest)),
   );
+
+  describe("silent command on an open prompt", () => {
+    const commandUpdate = (
+      toolCallId: string,
+      fields: { readonly kind?: "execute" | "other"; readonly output?: string } = {},
+    ): EffectAcpSchema.SessionNotification => ({
+      sessionId: "mock-session-1",
+      update:
+        fields.output === undefined
+          ? {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              title: fields.kind === "other" ? "Run schedule" : "spirv-dis",
+              kind: fields.kind ?? "execute",
+              status: "in_progress",
+              rawInput: { command: "spirv-dis" },
+            }
+          : {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              status: "in_progress",
+              content: [{ type: "content", content: { type: "text", text: fields.output } }],
+            },
+    });
+    type Harness = Effect.Success<ReturnType<typeof makePromptInactivityHarness>>;
+    const isToolItem = (event: ProviderAdapter.ProviderAdapterV2Event, toolCallId: string) =>
+      event.type === "turn_item.updated" && event.turnItem.nativeItemRef?.nativeId === toolCallId;
+    // The events stream is a queue with one reader, so wait on the update after sending it.
+    const emitAndAwait = Effect.fnUntraced(function* (
+      harness: Harness,
+      toolCallId: string,
+      notification: EffectAcpSchema.SessionNotification,
+    ) {
+      yield* harness.emitUpdate(notification);
+      yield* harness.runtime.events.pipe(
+        Stream.filter((event) => isToolItem(event, toolCallId)),
+        Stream.runHead,
+      );
+    });
+
+    it.effect.each([
+      { label: "a root thread", delegatedChild: false },
+      { label: "a delegated child", delegatedChild: true },
+    ] as const)(
+      "retires $label held only by a silent command after the command hold, not as completed",
+      ({ delegatedChild }) =>
+        Effect.gen(function* () {
+          const harness = yield* makePromptInactivityHarness({
+            commandHold: true,
+            environment: (runtimeOrdinal) =>
+              runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+            // The agent's log already shows a finished reply; the command it awaits never ended.
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, options) =>
+                Effect.succeed(options?.retired === true ? ("completed" as const) : undefined),
+              ),
+          });
+          yield* harness.startTurn(1, { delegatedChild });
+          yield* emitAndAwait(harness, "hung-command", commandUpdate("hung-command"));
+          // Past the plain inactivity timeout, still inside the command hold.
+          yield* TestClock.adjust(Duration.millis(30 * 60_000 - 1));
+          assert.isTrue(yield* harness.nextTurnRejected(2));
+          assert.lengthOf(harness.natives, 1);
+
+          yield* TestClock.adjust("1 millis");
+          yield* harness.startTurn(2);
+          let terminalCount = 0;
+          const events = Array.from(
+            yield* harness.runtime.events.pipe(
+              Stream.filter(
+                (event) => event.type === "turn.terminal" || isToolItem(event, "hung-command"),
+              ),
+              Stream.takeUntil((event) => event.type === "turn.terminal" && ++terminalCount === 2),
+              Stream.runCollect,
+            ),
+          );
+          const [silent, next] = events.flatMap((event) =>
+            event.type === "turn.terminal" ? [event] : [],
+          );
+          assert.equal(silent?.status, "failed");
+          assert.include(silent?.failure?.message, "command");
+          assert.include(silent?.failure?.message, "30 minutes");
+          const commandStatuses = events.flatMap((event) =>
+            event.type === "turn_item.updated" ? [event.turnItem.status] : [],
+          );
+          assert.deepEqual(commandStatuses, ["failed"]);
+          assert.equal(next?.status, "completed");
+          assert.lengthOf(harness.natives, 2);
+        }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("restarts the command hold whenever the command reports output", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        });
+        yield* harness.startTurn(1);
+        yield* emitAndAwait(harness, "long-command", commandUpdate("long-command"));
+        yield* TestClock.adjust("25 minutes");
+        yield* emitAndAwait(
+          harness,
+          "long-command",
+          commandUpdate("long-command", { output: "test 41/200 passed\n" }),
+        );
+        yield* TestClock.adjust("29 minutes");
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        assert.lengthOf(harness.natives, 1);
+
+        yield* TestClock.adjust("1 minute");
+        yield* harness.startTurn(2);
+        const [silent, next] = yield* harness.terminals(2);
+        assert.equal(silent?.status, "failed");
+        assert.include(silent?.failure?.message, "30 minutes");
+        assert.equal(next?.status, "completed");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("falls back to the inactivity timeout once the command ends", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        });
+        yield* harness.startTurn(1);
+        yield* emitAndAwait(harness, "short-command", commandUpdate("short-command"));
+        yield* TestClock.adjust("20 minutes");
+        yield* emitAndAwait(harness, "short-command", {
+          sessionId: "mock-session-1",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "short-command",
+            status: "completed",
+          },
+        });
+        yield* TestClock.adjust(Duration.millis(15 * 60_000 - 1));
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        yield* TestClock.adjust("1 millis");
+        yield* harness.startTurn(2);
+        const [silent, next] = yield* harness.terminals(2);
+        assert.equal(silent?.status, "failed");
+        assert.include(silent?.failure?.message, "15 minutes");
+        assert.equal(next?.status, "completed");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("keeps pausing indefinitely while a non-command tool also runs", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        });
+        yield* harness.startTurn(1);
+        yield* emitAndAwait(harness, "hung-command", commandUpdate("hung-command"));
+        yield* emitAndAwait(harness, "schedule", commandUpdate("schedule", { kind: "other" }));
+        yield* TestClock.adjust("3 hours");
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        assert.lengthOf(harness.natives, 1);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("keeps pausing indefinitely while a running command waits on an approval", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          environment: () => ({ T3_ACP_EMIT_TOOL_CALLS: "1" }),
+          runtimeMode: "approval-required",
+        });
+        yield* harness.startTurn(1);
+        const pending = Option.getOrThrow(
+          yield* harness.runtime.events.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "runtime_request.updated" &&
+                event.runtimeRequest.status === "pending",
+            ),
+            Stream.runHead,
+          ),
+        );
+        if (pending.type !== "runtime_request.updated") {
+          return yield* Effect.die("Expected a pending approval");
+        }
+        // tool-call-1 is a running `execute` command; the approval keeps the prompt open.
+        yield* TestClock.adjust("3 hours");
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        assert.lengthOf(harness.natives, 1);
+
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: pending.runtimeRequest.id,
+          decision: "accept",
+        });
+        const [approved] = yield* harness.terminals(1);
+        assert.equal(approved?.status, "completed");
+        assert.lengthOf(harness.natives, 1);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("lets Stop end a prompt during its command hold without a later retirement", () =>
+      Effect.gen(function* () {
+        const cancelled = yield* Deferred.make<void>();
+        // The agent runs two commands and ends the prompt only once Stop's cancel is released.
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: true,
+          cancelled,
+          environment: () => ({ T3_ACP_COMPLETE_FIRST_PROMPT_ON_CANCEL: "1" }),
+        });
+        yield* harness.startTurn(1);
+        yield* harness.runtime.events.pipe(
+          Stream.filter((event) => isToolItem(event, "native-failed-tool")),
+          Stream.runHead,
+        );
+        yield* TestClock.adjust(Duration.millis(30 * 60_000 - 5_000));
+        const providerTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(
+            ProviderInstanceId.make("acp-prompt-inactivity"),
+            "mock-session-1:turn:1",
+          ),
+        });
+        const interrupt = yield* harness.runtime
+          .interruptTurn({ providerThread: harness.providerThread, providerTurnId })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(cancelled);
+        // The command hold expires while Stop waits on the agent.
+        yield* TestClock.adjust("9 seconds");
+        yield* harness.natives[0]!.request("_test/finish-cancel", {});
+        const [stopped] = yield* harness.terminals(1);
+        yield* Fiber.join(interrupt);
+        assert.equal(stopped?.status, "interrupted");
+
+        yield* TestClock.adjust("1 hour");
+        yield* harness.startTurn(2);
+        const [next] = yield* harness.terminals(1);
+        assert.equal(next?.status, "completed");
+        assert.lengthOf(harness.natives, 1);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect("honors a command hold shorter than the prompt inactivity timeout", () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          commandHold: "5 minutes",
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal <= 2 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        });
+        yield* harness.startTurn(1);
+        yield* emitAndAwait(harness, "short-hold-cmd", commandUpdate("short-hold-cmd"));
+        yield* TestClock.adjust(Duration.millis(5 * 60_000 - 1));
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        yield* TestClock.adjust("1 millis");
+        yield* harness.startTurn(2);
+        // Idle turn (no running command) still waits the full 15m general inactivity timeout.
+        yield* TestClock.adjust("10 minutes");
+        assert.isTrue(yield* harness.nextTurnRejected(3));
+        yield* TestClock.adjust(Duration.millis(5 * 60_000 - 1));
+        assert.isTrue(yield* harness.nextTurnRejected(3));
+        yield* TestClock.adjust("1 millis");
+        yield* harness.startTurn(3);
+        const [cmdTurn, idleTurn, finalTurn] = yield* harness.terminals(3);
+        assert.equal(cmdTurn?.status, "failed");
+        assert.include(cmdTurn?.failure?.message, "5 minutes");
+        assert.equal(idleTurn?.status, "failed");
+        assert.include(idleTurn?.failure?.message, "15 minutes");
+        assert.equal(finalTurn?.status, "completed");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+
+    it.effect(
+      "gives a running command its full hold after usage_update idles the last blocking subagent",
+      () =>
+        Effect.gen(function* () {
+          let subagentWorking = true;
+          const harness = yield* makePromptInactivityHarness({
+            commandHold: true,
+            replyEndsWithUsageUpdate: true,
+            extractSubagentUpdate: (toolCall) =>
+              toolCall.toolCallId === "subagent-launch"
+                ? {
+                    nativeTaskId: toolCall.toolCallId,
+                    prompt: "check worker",
+                    title: "Worker",
+                    model: null,
+                    status: "running",
+                    childSessionId: null,
+                    result: null,
+                  }
+                : undefined,
+            subagentsOutlivingPrompt: ({ nativeTaskIds }) =>
+              Effect.succeed(subagentWorking ? [...nativeTaskIds] : []),
+            environment: (runtimeOrdinal) =>
+              runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+          });
+          yield* harness.startTurn(1);
+          yield* emitAndAwait(harness, "hung-command", commandUpdate("hung-command"));
+          yield* harness.emitUpdate({
+            sessionId: "mock-session-1",
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "subagent-launch",
+              title: "Running invoke_subagent",
+              kind: "other",
+              status: "completed",
+            },
+          });
+          yield* harness.runtime.events.pipe(
+            Stream.filter(
+              (event) => event.type === "subagent.updated" && event.subagent.status === "running",
+            ),
+            Stream.runHead,
+          );
+
+          // Minute 40: past the 30m command hold, still held by the running subagent.
+          yield* TestClock.adjust("40 minutes");
+          assert.isTrue(yield* harness.nextTurnRejected(2));
+
+          // Reconciling the subagent to idle via usage_update starts a fresh 30m command hold.
+          subagentWorking = false;
+          yield* harness.emitUpdate({
+            sessionId: "mock-session-1",
+            update: {
+              sessionUpdate: "usage_update",
+              used: 100,
+              size: 1_000,
+            },
+          });
+          yield* harness.runtime.events.pipe(
+            Stream.filter(
+              (event) => event.type === "subagent.updated" && event.subagent.status === "idle",
+            ),
+            Stream.runHead,
+          );
+
+          yield* TestClock.adjust(Duration.millis(30 * 60_000 - 1));
+          assert.isTrue(yield* harness.nextTurnRejected(2));
+
+          yield* TestClock.adjust("1 millis");
+          yield* harness.startTurn(2);
+          const [silent, next] = yield* harness.terminals(2);
+          assert.equal(silent?.status, "failed");
+          assert.include(silent?.failure?.message, "30 minutes");
+          assert.equal(next?.status, "completed");
+        }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
+  });
 
   it.effect("delivers a follow-up the agent rejects while it is still processing", () =>
     Effect.gen(function* () {
