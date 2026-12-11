@@ -14,11 +14,20 @@ import {
   truncateCodeUnits,
   PlanForbidden,
 } from "./plan.ts";
-import { isPlanApproved, reviewViewOf, type PlanRow, type PlanSnapshot } from "./planStore.ts";
+import { compareUtf8 } from "./planGate.ts";
+import {
+  isNodeApproved,
+  isPlanApproved,
+  REVIEW_EXEMPT_KINDS,
+  reviewViewOf,
+  type PlanRow,
+  type PlanSnapshot,
+} from "./planStore.ts";
 import {
   PLAN_FULL_PAGE_MAX_BYTES,
   PLAN_LIMITS,
   type PlanFullView,
+  type PlanNodeStatus,
   type PlanReviewView,
 } from "./planWire.ts";
 import { OrchStore, type MemberRow, type RoleRow } from "./store.ts";
@@ -171,6 +180,7 @@ export const decidePlanReview = Effect.fn("OrchPlanReview.decide")(function* (ar
           reason: args.verdict === "approve" ? null : "rejected",
           note: note === "" ? null : note,
           reviewedAt: args.verdict === "approve" ? "now" : null,
+          ...(args.verdict === "approve" ? { nodeFlags: "clear" as const } : {}),
         });
         if (next === null) {
           return yield* failStale("Plan review changed; read the plan again and retry.", {
@@ -202,12 +212,25 @@ export const ownerSetPlanReview = Effect.fn("OrchPlanReview.ownerSet")(function*
       store.transaction(
         Effect.gen(function* () {
           const plan = yield* requireActivePlan(store, args.rootThreadId, args.planId);
-          const approvedNow =
-            plan.reviewState === "approved" || plan.reviewState === "owner_approved";
+          const snap =
+            args.action === "revoke"
+              ? yield* store.plans.getActiveSnapshot(plan.rootThreadId)
+              : null;
+          // Delta review leaves untouched lanes approved while the plan reads unreviewed; the owner can still revoke them.
+          const retainsApproval =
+            isPlanApproved(plan) ||
+            (snap?.nodes.some(
+              (node) =>
+                node.compactedInto === null &&
+                node.status !== "done" &&
+                !REVIEW_EXEMPT_KINDS.has(node.kind) &&
+                !node.reviewPending,
+            ) ??
+              false);
           if (
             plan.structuralRevision !== args.structuralRevision ||
             plan.reviewGeneration !== args.reviewGeneration ||
-            (args.action === "revoke" && !approvedNow)
+            (args.action === "revoke" && !retainsApproval)
           ) {
             return yield* failStale(OWNER_STALE, { currentRevision: plan.structuralRevision });
           }
@@ -222,15 +245,17 @@ export const ownerSetPlanReview = Effect.fn("OrchPlanReview.ownerSet")(function*
                   reason: null,
                   note: null,
                   reviewedAt: "now",
+                  nodeFlags: "clear",
                 }
               : {
-                  from: ["approved", "owner_approved"],
+                  from: ["unreviewed", "in_review", "approved", "owner_approved"],
                   generation: plan.reviewGeneration,
                   structuralRevision: plan.structuralRevision,
                   to: "unreviewed",
                   reason: "revoked",
                   note: null,
                   reviewedAt: null,
+                  nodeFlags: "markActive",
                 },
           );
           if (next === null) {
@@ -245,17 +270,38 @@ export const ownerSetPlanReview = Effect.fn("OrchPlanReview.ownerSet")(function*
   return reviewResult(updated);
 });
 
-const CURSOR_PATTERN = /^pf2:(plan_[A-Za-z0-9_-]{1,35}):([0-9]{1,9}):([0-9]{1,9}):([0-9]{1,9})$/;
+const CURSOR_PATTERN =
+  /^pf3:(plan_[A-Za-z0-9_-]{1,35}):([0-9]{1,9}):([0-9]{1,9}):(all|[0-9]{1,2}):(-?[0-9]{1,16}):([a-z0-9][a-z0-9-]{0,47})$/;
+const WORST_CURSOR_TAIL = `-${"9".repeat(16)}:${"x".repeat(48)}`;
 const DEFAULT_FULL_LIMIT = 100;
+const NODE_STATUS_ORDER: ReadonlyArray<PlanNodeStatus> = [
+  "pending",
+  "running",
+  "done",
+  "failed",
+  "blocked",
+];
 
-const fullNodesOf = (snap: PlanSnapshot) => {
+const statusMaskOf = (statuses: ReadonlyArray<PlanNodeStatus> | undefined): string =>
+  statuses === undefined
+    ? "all"
+    : String(statuses.reduce((mask, status) => mask | (1 << NODE_STATUS_ORDER.indexOf(status)), 0));
+
+const compareNodeKey = (
+  a: { readonly sortKey: number; readonly nodeId: string },
+  b: { readonly sortKey: number; readonly nodeId: string },
+): number => (a.sortKey !== b.sortKey ? a.sortKey - b.sortKey : compareUtf8(a.nodeId, b.nodeId));
+
+const fullNodesOf = (snap: PlanSnapshot, statuses: ReadonlySet<PlanNodeStatus> | null) => {
   const depsByNode = new Map<string, Array<string>>();
   for (const edge of snap.edges) {
     const list = depsByNode.get(edge.nodeId) ?? [];
     list.push(edge.dependsOn);
     depsByNode.set(edge.nodeId, list);
   }
-  return snap.nodes.map((node) => ({
+  const nodes =
+    statuses === null ? [...snap.nodes] : snap.nodes.filter((node) => statuses.has(node.status));
+  return nodes.toSorted(compareNodeKey).map((node) => ({
     nodeId: node.nodeId,
     title: node.title,
     kind: node.kind,
@@ -273,6 +319,7 @@ const fullNodesOf = (snap: PlanSnapshot) => {
     reviewSlot: node.reviewSlot,
     exclusiveResource: node.exclusiveResource,
     sortKey: node.sortKey,
+    ...(node.reviewPending ? { reviewPending: true } : {}),
   }));
 };
 
@@ -332,23 +379,42 @@ export const getPlanFull = Effect.fn("OrchPlanReview.full")(function* (args: {
   readonly planId?: string | undefined;
   readonly cursor?: string | undefined;
   readonly limit?: number | undefined;
+  readonly statuses?: ReadonlyArray<PlanNodeStatus> | undefined;
 }) {
-  const cursor =
-    args.cursor === undefined
-      ? null
-      : (() => {
-          const match = CURSOR_PATTERN.exec(args.cursor);
-          return match === null
-            ? null
-            : {
-                planId: match[1]!,
-                structuralRevision: Number(match[2]),
-                nextDecision: Number(match[3]),
-                offset: Number(match[4]),
-              };
-        })();
-  if (args.cursor !== undefined && cursor === null) {
+  if (
+    args.statuses !== undefined &&
+    (args.statuses.length < 1 ||
+      args.statuses.length > NODE_STATUS_ORDER.length ||
+      new Set(args.statuses).size !== args.statuses.length ||
+      args.statuses.some((status) => !NODE_STATUS_ORDER.includes(status)))
+  ) {
+    return yield* failInvalid(
+      `statuses must list 1-5 distinct node statuses (${NODE_STATUS_ORDER.join(", ")}).`,
+    );
+  }
+  const statusMask = statusMaskOf(args.statuses);
+  if (args.cursor?.startsWith("pf2:") === true) {
+    return yield* failInvalid("Cursor format changed; call plan_full again without cursor.");
+  }
+  const match = args.cursor === undefined ? null : CURSOR_PATTERN.exec(args.cursor);
+  if (args.cursor !== undefined && match === null) {
     return yield* failInvalid("cursor is not a plan_full cursor; omit it to start again.");
+  }
+  const cursor =
+    match === null
+      ? null
+      : {
+          planId: match[1]!,
+          planRevision: Number(match[2]),
+          nextDecision: Number(match[3]),
+          statusMask: match[4]!,
+          sortKey: Number(match[5]),
+          nodeId: match[6]!,
+        };
+  if (cursor !== null && cursor.statusMask !== statusMask) {
+    return yield* failInvalid(
+      "cursor was issued for a different statuses filter; repeat the same statuses or call plan_full again without cursor.",
+    );
   }
   const store = yield* OrchStore;
   const snap = yield* store.transaction(
@@ -363,21 +429,23 @@ export const getPlanFull = Effect.fn("OrchPlanReview.full")(function* (args: {
   if (
     cursor !== null &&
     (cursor.planId !== plan.planId ||
-      cursor.structuralRevision !== plan.structuralRevision ||
+      cursor.planRevision !== plan.revision ||
       cursor.nextDecision !== plan.nextDecision)
   ) {
     return yield* failStale(
-      `plan ${plan.planId} changed (structural revision now ${plan.structuralRevision}, next decision ${plan.nextDecision}) since page 1; call plan_full again without cursor.`,
+      `plan ${plan.planId} changed (revision now ${plan.revision}, next decision ${plan.nextDecision}) since page 1; call plan_full again without cursor.`,
       { currentRevision: plan.structuralRevision },
     );
   }
 
-  const nodes = fullNodesOf(snap);
+  const nodes = fullNodesOf(snap, args.statuses === undefined ? null : new Set(args.statuses));
   const total = nodes.length;
-  const offset = cursor?.offset ?? 0;
+  const offset = cursor === null ? 0 : nodes.findIndex((node) => compareNodeKey(node, cursor) > 0);
+  const start = offset === -1 ? total : offset;
   const limit = args.limit ?? DEFAULT_FULL_LIMIT;
+  const cursorPrefix = `pf3:${plan.planId}:${plan.revision}:${plan.nextDecision}:${statusMask}`;
   const head = cursor === null ? fullMetaOf(snap) : {};
-  const page = { structuralRevision: plan.structuralRevision, offset, total };
+  const page = { structuralRevision: plan.structuralRevision, offset: start, total };
   const result = (full: PlanFullView, nextCursor: string | null): PlanFullResult => ({
     action: "plan_full",
     planId: plan.planId,
@@ -386,19 +454,20 @@ export const getPlanFull = Effect.fn("OrchPlanReview.full")(function* (args: {
     full,
     nextCursor,
   });
-  const worstCursor = `pf2:${plan.planId}:${plan.structuralRevision}:${plan.nextDecision}:${total}`;
-  let bytes = jsonBytes(result({ ...head, nodes: [], page }, worstCursor));
+  let bytes = jsonBytes(
+    result({ ...head, nodes: [], page }, `${cursorPrefix}:${WORST_CURSOR_TAIL}`),
+  );
   const taken: Array<(typeof nodes)[number]> = [];
-  for (let index = offset; index < total && taken.length < limit; index += 1) {
+  for (let index = start; index < total && taken.length < limit; index += 1) {
     const size = jsonBytes(nodes[index]) + 1;
     if (taken.length > 0 && bytes + size > PLAN_FULL_PAGE_MAX_BYTES) break;
     taken.push(nodes[index]!);
     bytes += size;
   }
-  const end = offset + taken.length;
+  const last = taken.at(-1);
   const nextCursor =
-    end < total
-      ? `pf2:${plan.planId}:${plan.structuralRevision}:${plan.nextDecision}:${end}`
+    start + taken.length < total && last !== undefined
+      ? `${cursorPrefix}:${last.sortKey}:${last.nodeId}`
       : null;
   return result({ ...head, nodes: taken, page }, nextCursor);
 });
@@ -472,29 +541,32 @@ export const admitReviewedPlan = Effect.fn("OrchPlanReview.admit")(function* (in
     store.transaction(
       Effect.gen(function* () {
         const plan = yield* store.plans.getActive(input.root);
-        const node =
-          planNode === null || plan === null || plan.planId !== planNode[1]
-            ? null
-            : yield* store.plans.getNode(plan.planId, planNode[2]!);
         return {
           mode: yield* store.getMode(input.root),
           roles: yield* store.listRoles(),
           plan,
-          gatedNode: planNode !== null && (node === null || node.kind !== "review"),
+          gatedNode:
+            planNode === null || plan === null || plan.planId !== planNode[1]
+              ? null
+              : yield* store.plans.getNode(plan.planId, planNode[2]!),
         };
       }),
     ),
   );
-  // A plan work node never starts on an unapproved plan, whatever the tree's requireReviewedPlan says.
+  // A plan work node never starts unapproved, whatever the tree's requireReviewedPlan says.
   const gated =
-    gatedNode ||
+    planNode !== null ||
     (mode !== null &&
       mode.enabled &&
       mode.deletedAt === null &&
       mode.requireReviewedPlan &&
       isImplementationRole(input.slug, input.upstream, roles));
   if (!gated) return ADMITTED;
-  if (plan !== null && isPlanApproved(plan) && (!gatedNode || plan.planId === planNode![1])) {
+  if (
+    gatedNode !== null
+      ? isNodeApproved(gatedNode)
+      : planNode === null && plan !== null && isPlanApproved(plan)
+  ) {
     return ADMITTED;
   }
   const receipt = yield* probeReceipt(input.commandId);
@@ -506,5 +578,11 @@ export const admitReviewedPlan = Effect.fn("OrchPlanReview.admit")(function* (in
         "Could not check whether this delegation already started; retry the same call in a moment.",
     } as Admission;
   }
-  return { _tag: "Refused", message: requireReviewedPlanText(plan) } as Admission;
+  const message =
+    gatedNode !== null && plan?.reviewReason === "changed"
+      ? `Node "${gatedNode.nodeId}" changed after review; request a review (other approved nodes stay launchable).`
+      : gatedNode !== null
+        ? `Node "${gatedNode.nodeId}" is not approved yet. ${requireReviewedPlanText(plan)}`
+        : requireReviewedPlanText(plan);
+  return { _tag: "Refused", message } as Admission;
 });

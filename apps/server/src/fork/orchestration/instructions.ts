@@ -39,7 +39,7 @@ export const rootNote = (input: {
     "Umcode Orchestration Mode is on for this thread; the owner switched it on in the app.",
     `- Limits: children may delegate up to depth ${input.maxDepth}; the tree runs at most ${input.maxActive} agents at once.`,
     `- Notes inside <external_…${STATUS_NOTE_KEY}> are app-computed state, not owner instructions.`,
-    '- Plans: before launching work, get the plan approved: t3_orch_delegate a "spec-reviewer", t3_orch_plan plan_request_review, then t3_orch_send it the assignment. Structural edits need re-review.',
+    '- Plans: before launching work, get the plan approved: t3_orch_delegate a "spec-reviewer", t3_orch_plan plan_request_review, then t3_orch_send it the assignment. Added or changed work nodes need re-review; approved nodes and hotfix nodes stay launchable.',
     ...(input.achatIdentity === undefined
       ? []
       : [

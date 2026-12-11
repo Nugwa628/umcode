@@ -24,7 +24,14 @@ import {
   GUIDELINES_V23,
   V17_ROLES,
 } from "./roles/shippedDefaults.ts";
-import { buildPlanView, PLAN_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
+import {
+  buildPlanView,
+  isNodeApproved,
+  PLAN_MIGRATION,
+  PLAN_SCALE_V24_MIGRATION,
+  PLAN_V2_MIGRATION,
+  REVIEW_EXEMPT_KINDS,
+} from "./planStore.ts";
 import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView } from "./planWire.ts";
 import {
   V10_DROP_STATEMENTS,
@@ -46,6 +53,7 @@ import {
   layerFile,
   layerFromSql,
   layerMemory,
+  MIGRATIONS,
   OrchConflict,
   OrchStale,
   OrchStore,
@@ -85,7 +93,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 22 and reopens it", () =>
+it.effect("migrates a fresh file to version 23 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -101,7 +109,7 @@ it.effect("migrates a fresh file to version 22 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(23);
+    expect(KNOWN_VERSION).toBe(24);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -3305,4 +3313,232 @@ it.effect(
         expect((yield* store.getMember("c1"))?.endedAt).toBe("2026-01-03T00:00:00.000Z");
       }),
     ),
+);
+
+interface SchemaObject {
+  readonly type: string;
+  readonly name: string;
+  readonly tbl_name: string;
+  readonly sql: string | null;
+}
+
+const schemaObjects = (db: NodeSqlite.DatabaseSync): ReadonlyArray<SchemaObject> =>
+  db
+    .prepare(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('trigger', 'index') ORDER BY name",
+    )
+    .all() as unknown as ReadonlyArray<SchemaObject>;
+
+const V24_NEW_OBJECTS = [
+  "fork_orch_plan_findings_active",
+  "fork_orch_plan_findings_closed_node",
+  "fork_orch_plan_nodes_live",
+  "fork_orch_plan_nodes_milestone",
+  "fork_orch_plan_nodes_tn19",
+  "fork_orch_plan_nodes_tn20",
+  "fork_orch_plan_nodes_tn21",
+  "sqlite_autoindex_fork_orch_plan_landed_interfaces_1",
+];
+
+const openV23Fixture = (filename: string): NodeSqlite.DatabaseSync => {
+  const db = new NodeSqlite.DatabaseSync(filename);
+  db.exec("PRAGMA foreign_keys = OFF");
+  for (const [version, statements] of MIGRATIONS) {
+    if (version > 23) break;
+    for (const statement of statements) db.exec(statement);
+  }
+  db.exec("PRAGMA user_version = 23");
+  db.exec("PRAGMA foreign_keys = ON");
+  db.exec("PRAGMA recursive_triggers = ON");
+  const plan = (planId: string, review: string) =>
+    db.exec(
+      `INSERT INTO fork_orch_plans (plan_id, root_thread_id, title, state, revision, created_by, created_at, updated_at${review === "" ? "" : ", review_state, review_revision"})
+        VALUES ('${planId}', 'root-${planId}', 'Plan', 'active', 1, 'root', 'x', 'x'${review === "" ? "" : `, '${review}', 1`})`,
+    );
+  const node = (planId: string, nodeId: string, kind: string, sortKey: number) =>
+    db.exec(
+      `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at)
+        VALUES ('${planId}', '${nodeId}', 'Node', '${kind}', 'pending', ${sortKey}, 1, 'x', 'x')`,
+    );
+  plan("plan_ok", "owner_approved");
+  plan("plan_new", "");
+  for (const planId of ["plan_ok", "plan_new"]) {
+    node(planId, "lane", "lane", 0);
+    node(planId, "build", "build", 1);
+    node(planId, "review", "review", 2);
+    node(planId, "gate", "decision", 3);
+    db.exec(
+      `UPDATE fork_orch_plan_nodes SET status = 'done', done_via = 'direct' WHERE plan_id = '${planId}' AND node_id = 'build'`,
+    );
+  }
+  return db;
+};
+
+it.effect(
+  "migrates v23 to v24 keeping every trigger and index, adding only the scale objects and backfilling review_pending",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      const db = openV23Fixture(filename);
+      try {
+        const before = schemaObjects(db);
+        expect(before.map((o) => o.name)).toEqual(
+          expect.arrayContaining([
+            "fork_orch_plan_nodes_tn8",
+            "fork_orch_plan_nodes_tn18_ins",
+            "fork_orch_plan_nodes_running_resource",
+            "fork_orch_plan_stamps_ts2",
+            "fork_orch_reservations_live_resource",
+          ]),
+        );
+        db.exec("PRAGMA foreign_keys = OFF");
+        for (const statement of PLAN_SCALE_V24_MIGRATION) db.exec(statement);
+        db.exec("PRAGMA user_version = 24");
+        db.exec("PRAGMA foreign_keys = ON");
+        const after = schemaObjects(db);
+        const newNames = new Set(V24_NEW_OBJECTS);
+        expect(after.filter((o) => !newNames.has(o.name))).toEqual(before);
+        expect(
+          after
+            .filter((o) => newNames.has(o.name))
+            .map((o) => o.name)
+            .toSorted(),
+        ).toEqual(V24_NEW_OBJECTS);
+        expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(
+          db
+            .prepare("SELECT plan_id, compacted_count FROM fork_orch_plans ORDER BY plan_id")
+            .all()
+            .map((row) => ({ ...row })),
+        ).toEqual([
+          { plan_id: "plan_new", compacted_count: 0 },
+          { plan_id: "plan_ok", compacted_count: 0 },
+        ]);
+        expect(
+          db
+            .prepare("PRAGMA table_info(fork_orch_plan_landed_interfaces)")
+            .all()
+            .map((row) => [row.name, row.pk]),
+        ).toEqual([
+          ["plan_id", 1],
+          ["interface_name", 2],
+          ["producer_node_id", 3],
+        ]);
+        expect(
+          db
+            .prepare(
+              "SELECT plan_id, node_id, review_pending, compacted_into FROM fork_orch_plan_nodes ORDER BY plan_id, sort_key",
+            )
+            .all()
+            .map((row) => ({ ...row })),
+        ).toEqual([
+          { plan_id: "plan_new", node_id: "lane", review_pending: 1, compacted_into: null },
+          { plan_id: "plan_new", node_id: "build", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_new", node_id: "review", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_new", node_id: "gate", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_ok", node_id: "lane", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_ok", node_id: "build", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_ok", node_id: "review", review_pending: 0, compacted_into: null },
+          { plan_id: "plan_ok", node_id: "gate", review_pending: 0, compacted_into: null },
+        ]);
+      } finally {
+        db.close();
+      }
+
+      const snapshot = yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        return (yield* store.plans.getSnapshot("plan_new"))!;
+      }).pipe(Effect.provide(layerFile(filename)));
+      const lane = snapshot.nodes.find((n) => n.nodeId === "lane")!;
+      expect(lane).toMatchObject({ reviewPending: true, compactedInto: null });
+      expect(isNodeApproved(lane)).toBe(false);
+      expect(isNodeApproved({ ...lane, kind: "hotfix" })).toBe(true);
+      expect([...REVIEW_EXEMPT_KINDS].toSorted()).toEqual([
+        "decision",
+        "hotfix",
+        "milestone",
+        "review",
+      ]);
+      expect(snapshot.compactedCount).toBe(0);
+      expect(snapshot.landedInterfaces).toEqual([]);
+      expect(snapshot.landedProducers).toEqual(new Map());
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("enforces the v24 milestone and compaction invariants", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    openV23Fixture(filename).close();
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const db = new NodeSqlite.DatabaseSync(filename);
+    try {
+      db.exec("PRAGMA foreign_keys = ON");
+      db.exec("PRAGMA recursive_triggers = ON");
+      const insert = (nodeId: string, kind: string, extra = "") =>
+        db.exec(
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at${extra === "" ? "" : ", owned_json"})
+            VALUES ('plan_new', '${nodeId}', 'Node', '${kind}', 'pending', 9, 1, 'x', 'x'${extra === "" ? "" : `, '${extra}'`})`,
+        );
+      const compact = (nodeId: string, into: string) =>
+        db.exec(
+          `UPDATE fork_orch_plan_nodes SET compacted_into = '${into}' WHERE plan_id = 'plan_new' AND node_id = '${nodeId}'`,
+        );
+
+      expect(() => insert("ms-owned", "milestone", '["a.ts"]')).toThrow(/CHECK constraint/);
+      insert("ms", "milestone");
+      db.exec(
+        "UPDATE fork_orch_plan_nodes SET status = 'done', done_via = 'direct' WHERE plan_id = 'plan_new' AND node_id = 'ms'",
+      );
+      expect(() => insert("ms-two", "milestone")).toThrow(/UNIQUE constraint/);
+      expect(() => compact("build", "review")).toThrow(/T-N19/);
+      expect(() => compact("build", "missing")).toThrow(/T-N19/);
+      compact("build", "ms");
+      expect(() => compact("build", "ms")).toThrow(/T-N19/);
+      expect(() =>
+        db.exec(
+          "UPDATE fork_orch_plan_nodes SET compacted_into = NULL WHERE plan_id = 'plan_new' AND node_id = 'build'",
+        ),
+      ).toThrow(/T-N19/);
+      expect(() =>
+        db.exec(
+          "UPDATE fork_orch_plan_nodes SET status = 'pending' WHERE plan_id = 'plan_new' AND node_id = 'build'",
+        ),
+      ).toThrow(/CHECK constraint/);
+      expect(() => compact("lane", "ms")).toThrow(/CHECK constraint/);
+      for (const status of ["pending", "failed", "blocked"]) {
+        expect(() =>
+          db.exec(
+            `UPDATE fork_orch_plan_nodes SET status = '${status}' WHERE plan_id = 'plan_new' AND node_id = 'ms'`,
+          ),
+        ).toThrow(/T-N21 cannot reopen completed milestone/);
+      }
+      db.exec(
+        "UPDATE fork_orch_plan_nodes SET notes = 'still done' WHERE plan_id = 'plan_new' AND node_id = 'ms'",
+      );
+      expect(() =>
+        db.exec(
+          `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at, compacted_into)
+            VALUES ('plan_new', 'pre', 'Node', 'lane', 'pending', 9, 1, 'x', 'x', 'ms')`,
+        ),
+      ).toThrow(/T-N20/);
+      db.exec(
+        "UPDATE fork_orch_plan_nodes SET review_pending = 0 WHERE plan_id = 'plan_new' AND node_id IN ('lane', 'build')",
+      );
+      insert("fix", "hotfix", '["a.ts"]');
+      expect(
+        db
+          .prepare(
+            "SELECT node_id, review_pending, compacted_into FROM fork_orch_plan_nodes WHERE plan_id = 'plan_new' AND node_id IN ('lane', 'build', 'fix') ORDER BY node_id",
+          )
+          .all()
+          .map((row) => ({ ...row })),
+      ).toEqual([
+        { node_id: "build", review_pending: 0, compacted_into: "ms" },
+        { node_id: "fix", review_pending: 0, compacted_into: null },
+        { node_id: "lane", review_pending: 0, compacted_into: null },
+      ]);
+    } finally {
+      db.close();
+    }
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

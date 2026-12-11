@@ -1,6 +1,8 @@
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
+import { NonNegativeInt } from "../baseSchemas.ts";
+
 /** @public */
 export const PLAN_API_VERSION = 1;
 /** @public */
@@ -132,6 +134,9 @@ export type PlanBaseRef = typeof PlanBaseRef.Type;
 export const PlanCommitSha = Schema.String.check(Schema.isPattern(PLAN_COMMIT_SHA_PATTERN));
 export type PlanCommitSha = typeof PlanCommitSha.Type;
 
+export const PlanCommitShaInput = Schema.String.check(Schema.isPattern(/^[0-9a-f]{7,64}$/));
+export type PlanCommitShaInput = typeof PlanCommitShaInput.Type;
+
 export const PlanDiffHash = Schema.String.check(Schema.isPattern(PLAN_DIFF_HASH_PATTERN));
 export type PlanDiffHash = typeof PlanDiffHash.Type;
 
@@ -158,10 +163,18 @@ export const PlanArchiveReason = Schema.Literals([
 ]);
 export type PlanArchiveReason = typeof PlanArchiveReason.Type;
 
-export const PlanNodeKind = Schema.Literals(["seam", "lane", "build", "review", "decision"]);
+export const PlanNodeKind = Schema.Literals([
+  "seam",
+  "lane",
+  "build",
+  "review",
+  "decision",
+  "hotfix",
+  "milestone",
+]);
 export type PlanNodeKind = typeof PlanNodeKind.Type;
 
-const PlanCreatableNodeKind = Schema.Literals(["seam", "lane", "build", "review"]);
+const PlanCreatableNodeKind = Schema.Literals(["seam", "lane", "build", "review", "hotfix"]);
 
 export const PlanNodeStatus = Schema.Literals(["pending", "running", "done", "failed", "blocked"]);
 export type PlanNodeStatus = typeof PlanNodeStatus.Type;
@@ -284,6 +297,9 @@ export const PlanToolAction = Schema.Literals([
   "finding_add",
   "finding_update",
   "decision_add",
+  "plan_compact",
+  "plan_findings",
+  "plan_adopt_run",
 ]);
 export type PlanToolAction = typeof PlanToolAction.Type;
 
@@ -364,7 +380,7 @@ export const NodeInput = Schema.Struct({
   ),
   sortKey: Schema.optionalKey(Schema.Int),
   status: Schema.optionalKey(Schema.Literals(["pending", "done"])),
-  attestedSha: Schema.optionalKey(PlanCommitSha),
+  attestedSha: Schema.optionalKey(PlanCommitShaInput),
   reviewSlot: Schema.optionalKey(PlanReviewSlot),
   exclusiveResource: Schema.optionalKey(PlanExclusiveResource),
 });
@@ -463,6 +479,8 @@ export const PlanCounts = Schema.Struct({
   decisionsAwaitingPrerequisites: Schema.Int,
   openFindings: PlanOpenFindingsCount,
   complete: Schema.Boolean,
+  pendingReview: Schema.optionalKey(NonNegativeInt),
+  compacted: Schema.optionalKey(NonNegativeInt),
 });
 export type PlanCounts = typeof PlanCounts.Type;
 
@@ -523,6 +541,8 @@ export const PlanNodeView = Schema.Struct({
   reviewSlot: Schema.optionalKey(Schema.NullOr(PlanReviewSlot)),
   exclusiveResource: Schema.optionalKey(Schema.NullOr(PlanExclusiveResource)),
   reuseThreadId: Schema.optionalKey(Schema.NullOr(PlanThreadId)),
+  reviewPending: Schema.optionalKey(Schema.Boolean),
+  compactedCount: Schema.optionalKey(NonNegativeInt),
 });
 export type PlanNodeView = typeof PlanNodeView.Type;
 
@@ -688,6 +708,7 @@ export const PlanFullNode = Schema.Struct({
   reviewSlot: Schema.NullOr(PlanReviewSlot),
   exclusiveResource: Schema.NullOr(PlanExclusiveResource),
   sortKey: Schema.Int,
+  reviewPending: Schema.optionalKey(Schema.Boolean),
 });
 export type PlanFullNode = typeof PlanFullNode.Type;
 
@@ -862,7 +883,7 @@ export const PlanToolInput = Schema.Struct({
   sortKey: Schema.optionalKey(Schema.Int),
   threadId: Schema.optionalKey(PlanThreadId),
   baseRef: Schema.optionalKey(PlanBaseRef),
-  attestedSha: Schema.optionalKey(PlanCommitSha),
+  attestedSha: Schema.optionalKey(PlanCommitShaInput),
   reviewSlot: Schema.optionalKey(Schema.NullOr(PlanReviewSlot)),
   exclusiveResource: Schema.optionalKey(Schema.NullOr(PlanExclusiveResource)),
   workspace: Schema.optionalKey(PlanWorkspace),
@@ -895,8 +916,16 @@ export const PlanToolInput = Schema.Struct({
   ),
   reviewRevision: Schema.optionalKey(Schema.Int),
   reviewGeneration: Schema.optionalKey(Schema.Int),
-  cursor: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
+  cursor: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
   limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))),
+  includeDone: Schema.optionalKey(Schema.Boolean),
+  statuses: Schema.optionalKey(
+    Schema.Array(PlanNodeStatus).check(Schema.isMinLength(1), Schema.isMaxLength(5)),
+  ),
+  nodeIds: Schema.optionalKey(
+    Schema.Array(PlanNodeId).check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxNodes)),
+  ),
+  carryOverActive: Schema.optionalKey(Schema.Boolean),
 });
 export type PlanToolInput = typeof PlanToolInput.Type;
 
@@ -924,6 +953,15 @@ export const PlanToolResult = Schema.Struct({
   nodes: Schema.optionalKey(Schema.Array(PlanNodeView)),
   finding: Schema.optionalKey(FindingView),
   findings: Schema.optionalKey(Schema.Array(FindingView)),
+  findingCounts: Schema.optionalKey(
+    Schema.Struct({
+      total: Schema.Int,
+      open: Schema.Int,
+      assigned: Schema.Int,
+      resolved: Schema.Int,
+      deferred: Schema.Int,
+    }),
+  ),
   decision: Schema.optionalKey(DecisionView),
   decisions: Schema.optionalKey(Schema.Array(DecisionView)),
   policy: Schema.optionalKey(Policy),

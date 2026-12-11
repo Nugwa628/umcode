@@ -54,6 +54,7 @@ import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { buildCodexAdditionalContext } from "../../apps/server/src/provider/CodexDeveloperInstructions.ts";
 import { makeAgentPolicy, type AgentPolicy } from "@t3tools/provider-core/server/agentPolicy";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import { PlanToolkit } from "../../apps/server/src/fork/orchestration/planTool.ts";
 import { OrchRolesToolkit } from "../../apps/server/src/fork/orchestration/roles/mcp.ts";
 import {
   ROLES_NOTE_KEY,
@@ -540,10 +541,13 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   HtmlToolkit,
   MessageToolkit,
   OrchRolesToolkit,
+  PlanToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
 // T3 lists these only to a member of an orchestration tree that can delegate.
 const treeToolNames = new Set(
-  Object.values(OrchRolesToolkit.tools).map((tool: Tool.Any) => `${T3_PREFIX}${tool.name}`),
+  [OrchRolesToolkit, PlanToolkit].flatMap((toolkit): ReadonlyArray<string> =>
+    Object.values(toolkit.tools).map((tool: Tool.Any) => `${T3_PREFIX}${tool.name}`),
+  ),
 );
 const FANOUT_ROLE = "fanout-orchestrator";
 const TREE_MAX_DEPTH = 3;

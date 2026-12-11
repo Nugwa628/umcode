@@ -56,12 +56,15 @@ import {
 import { NodeGraphCanvas } from "./NodeGraphCanvas";
 import {
   buildPlanTree,
+  hideDonePlanView,
   layoutPlanDag,
   planCardChips,
   planCompletion,
   planChipWidth,
   planNodeTone,
+  type PlanCardChip,
   planStatusLabel,
+  hasApprovedActivePlanWork,
   readyPlanNodeIds,
   PLAN_CARD_CHIP_GAP,
   PLAN_CARD_PILL_HEIGHT,
@@ -112,6 +115,24 @@ function writePlanViewMode(mode: PlanViewMode) {
   }
 }
 
+const PLAN_HIDE_DONE_STORAGE_KEY = "umcode:orch:plan-hide-done";
+
+function readPlanHideDone(): boolean {
+  try {
+    return getLocalStorageItem(PLAN_HIDE_DONE_STORAGE_KEY, Schema.Boolean) ?? true;
+  } catch {
+    return true;
+  }
+}
+
+function writePlanHideDone(hideDone: boolean) {
+  try {
+    setLocalStorageItem(PLAN_HIDE_DONE_STORAGE_KEY, hideDone, Schema.Boolean);
+  } catch {
+    // Storage may be blocked; keep the choice in session state only.
+  }
+}
+
 const NODE_STATUS_VARIANT: Record<
   Exclude<PlanNodeStatus, "running">,
   "secondary" | "success" | "error" | "warning"
@@ -156,6 +177,8 @@ const NODE_KIND_LABEL: Record<PlanNodeKind, string> = {
   build: "build",
   review: "review",
   decision: "decision",
+  hotfix: "hotfix",
+  milestone: "milestone",
 };
 
 const FINDING_SEVERITY_VARIANT: Record<
@@ -945,17 +968,34 @@ function GateAndFindingsBar({
   );
 }
 
+const PLAN_CHIP_NEUTRAL = { rect: "fill-transparent stroke-border", text: "fill-muted-foreground" };
+const PLAN_CHIP_TONE: Record<
+  PlanCardChip["key"],
+  { readonly rect: string; readonly text: string }
+> = {
+  findings: { rect: "fill-warning/15", text: "fill-warning-foreground" },
+  review: { rect: "fill-warning/10 stroke-warning/40", text: "fill-warning-foreground" },
+  compacted: { rect: "fill-success/15", text: "fill-success-foreground" },
+  slot: PLAN_CHIP_NEUTRAL,
+  resource: PLAN_CHIP_NEUTRAL,
+  files: PLAN_CHIP_NEUTRAL,
+};
+
 const PLAN_DAG_ORIENTATION_HYSTERESIS_PX = 24;
 const PLAN_DAG_CONTROLS_BAR_HEIGHT = 36;
 
 function PlanDagGraph({
   planView,
+  readyNodeIds,
+  hideDone,
   selectedNodeId,
   openFindingsByNode,
   onSelectNode,
   fullscreenAside,
 }: {
   readonly planView: PlanView;
+  readonly readyNodeIds: ReadonlySet<PlanNodeId>;
+  readonly hideDone: boolean;
   readonly selectedNodeId: PlanNodeId | null;
   readonly openFindingsByNode: ReadonlyMap<PlanNodeId, number>;
   readonly onSelectNode: (nodeId: PlanNodeId) => void;
@@ -985,7 +1025,6 @@ function PlanDagGraph({
   }, []);
 
   const layout = layoutPlanDag(planView, orientation);
-  const readyNodeIds = readyPlanNodeIds(planView);
 
   return (
     <div ref={containerRef} className="flex w-full min-w-0 flex-col gap-2">
@@ -1000,7 +1039,7 @@ function PlanDagGraph({
         <NodeGraphCanvas
           variant="embedded"
           label="Plan dependency graph canvas"
-          resetKey={`${planView.plan?.planId ?? ""}:${layout.orientation}`}
+          resetKey={`${planView.plan?.planId ?? ""}:${layout.orientation}:${hideDone ? "hide" : "all"}`}
           fitAnchor={layout.orientation === "vertical" ? { x: 0.5, y: 0 } : { x: 0, y: 0.5 }}
           content={{ width: layout.width, height: layout.height }}
           fullscreenAside={fullscreenAside}
@@ -1058,6 +1097,12 @@ function PlanDagGraph({
                 ...(node.reviewSlot ? [`slot ${node.reviewSlot}`] : []),
                 ...(node.exclusiveResource ? [`resource ${node.exclusiveResource}`] : []),
                 ...(openCount > 0 ? [`${openCount} open findings`] : []),
+                ...(node.compactedCount === undefined
+                  ? []
+                  : [`${node.compactedCount} compacted done nodes`]),
+                ...(node.reviewPending === true && node.status !== "done"
+                  ? ["pending review"]
+                  : []),
               ].join("\n");
               return (
                 <g
@@ -1138,22 +1183,14 @@ function PlanDagGraph({
                           width={chip.width}
                           height={PLAN_CARD_PILL_HEIGHT}
                           rx={PLAN_CARD_PILL_HEIGHT / 2}
-                          className={
-                            chip.key === "findings"
-                              ? "fill-warning/15"
-                              : "fill-transparent stroke-border"
-                          }
+                          className={PLAN_CHIP_TONE[chip.key].rect}
                         />
                         <text
                           x={x + chip.width / 2}
                           y={53}
                           fontSize={10}
                           textAnchor="middle"
-                          className={
-                            chip.key === "findings"
-                              ? "fill-warning-foreground"
-                              : "fill-muted-foreground"
-                          }
+                          className={PLAN_CHIP_TONE[chip.key].text}
                         >
                           {chip.text}
                         </text>
@@ -1172,6 +1209,7 @@ function PlanDagGraph({
 
 function PlanTreeList({
   planView,
+  readyNodeIds,
   collapsed,
   selectedNodeId,
   openFindingsByNode,
@@ -1180,6 +1218,7 @@ function PlanTreeList({
   openThread,
 }: {
   readonly planView: PlanView;
+  readonly readyNodeIds: ReadonlySet<PlanNodeId>;
   readonly collapsed: ReadonlySet<string>;
   readonly selectedNodeId: PlanNodeId | null;
   readonly openFindingsByNode: ReadonlyMap<PlanNodeId, number>;
@@ -1189,7 +1228,6 @@ function PlanTreeList({
 }) {
   const tree = buildPlanTree(planView);
   const rows = visibleTreeRows(tree, collapsed);
-  const readyNodeIds = readyPlanNodeIds(planView);
 
   if (rows.length === 0) {
     return <p className="text-xs text-muted-foreground">No nodes in this plan yet.</p>;
@@ -1280,6 +1318,16 @@ function PlanTreeList({
                     {openCount} open
                   </Badge>
                 ) : null}
+                {node.compactedCount === undefined ? null : (
+                  <Badge size="sm" variant="success" data-umcode-node-compacted={node.nodeId}>
+                    ✓ {node.compactedCount}
+                  </Badge>
+                )}
+                {node.reviewPending === true && node.status !== "done" ? (
+                  <Badge size="sm" variant="warning" data-umcode-node-review-pending={node.nodeId}>
+                    review
+                  </Badge>
+                ) : null}
               </button>
 
               {node.threadId === null ? null : (
@@ -1349,6 +1397,11 @@ function NodeDetailDrawer({
                 resource {node.exclusiveResource}
               </Badge>
             ) : null}
+            {node.reviewPending === true && node.status !== "done" ? (
+              <Badge size="sm" variant="warning" data-umcode-drawer-review-pending>
+                Pending review
+              </Badge>
+            ) : null}
           </div>
           <span className="font-mono text-2xs text-muted-foreground">{node.nodeId}</span>
         </div>
@@ -1380,6 +1433,13 @@ function NodeDetailDrawer({
             </Badge>
           ) : null}
         </div>
+      )}
+
+      {node.compactedCount === undefined ? null : (
+        <p className="text-muted-foreground" data-umcode-drawer-compacted>
+          ✓ {node.compactedCount} completed {node.compactedCount === 1 ? "node" : "nodes"} compacted
+          into this milestone.
+        </p>
       )}
 
       {baseLine === null ? null : (
@@ -1544,12 +1604,16 @@ function PlanReviewBar({
   rootThreadId,
   planId,
   review,
+  pendingReview,
+  survivingApproval,
   canOperate,
   openThread,
 }: {
   readonly rootThreadId: string;
   readonly planId: string;
   readonly review: PlanReviewView;
+  readonly pendingReview: number;
+  readonly survivingApproval: boolean;
   readonly canOperate: boolean;
   readonly openThread: OpenPlanThread;
 }) {
@@ -1625,6 +1689,11 @@ function PlanReviewBar({
           {badge.label}
         </Badge>
         <span className="text-xs text-muted-foreground">rev {review.structuralRevision}</span>
+        {pendingReview > 0 ? (
+          <Badge size="sm" variant="warning" data-umcode-plan-pending-review>
+            {pendingReview} {pendingReview === 1 ? "node" : "nodes"} pending review
+          </Badge>
+        ) : null}
         {review.reviewerThreadId === null ? null : (
           <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
             <span>{review.state === "in_review" ? "Reviewer" : "Last reviewer"}</span>
@@ -1650,7 +1719,7 @@ function PlanReviewBar({
             Approve / Skip review
           </Button>
         ) : null}
-        {canOperate && approved ? (
+        {canOperate && (approved || survivingApproval) ? (
           <Button
             type="button"
             size="xs"
@@ -1712,6 +1781,7 @@ export function PlanTab({
   const openThread = useOpenPlanThread(shown, panelRef, onOpenThread);
 
   const [viewMode, setViewModeState] = useState<PlanViewMode>(readPlanViewMode);
+  const [hideDone, setHideDoneState] = useState<boolean>(readPlanHideDone);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedNodeId, setSelectedNodeId] = useState<PlanNodeId | null>(null);
   const [archiving, setArchiving] = useState(false);
@@ -1732,6 +1802,11 @@ export function PlanTab({
   const selectViewMode = (next: PlanViewMode) => {
     setViewModeState(next);
     writePlanViewMode(next);
+  };
+
+  const selectHideDone = (next: boolean) => {
+    setHideDoneState(next);
+    writePlanHideDone(next);
   };
 
   const toggleCollapsed = (nodeId: string) =>
@@ -1835,6 +1910,11 @@ export function PlanTab({
     );
   }
 
+  const displayPlan = hideDone ? hideDonePlanView(planView) : planView;
+  const hiddenDoneCount = planView.nodes.length - displayPlan.nodes.length;
+  const allDoneHidden = displayPlan.nodes.length === 0 && hiddenDoneCount > 0;
+  const compactedTotal = planView.counts.compacted ?? 0;
+  const readyNodeIds = readyPlanNodeIds(planView);
   const nodeById = new Map<PlanNodeId, PlanNodeView>(
     planView.nodes.map((node) => [node.nodeId, node]),
   );
@@ -2088,6 +2168,10 @@ export function PlanTab({
           rootThreadId={root.threadId}
           planId={plan.planId}
           review={plan.review}
+          pendingReview={planView.counts.pendingReview ?? 0}
+          survivingApproval={
+            planView.counts.pendingReview !== undefined && hasApprovedActivePlanWork(planView)
+          }
           canOperate={canOperate}
           openThread={openThread}
         />
@@ -2131,14 +2215,55 @@ export function PlanTab({
             DAG
           </button>
         </div>
-        <span className="text-xs text-muted-foreground">
-          {planView.nodes.length} {planView.nodes.length === 1 ? "node" : "nodes"}
-        </span>
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          {hideDone && hiddenDoneCount > 0 && !allDoneHidden ? (
+            <button
+              type="button"
+              aria-label={`Show ${hiddenDoneCount} done ${hiddenDoneCount === 1 ? "node" : "nodes"}`}
+              data-umcode-plan-done-rollup
+              className="inline-flex items-center rounded-full border border-success/40 bg-success/10 px-2 py-0.5 text-xs text-success-foreground hover:bg-success/15"
+              onClick={() => selectHideDone(false)}
+            >
+              ✓ {hiddenDoneCount} done{compactedTotal > 0 ? ` (${compactedTotal} compacted)` : ""}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            aria-pressed={hideDone}
+            data-umcode-plan-hide-done
+            className={cn(
+              "inline-flex items-center rounded-md px-2 py-0.5 text-xs",
+              hideDone
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground hover:bg-accent/50",
+            )}
+            onClick={() => selectHideDone(!hideDone)}
+          >
+            Hide done
+          </button>
+          <span className="text-xs text-muted-foreground">
+            {displayPlan.nodes.length} {displayPlan.nodes.length === 1 ? "node" : "nodes"}
+          </span>
+        </div>
       </div>
 
-      {viewMode === "tree" ? (
+      {allDoneHidden ? (
+        <div
+          data-umcode-plan-all-done
+          className="flex flex-wrap items-center gap-2 rounded-md border border-dashed p-3 text-xs text-muted-foreground"
+        >
+          <CheckCircle2Icon aria-hidden className="size-4 text-success-foreground" />
+          <span>
+            All {hiddenDoneCount} {hiddenDoneCount === 1 ? "node is" : "nodes are"} done and hidden.
+          </span>
+          <Button type="button" size="xs" variant="outline" onClick={() => selectHideDone(false)}>
+            Show {hiddenDoneCount} done {hiddenDoneCount === 1 ? "node" : "nodes"}
+          </Button>
+        </div>
+      ) : viewMode === "tree" ? (
         <PlanTreeList
-          planView={planView}
+          planView={displayPlan}
+          readyNodeIds={readyNodeIds}
           collapsed={collapsed}
           selectedNodeId={selectedNode?.nodeId ?? null}
           openFindingsByNode={openFindingsByNode}
@@ -2150,7 +2275,9 @@ export function PlanTab({
         />
       ) : (
         <PlanDagGraph
-          planView={planView}
+          planView={displayPlan}
+          readyNodeIds={readyNodeIds}
+          hideDone={hideDone}
           selectedNodeId={selectedNode?.nodeId ?? null}
           openFindingsByNode={openFindingsByNode}
           onSelectNode={(nodeId) =>
@@ -2161,7 +2288,7 @@ export function PlanTab({
               <div className="w-80 max-w-[40vw] p-3">
                 <NodeDetailDrawer
                   node={selectedNode}
-                  ready={readyPlanNodeIds(planView).has(selectedNode.nodeId)}
+                  ready={readyNodeIds.has(selectedNode.nodeId)}
                   shared={plan.workspace?.mode === "shared"}
                   ambientFiles={plan.ambientFiles ?? []}
                   findings={selectedNodeFindings}
@@ -2179,7 +2306,7 @@ export function PlanTab({
       {selectedNode === null ? null : (
         <NodeDetailDrawer
           node={selectedNode}
-          ready={readyPlanNodeIds(planView).has(selectedNode.nodeId)}
+          ready={readyNodeIds.has(selectedNode.nodeId)}
           shared={plan.workspace?.mode === "shared"}
           ambientFiles={plan.ambientFiles ?? []}
           findings={selectedNodeFindings}

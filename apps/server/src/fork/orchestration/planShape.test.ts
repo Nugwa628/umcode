@@ -11,10 +11,15 @@ import type {
 } from "./planStore.ts";
 import { PLAN_LIMITS } from "./planWire.ts";
 import {
+  MILESTONE_READ_ONLY,
   applyShapeOps,
+  checkGraphLimits,
   formatOpPrefix,
   normalizeShapeOp,
+  orderCarryOverAdds,
   toGateNodes,
+  type GraphLimitNode,
+  type NormalizedOp,
   type ShapeOpInput,
 } from "./planShape.ts";
 
@@ -91,6 +96,8 @@ const makeNode = (nodeId: string, overrides: Partial<PlanNodeRow> = {}): PlanNod
   updatedAt: NOW,
   startedAt: null,
   finishedAt: null,
+  reviewPending: false,
+  compactedInto: null,
   ...overrides,
 });
 
@@ -153,6 +160,7 @@ const makeSnap = (input: {
   readonly edges?: ReadonlyArray<PlanEdgeRow>;
   readonly findings?: ReadonlyArray<PlanFindingRow>;
   readonly decisions?: ReadonlyArray<PlanDecisionRow>;
+  readonly landedProducers?: ReadonlyMap<string, ReadonlyArray<string>>;
 }): PlanSnapshot => ({
   plan: makePlan(input.plan),
   nodes: input.nodes,
@@ -161,6 +169,9 @@ const makeSnap = (input: {
   decisions: input.decisions ?? [],
   stamps: [],
   endedNodeIds: new Set(),
+  compactedCount: 0,
+  landedInterfaces: [...(input.landedProducers?.keys() ?? [])],
+  landedProducers: input.landedProducers ?? new Map(),
 });
 
 const runBatch = (
@@ -171,6 +182,8 @@ const runBatch = (
     readonly amendAttemptIds?: ReadonlyMap<string, string>;
     readonly inFlight?: (attemptId: string) => boolean;
     readonly prefixErrors?: boolean;
+    readonly compactedAliases?: ReadonlyMap<string, string>;
+    readonly landedProducers?: ReadonlyMap<string, ReadonlyArray<string>>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -191,6 +204,12 @@ const runBatch = (
       amendAttemptIds: options.amendAttemptIds ?? new Map(),
       inFlight: options.inFlight ?? (() => false),
       ...(options.prefixErrors === undefined ? {} : { prefixErrors: options.prefixErrors }),
+      ...(options.compactedAliases === undefined
+        ? {}
+        : { compactedAliases: options.compactedAliases }),
+      ...(options.landedProducers === undefined
+        ? {}
+        : { landedProducers: options.landedProducers }),
     });
   });
 
@@ -378,6 +397,49 @@ describe("planShape applyShapeOps", () => {
       );
       expect(err._tag).toBe("PlanInvalid");
       expect(err.message).toBe('ops[0] add "p2": Dependency "p1" does not exist in this plan.');
+    }),
+  );
+
+  it.effect("rejects a new producer of an interface a compacted node produced", () =>
+    Effect.gen(function* () {
+      const snap = makeSnap({ nodes: [], landedProducers: new Map([["Api", ["p1"]]]) });
+      const err = yield* flipError(
+        runBatch(snap, [
+          { op: "add", node: { nodeId: "p2", title: "P2", kind: "lane", produces: ["Api"] } },
+        ]),
+      );
+      expect(err.message).toContain("interface_multiple_producers|Api|p1|p2");
+      const consumer = yield* runBatch(snap, [
+        { op: "add", node: { nodeId: "c1", title: "C1", kind: "lane", consumes: ["Api"] } },
+      ]);
+      expect(consumer.touched).toEqual(["c1"]);
+    }),
+  );
+
+  it.effect("checks proposed interfaces against landed producers the caller supplies", () =>
+    Effect.gen(function* () {
+      const snap = makeSnap({ nodes: [], landedProducers: new Map([["Other", ["old"]]]) });
+      const landedProducers = new Map([["Api", ["p1"]]]);
+      const err = yield* flipError(
+        runBatch(
+          snap,
+          [{ op: "add", node: { nodeId: "p2", title: "P2", kind: "lane", produces: ["Api"] } }],
+          { landedProducers },
+        ),
+      );
+      expect(err.message).toContain("interface_multiple_producers|Api|p1|p2");
+      const consumer = yield* runBatch(
+        snap,
+        [{ op: "add", node: { nodeId: "c1", title: "C1", kind: "lane", consumes: ["Api"] } }],
+        { landedProducers },
+      );
+      expect(consumer.touched).toEqual(["c1"]);
+      const orphan = yield* flipError(
+        runBatch(snap, [
+          { op: "add", node: { nodeId: "c1", title: "C1", kind: "lane", consumes: ["Api"] } },
+        ]),
+      );
+      expect(orphan.message).toContain("interface_no_producer|Api|c1");
     }),
   );
 
@@ -801,5 +863,476 @@ describe("planShape applyShapeOps", () => {
         );
         expect(unprefixedOk.writes[0]?.opPrefix).toBeUndefined();
       }),
+  );
+});
+
+describe("planShape checkGraphLimits", () => {
+  const overLimitNodes = (
+    status: GraphLimitNode["status"],
+    kind: GraphLimitNode["kind"] = "lane",
+  ): ReadonlyArray<GraphLimitNode> => [
+    ...Array.from({ length: 9 }, (_, i) => ({
+      kind,
+      status,
+      ownedFiles: Array.from({ length: 128 }, (_, j) => `src/f${i}/${j}.ts`),
+      produces: [],
+      consumes: [],
+    })),
+    ...Array.from({ length: 17 }, (_, i) => ({
+      kind,
+      status,
+      ownedFiles: [`*/w${i}.ts`],
+      produces: [],
+      consumes: [],
+    })),
+    ...Array.from({ length: 9 }, (_, i) => ({
+      kind,
+      status,
+      ownedFiles: [],
+      produces: Array.from({ length: 64 }, (_, j) => `Iface${i}x${j}`),
+      consumes: [],
+    })),
+  ];
+  const singleCap = (nodes: ReadonlyArray<GraphLimitNode>, from: number, to: number) =>
+    nodes.slice(from, to);
+
+  it.effect("ignores done and milestone nodes for owned-file, wildcard and interface caps", () =>
+    Effect.gen(function* () {
+      yield* checkGraphLimits(overLimitNodes("done"), 0);
+      yield* checkGraphLimits(overLimitNodes("done", "milestone"), 0);
+      yield* checkGraphLimits(overLimitNodes("pending", "milestone"), 0);
+      yield* checkGraphLimits(
+        [
+          ...overLimitNodes("done"),
+          { status: "pending", ownedFiles: ["src/live.ts"], produces: ["Live"], consumes: [] },
+        ],
+        0,
+      );
+    }),
+  );
+
+  it.effect(
+    "still enforces those caps on pending, running, blocked, failed and unstated nodes",
+    () =>
+      Effect.gen(function* () {
+        for (const status of ["pending", "running", "blocked", "failed", undefined] as const) {
+          const nodes = overLimitNodes(status);
+          const files = yield* flipError(checkGraphLimits(singleCap(nodes, 0, 9), 0));
+          expect(files.message).toBe(
+            `Plan cannot exceed ${PLAN_LIMITS.maxOwnedFilesPerPlan} owned file patterns total.`,
+          );
+          const wildcards = yield* flipError(checkGraphLimits(singleCap(nodes, 9, 26), 0));
+          expect(wildcards.message).toBe(
+            `Plan cannot exceed ${PLAN_LIMITS.maxLeadingWildcardPatterns} leading-wildcard patterns.`,
+          );
+          const ifaces = yield* flipError(checkGraphLimits(singleCap(nodes, 26, 35), 0));
+          expect(ifaces.message).toBe(
+            `Plan cannot exceed ${PLAN_LIMITS.maxInterfaceRefsPerPlan} interface references total.`,
+          );
+        }
+      }),
+  );
+
+  it.effect("keeps maxNodes and maxEdges on the whole live graph, done nodes included", () =>
+    Effect.gen(function* () {
+      const done = Array.from({ length: PLAN_LIMITS.maxNodes + 1 }, () => ({
+        status: "done" as const,
+        ownedFiles: [],
+        produces: [],
+        consumes: [],
+      }));
+      const tooMany = yield* flipError(checkGraphLimits(done, 0));
+      expect(tooMany.message).toBe(`Plan cannot exceed ${PLAN_LIMITS.maxNodes} nodes.`);
+      const tooManyEdges = yield* flipError(checkGraphLimits([], PLAN_LIMITS.maxEdges + 1));
+      expect(tooManyEdges.message).toBe(`Plan cannot exceed ${PLAN_LIMITS.maxEdges} edges.`);
+    }),
+  );
+});
+
+describe("planShape reviewDelta", () => {
+  const snap = makeSnap({
+    nodes: [
+      makeNode("base", { produces: ["BaseApi"], sortKey: 0 }),
+      makeNode("x", {
+        spec: "spec",
+        ownedFiles: ["src/x.ts"],
+        exclusiveResource: "gpu",
+        sortKey: 1,
+      }),
+      makeNode("y", { sortKey: 2 }),
+      makeNode("other", { sortKey: 3 }),
+      makeNode("fx", { status: "failed", spec: "old", sortKey: 4 }),
+      makeNode("bx", { status: "blocked", sortKey: 5 }),
+      makeNode("run", {
+        status: "running",
+        launchAttemptId: "la_run",
+        ownedFiles: ["src/run.ts"],
+        sortKey: 6,
+      }),
+      makeNode("hot", { kind: "hotfix", ownedFiles: ["src/hot.ts"], sortKey: 7 }),
+      makeNode("rev", { kind: "review", reviewSlot: "rev-a", sortKey: 8 }),
+      makeNode("dec", { kind: "decision", status: "done", sortKey: 9 }),
+      makeNode("pend", { reviewPending: true, sortKey: 10 }),
+    ],
+    edges: [
+      makeEdge("x", "base"),
+      makeEdge("y", "x"),
+      makeEdge("rev", "x"),
+      makeEdge("other", "dec"),
+    ],
+    decisions: [makeDecision("D1", "dec", "resolved")],
+  });
+  const pendingOf = (plan: { readonly draft: { readonly nodes: ReadonlyArray<PlanNodeRow> } }) =>
+    Object.fromEntries(plan.draft.nodes.map((n) => [n.nodeId, n.reviewPending]));
+
+  it.effect("marks only the edited node for every review-relevant change", () =>
+    Effect.gen(function* () {
+      const triggers: ReadonlyArray<
+        Omit<Extract<ShapeOpInput, { op: "update" }>, "op" | "nodeId">
+      > = [
+        { spec: "spec2" },
+        { spec: null },
+        { ownedFiles: ["src/x2.ts"] },
+        { ownedFiles: ["src/x.ts", "src/x3.ts"] },
+        { produces: ["XApi"] },
+        { consumes: ["BaseApi"] },
+        { allowEmpty: true },
+        { dependsOn: [] },
+        { dependsOn: ["other"] },
+        { exclusiveResource: "cpu" },
+        { exclusiveResource: null },
+        { title: "Renamed", spec: "spec2" },
+      ];
+      for (const patch of triggers) {
+        const result = yield* runBatch(snap, [{ op: "update", nodeId: "x", ...patch }]);
+        expect([...result.reviewDelta], JSON.stringify(patch)).toEqual(["x"]);
+        const pending = pendingOf(result);
+        expect(pending.x).toBe(true);
+        expect(pending.y).toBe(false);
+        expect(pending.rev).toBe(false);
+      }
+
+      const failed = yield* runBatch(snap, [{ op: "update", nodeId: "fx", spec: "new" }]);
+      expect([...failed.reviewDelta]).toEqual(["fx"]);
+      const blocked = yield* runBatch(snap, [
+        { op: "update", nodeId: "bx", ownedFiles: ["src/bx.ts"] },
+      ]);
+      expect([...blocked.reviewDelta]).toEqual(["bx"]);
+    }),
+  );
+
+  it.effect("leaves the delta empty for bookkeeping, conservative and exempt edits", () =>
+    Effect.gen(function* () {
+      const quiet: ReadonlyArray<ShapeOpInput> = [
+        { op: "update", nodeId: "x", title: "Renamed" },
+        { op: "update", nodeId: "x", notes: "progress" },
+        { op: "update", nodeId: "x", artifactPath: "out/x.md" },
+        { op: "update", nodeId: "x", sortKey: 42 },
+        { op: "update", nodeId: "x", spec: "spec" },
+        { op: "update", nodeId: "x", ownedFiles: ["src/x.ts"] },
+        { op: "update", nodeId: "x", dependsOn: ["base"] },
+        { op: "update", nodeId: "x", dependsOn: ["base", "other"] },
+        { op: "update", nodeId: "x", exclusiveResource: "gpu" },
+        { op: "update", nodeId: "other", exclusiveResource: "gpu2" },
+        { op: "remove", nodeId: "y" },
+        { op: "update", nodeId: "hot", ownedFiles: ["src/hot2.ts"], spec: "fix it" },
+        { op: "update", nodeId: "hot", exclusiveResource: "db" },
+        { op: "update", nodeId: "rev", spec: "look closer", reviewSlot: "rev-b" },
+        { op: "update", nodeId: "rev", dependsOn: ["base"] },
+        { op: "update", nodeId: "dec", notes: "context" },
+        {
+          op: "add",
+          node: { nodeId: "h2", title: "Hotfix", kind: "hotfix", ownedFiles: ["src/h2.ts"] },
+        },
+        { op: "add", node: { nodeId: "r2", title: "Review", kind: "review", dependsOn: ["x"] } },
+      ];
+      for (const op of quiet) {
+        const result = yield* runBatch(snap, [op]);
+        expect(result.reviewDelta.size, JSON.stringify(op)).toBe(0);
+        expect(pendingOf(result).x).toBe(false);
+      }
+
+      const amend = yield* runBatch(
+        snap,
+        [{ op: "update", nodeId: "run", ownedFiles: ["src/run.ts", "src/run2.ts"] }],
+        { amendAttemptIds: new Map([["run", "amend_1"]]) },
+      );
+      expect(amend.reviewDelta.size).toBe(0);
+      expect(pendingOf(amend).run).toBe(false);
+
+      const preserved = yield* runBatch(snap, [{ op: "update", nodeId: "pend", title: "Still" }]);
+      expect(preserved.reviewDelta.size).toBe(0);
+      expect(pendingOf(preserved).pend).toBe(true);
+    }),
+  );
+
+  it.effect("marks added non-exempt nodes and keeps them through a same-batch update", () =>
+    Effect.gen(function* () {
+      const result = yield* runBatch(snap, [
+        { op: "add", node: { nodeId: "n1", title: "N1", kind: "lane", dependsOn: ["x"] } },
+        { op: "add", node: { nodeId: "n2", title: "N2", kind: "seam" } },
+        { op: "update", nodeId: "n2", title: "N2 renamed" },
+        { op: "add", node: { nodeId: "h2", title: "H2", kind: "hotfix" } },
+        { op: "add", node: { nodeId: "r2", title: "R2", kind: "review", dependsOn: ["n1"] } },
+      ]);
+      expect([...result.reviewDelta].toSorted()).toEqual(["n1", "n2"]);
+      const pending = pendingOf(result);
+      expect(pending).toMatchObject({ n1: true, n2: true, h2: false, r2: false });
+      const inserted = Object.fromEntries(
+        result.writes.flatMap((w) =>
+          w.kind === "insertNode" ? [[w.input.nodeId, w.input.reviewPending]] : [],
+        ),
+      );
+      expect(inserted).toEqual({ n1: true, n2: true, h2: false, r2: false });
+
+      const addRemove = yield* flipError(
+        runBatch(snap, [
+          { op: "add", node: { nodeId: "n3", title: "N3", kind: "lane" } },
+          { op: "remove", nodeId: "n3" },
+        ]),
+      );
+      expect(addRemove.message).toContain(
+        'Cannot remove node "n3" added earlier in the same batch.',
+      );
+    }),
+  );
+});
+
+describe("planShape compaction aliases and milestones", () => {
+  const snap = makeSnap({
+    nodes: [
+      makeNode("ms", { kind: "milestone", status: "done", sortKey: 0 }),
+      makeNode("a", { sortKey: 1 }),
+      makeNode("c", { sortKey: 2 }),
+    ],
+    edges: [makeEdge("c", "ms")],
+  });
+  const compactedAliases = new Map([
+    ["old1", "ms"],
+    ["old2", "ms"],
+  ]);
+
+  it.effect("rewrites compacted dependsOn to the milestone and dedupes", () =>
+    Effect.gen(function* () {
+      const added = yield* runBatch(
+        snap,
+        [
+          {
+            op: "add",
+            node: { nodeId: "n", title: "N", kind: "lane", dependsOn: ["old2", "a", "old1"] },
+          },
+        ],
+        { compactedAliases },
+      );
+      const insert = added.writes[0];
+      expect(insert?.kind === "insertNode" ? insert.deps : undefined).toEqual(["a", "ms"]);
+      expect(added.draft.edges.filter((e) => e.nodeId === "n").map((e) => e.dependsOn)).toEqual([
+        "a",
+        "ms",
+      ]);
+
+      const updated = yield* runBatch(
+        snap,
+        [{ op: "update", nodeId: "a", dependsOn: ["old1", "ms"] }],
+        { compactedAliases },
+      );
+      const patch = updated.writes[0];
+      expect(patch?.kind === "patchNode" ? patch.deps : undefined).toEqual(["ms"]);
+      expect(updated.reviewDelta.size).toBe(0);
+
+      const sameDeps = yield* runBatch(snap, [{ op: "update", nodeId: "c", dependsOn: ["old2"] }], {
+        compactedAliases,
+      });
+      expect(sameDeps.reviewDelta.size).toBe(0);
+      expect(sameDeps.structural).toBe(false);
+
+      const widened = yield* runBatch(
+        snap,
+        [{ op: "update", nodeId: "c", dependsOn: ["old1", "a"] }],
+        { compactedAliases },
+      );
+      expect(widened.reviewDelta.size).toBe(0);
+
+      const lost = yield* runBatch(snap, [{ op: "update", nodeId: "c", dependsOn: ["a"] }], {
+        compactedAliases,
+      });
+      expect([...lost.reviewDelta]).toEqual(["c"]);
+    }),
+  );
+
+  it.effect("refuses to add, update or remove a compacted node id", () =>
+    Effect.gen(function* () {
+      const add = yield* flipError(
+        runBatch(snap, [{ op: "add", node: { nodeId: "old1", title: "Again", kind: "lane" } }], {
+          compactedAliases,
+        }),
+      );
+      expect(add.message).toBe('ops[0] add "old1": Node "old1" exists (compacted into "ms").');
+      const update = yield* flipError(
+        runBatch(snap, [{ op: "update", nodeId: "old2", notes: "x" }], { compactedAliases }),
+      );
+      expect(update.message).toContain('Node "old2" exists (compacted into "ms").');
+      const remove = yield* flipError(
+        runBatch(snap, [{ op: "remove", nodeId: "old2" }], { compactedAliases }),
+      );
+      expect(remove.message).toContain('Node "old2" exists (compacted into "ms").');
+    }),
+  );
+
+  it.effect("keeps milestones read-only and uncreatable, but dependable", () =>
+    Effect.gen(function* () {
+      const normalizeAdd = yield* flipError(
+        normalizeShapeOp({ op: "add", node: { nodeId: "m2", title: "M2", kind: "milestone" } }, 0),
+      );
+      expect(normalizeAdd.message).toBe(
+        'ops[0] add "m2": Milestone nodes are created only by plan_compact.',
+      );
+      const rawMilestoneAdd = {
+        op: "add",
+        node: {
+          nodeId: "m2",
+          title: "M2",
+          kind: "milestone",
+          dependsOn: [],
+          ownedFiles: [],
+          produces: [],
+          consumes: [],
+          allowEmpty: false,
+          artifactPath: null,
+          notes: null,
+          spec: null,
+          sortKey: undefined,
+          reviewSlot: null,
+          exclusiveResource: null,
+        },
+      } as unknown as NormalizedOp;
+      const applyAdd = yield* flipError(
+        applyShapeOps({
+          snap,
+          ops: [rawMilestoneAdd],
+          stampCounts: new Map(),
+          amendAttemptIds: new Map(),
+          inFlight: () => false,
+        }),
+      );
+      expect(applyAdd.message).toContain("Milestone nodes are created only by plan_compact.");
+
+      for (const op of [
+        { op: "update", nodeId: "ms", title: "Renamed" },
+        { op: "update", nodeId: "ms", notes: "note" },
+        { op: "remove", nodeId: "ms" },
+      ] as const) {
+        const err = yield* flipError(runBatch(snap, [op]));
+        expect(err._tag).toBe("PlanInvalid");
+        expect(err.message).toContain(MILESTONE_READ_ONLY);
+      }
+
+      const dependent = yield* runBatch(snap, [
+        { op: "add", node: { nodeId: "n", title: "N", kind: "lane", dependsOn: ["ms"] } },
+        { op: "update", nodeId: "a", dependsOn: ["ms"] },
+      ]);
+      expect(
+        dependent.draft.edges.filter((e) => e.dependsOn === "ms").map((e) => e.nodeId),
+      ).toEqual(["c", "n", "a"]);
+    }),
+  );
+});
+
+describe("planShape hotfix nodes", () => {
+  it.effect("own files like lanes, collide like lanes, and never need review", () =>
+    Effect.gen(function* () {
+      const snap = makeSnap({
+        nodes: [
+          makeNode("lane", { ownedFiles: ["src/a.ts"], sortKey: 0 }),
+          makeNode("hot", { kind: "hotfix", ownedFiles: ["src/h.ts"], sortKey: 1 }),
+        ],
+      });
+      const added = yield* runBatch(snap, [
+        {
+          op: "add",
+          node: {
+            nodeId: "fix",
+            title: "Fix",
+            kind: "hotfix",
+            ownedFiles: ["src/fix/"],
+            produces: ["FixApi"],
+            allowEmpty: true,
+            exclusiveResource: "db",
+          },
+        },
+      ]);
+      const insert = added.writes[0];
+      expect(insert?.kind === "insertNode" ? insert.input : undefined).toMatchObject({
+        kind: "hotfix",
+        ownedFiles: ["src/fix/**"],
+        produces: ["FixApi"],
+        allowEmpty: true,
+        exclusiveResource: "db",
+        reviewPending: false,
+      });
+      expect(added.reviewDelta.size).toBe(0);
+      expect(added.structural).toBe(true);
+
+      const updated = yield* runBatch(snap, [
+        { op: "update", nodeId: "hot", ownedFiles: ["src/h.ts", "src/h2.ts"], spec: "patch" },
+      ]);
+      expect(updated.reviewDelta.size).toBe(0);
+      expect(updated.structural).toBe(true);
+
+      const collision = yield* flipError(
+        runBatch(snap, [{ op: "update", nodeId: "hot", ownedFiles: ["src/a.ts"] }]),
+      );
+      expect(collision.message).toContain("file_collision|hot|lane");
+
+      const ordered = yield* runBatch(snap, [
+        { op: "update", nodeId: "hot", ownedFiles: ["src/a.ts"], dependsOn: ["lane"] },
+      ]);
+      expect(ordered.reviewDelta.size).toBe(0);
+    }),
+  );
+});
+
+describe("planShape orderCarryOverAdds", () => {
+  const add = (nodeId: string, dependsOn: ReadonlyArray<string> = []) => ({ nodeId, dependsOn });
+  const ids = (nodes: ReadonlyArray<{ readonly nodeId: string }>) => nodes.map((n) => n.nodeId);
+
+  it.effect("puts new prerequisites before their dependents", () =>
+    Effect.gen(function* () {
+      expect(ids(yield* orderCarryOverAdds([add("b", ["a"]), add("a")]))).toEqual(["a", "b"]);
+    }),
+  );
+
+  it.effect("orders a diamond deterministically by input order", () =>
+    Effect.gen(function* () {
+      const diamond = [add("d", ["b", "c"]), add("c", ["a"]), add("b", ["a"]), add("a")];
+      expect(ids(yield* orderCarryOverAdds(diamond))).toEqual(["a", "c", "b", "d"]);
+      expect(ids(yield* orderCarryOverAdds([...diamond].toReversed()))).toEqual([
+        "a",
+        "b",
+        "c",
+        "d",
+      ]);
+    }),
+  );
+
+  it.effect("ignores dependencies on existing and compacted nodes", () =>
+    Effect.gen(function* () {
+      const aliases = new Map([["old", "m1"]]);
+      const ordered = yield* orderCarryOverAdds(
+        [add("y", ["x", "old"]), add("x", ["live", "m1"]), add("z", ["old"])],
+        aliases,
+      );
+      expect(ids(ordered)).toEqual(["x", "y", "z"]);
+    }),
+  );
+
+  it.effect("rejects a cycle among new nodes and names only its members", () =>
+    Effect.gen(function* () {
+      const error = yield* flipError(
+        orderCarryOverAdds([add("c", ["b"]), add("a", ["b"]), add("b", ["a"])]),
+      );
+      expect(error._tag).toBe("PlanInvalid");
+      expect(error.message).toBe("Cycle detected among new nodes: a, b.");
+    }),
   );
 });

@@ -77,7 +77,9 @@ it("adds the plan-review bullet to the root note and the reviewer bullet only to
   expect(root).toContain(
     '- Plans: before launching work, get the plan approved: t3_orch_delegate a "spec-reviewer"',
   );
-  expect(root).toContain("Structural edits need re-review.");
+  expect(root).toContain(
+    "Added or changed work nodes need re-review; approved nodes and hotfix nodes stay launchable.",
+  );
   const base = { depth: 1, maxDepth: 3, rootLink: "[root](https://example.test/t/1)" };
   const reviewer = memberNote({ ...base, roleSlug: "spec-reviewer" });
   expect(reviewer).toContain("\n- Plan review: when the coordinator sends your assignment");

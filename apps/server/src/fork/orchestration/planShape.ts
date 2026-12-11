@@ -13,15 +13,16 @@ import {
   type GateNodeInput,
   type GateValidationResult,
 } from "./planGate.ts";
-import type {
-  PlanDecisionRow,
-  PlanEdgeRow,
-  PlanFindingRow,
-  PlanNodePatchInput,
-  PlanNodeRow,
-  PlanRow,
-  PlanSnapshot,
-  ShapeWrite,
+import {
+  REVIEW_EXEMPT_KINDS,
+  type PlanDecisionRow,
+  type PlanEdgeRow,
+  type PlanFindingRow,
+  type PlanNodePatchInput,
+  type PlanNodeRow,
+  type PlanRow,
+  type PlanSnapshot,
+  type ShapeWrite,
 } from "./planStore.ts";
 import {
   PLAN_INTERFACE_PATTERN,
@@ -29,6 +30,7 @@ import {
   PlanExclusiveResource,
   PlanReviewSlot,
   type PlanNodeKind,
+  type PlanNodeStatus,
 } from "./planWire.ts";
 
 export class PlanNotFound extends Schema.TaggedError<PlanNotFound>()("PlanNotFound", {
@@ -45,6 +47,8 @@ export class PlanForbidden extends Schema.TaggedError<PlanForbidden>()("PlanForb
 
 export const DECISION_ONLY_OWNER =
   "Decision nodes are resolved or reopened by the owner in the Ops dock.";
+export const MILESTONE_READ_ONLY = "Compacted milestone node cannot be edited or removed.";
+const MILESTONE_ADD_FORBIDDEN = "Milestone nodes are created only by plan_compact.";
 
 const OWNED_JSON_MAX_CHARS = 24_000;
 const isReviewSlot = Schema.is(PlanReviewSlot);
@@ -103,7 +107,7 @@ const canonicalizeNodePatterns = (
   raw: ReadonlyArray<string> | undefined,
 ): Effect.Effect<ReadonlyArray<string>, PlanInvalid> => {
   if (raw === undefined || raw.length === 0) return Effect.succeed([]);
-  if (kind === "review" || kind === "decision") {
+  if (kind === "review" || kind === "decision" || kind === "milestone") {
     return failInvalid(`Nodes of kind "${kind}" cannot own files.`);
   }
   if (raw.length > PLAN_LIMITS.maxOwnedFilesPerNode) {
@@ -132,12 +136,16 @@ const normalizeNodeSpec = (
   return Effect.succeed(trimmed);
 };
 
+export interface GraphLimitNode {
+  readonly kind?: PlanNodeKind | undefined;
+  readonly status?: PlanNodeStatus | undefined;
+  readonly ownedFiles: ReadonlyArray<string>;
+  readonly produces: ReadonlyArray<string>;
+  readonly consumes: ReadonlyArray<string>;
+}
+
 export const checkGraphLimits = (
-  nodes: ReadonlyArray<{
-    readonly ownedFiles: ReadonlyArray<string>;
-    readonly produces: ReadonlyArray<string>;
-    readonly consumes: ReadonlyArray<string>;
-  }>,
+  nodes: ReadonlyArray<GraphLimitNode>,
   edgeCount: number,
 ): Effect.Effect<void, PlanInvalid> => {
   if (nodes.length > PLAN_LIMITS.maxNodes) {
@@ -150,6 +158,8 @@ export const checkGraphLimits = (
   let leadingWildcards = 0;
   let totalInterfaces = 0;
   for (const node of nodes) {
+    // Landed work cannot collide or re-produce, so only nodes that can still run count toward content caps.
+    if (node.status === "done" || node.kind === "milestone") continue;
     totalPatterns += node.ownedFiles.length;
     totalInterfaces += node.produces.length + node.consumes.length;
     for (const raw of node.ownedFiles) {
@@ -245,7 +255,7 @@ export interface NormalizeShapeOpOptions {
 export interface NormalizedNode {
   readonly nodeId: string;
   readonly title: string;
-  readonly kind: Exclude<PlanNodeKind, "decision">;
+  readonly kind: Exclude<PlanNodeKind, "decision" | "milestone">;
   readonly dependsOn: ReadonlyArray<string>;
   readonly ownedFiles: ReadonlyArray<string>;
   readonly produces: ReadonlyArray<string>;
@@ -306,6 +316,7 @@ export interface ShapePlan {
   readonly touched: ReadonlyArray<string>;
   readonly removed: ReadonlyArray<string>;
   readonly draft: ShapeDraft;
+  readonly reviewDelta: ReadonlySet<string>;
 }
 
 export interface ApplyShapeOpsInput {
@@ -315,6 +326,8 @@ export interface ApplyShapeOpsInput {
   readonly amendAttemptIds: ReadonlyMap<string, string>;
   readonly inFlight: (attemptId: string) => boolean;
   readonly prefixErrors?: boolean | undefined;
+  readonly compactedAliases?: ReadonlyMap<string, string> | undefined;
+  readonly landedProducers?: ReadonlyMap<string, ReadonlyArray<string>> | undefined;
 }
 
 export const formatOpPrefix = (
@@ -362,6 +375,73 @@ const stringArrayEqual = (a: ReadonlyArray<string>, b: ReadonlyArray<string>): b
   return true;
 };
 
+const resolveCompactedDeps = (
+  deps: ReadonlyArray<string>,
+  aliases: ReadonlyMap<string, string>,
+): ReadonlyArray<string> =>
+  aliases.size === 0
+    ? deps
+    : [...new Set(deps.map((dep) => aliases.get(dep) ?? dep))].toSorted(compareUtf8);
+
+export interface CarryOverAddNode {
+  readonly nodeId: string;
+  readonly dependsOn: ReadonlyArray<string>;
+}
+
+export const orderCarryOverAdds = <T extends CarryOverAddNode>(
+  adds: ReadonlyArray<T>,
+  compactedAliases: ReadonlyMap<string, string> = new Map(),
+): Effect.Effect<ReadonlyArray<T>, PlanInvalid> => {
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < adds.length; i++) {
+    const nodeId = adds[i]!.nodeId;
+    if (indexById.has(nodeId)) return failInvalid(`Duplicate nodeId "${nodeId}" among new nodes.`);
+    indexById.set(nodeId, i);
+  }
+  const dependents: Array<Array<number>> = adds.map(() => []);
+  const prereqs: Array<Array<number>> = adds.map(() => []);
+  for (let i = 0; i < adds.length; i++) {
+    for (const dep of resolveCompactedDeps(adds[i]!.dependsOn, compactedAliases)) {
+      const depIdx = indexById.get(dep);
+      if (depIdx === undefined || depIdx === i) continue;
+      dependents[depIdx]!.push(i);
+      prereqs[i]!.push(depIdx);
+    }
+  }
+  const inDegree = prereqs.map((list) => list.length);
+  const ready: Array<number> = [];
+  for (let i = 0; i < adds.length; i++) if (inDegree[i] === 0) ready.push(i);
+  const ordered: Array<T> = [];
+  while (ready.length > 0) {
+    const idx = ready.shift()!;
+    ordered.push(adds[idx]!);
+    for (const next of dependents[idx]!) {
+      inDegree[next]!--;
+      if (inDegree[next] !== 0) continue;
+      let at = ready.length;
+      while (at > 0 && ready[at - 1]! > next) at--;
+      ready.splice(at, 0, next);
+    }
+  }
+  if (ordered.length === adds.length) return Effect.succeed(ordered);
+  // Peel off nodes merely downstream of a cycle so the message names only cycle members.
+  const remaining = new Set(inDegree.flatMap((deg, i) => (deg > 0 ? [i] : [])));
+  let peeled = true;
+  while (peeled) {
+    peeled = false;
+    for (const idx of remaining) {
+      if (dependents[idx]!.some((d) => remaining.has(d))) continue;
+      remaining.delete(idx);
+      peeled = true;
+    }
+  }
+  const cycleIds = [...remaining].map((idx) => adds[idx]!.nodeId).toSorted(compareUtf8);
+  return failInvalid(`Cycle detected among new nodes: ${cycleIds.join(", ")}.`);
+};
+
+const compactedNodeMessage = (nodeId: string, milestoneId: string): string =>
+  `Node "${nodeId}" exists (compacted into "${milestoneId}").`;
+
 const nextSortKey = (nodes: ReadonlyArray<PlanNodeRow>): number =>
   nodes.reduce((max, n) => (n.sortKey > max ? n.sortKey : max), -1) + 1;
 
@@ -376,6 +456,20 @@ const isNodeStructuralDiff = (current: PlanNodeRow, next: PlanNodeRow): boolean 
   !stringArrayEqual(current.consumes, next.consumes) ||
   current.allowEmpty !== next.allowEmpty ||
   current.sortKey !== next.sortKey;
+
+// Only edits that can widen or change what a node does need re-review; added deps or a new exclusive hold only delay it.
+const isReviewRelevantDiff = (
+  current: PlanNodeRow,
+  next: PlanNodeRow,
+  depsLost: boolean,
+): boolean =>
+  depsLost ||
+  current.spec !== next.spec ||
+  !stringArrayEqual(current.ownedFiles, next.ownedFiles) ||
+  !stringArrayEqual(current.produces, next.produces) ||
+  !stringArrayEqual(current.consumes, next.consumes) ||
+  current.allowEmpty !== next.allowEmpty ||
+  (current.exclusiveResource !== null && current.exclusiveResource !== next.exclusiveResource);
 
 const normalizeShapeOpImpl = Effect.fn("PlanShape.normalizeShapeOp")(function* (
   op: ShapeOpInput,
@@ -398,6 +492,9 @@ const normalizeShapeOpImpl = Effect.fn("PlanShape.normalizeShapeOp")(function* (
         );
       }
       return yield* wrap(failInvalid("Use decision_add to create decision nodes."));
+    }
+    if (node.kind === "milestone") {
+      return yield* wrap(failInvalid(MILESTONE_ADD_FORBIDDEN));
     }
     if (node.reviewSlot !== undefined) {
       if (node.kind !== "review") {
@@ -553,6 +650,8 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
   const touchedOrder: Array<string> = [];
   const removedOrder: Array<string> = [];
   const amendedRunningNodeIds = new Set<string>();
+  const compactedAliases = input.compactedAliases ?? new Map<string, string>();
+  const reviewDelta = new Set<string>();
 
   for (let index = 0; index < ops.length; index++) {
     const op = ops[index]!;
@@ -560,7 +659,14 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
     const wrapOp = withShapePrefix(opPrefix);
 
     if (op.op === "add") {
-      const { node } = op;
+      const node = {
+        ...op.node,
+        dependsOn: resolveCompactedDeps(op.node.dependsOn, compactedAliases),
+      };
+      const compactedInto = compactedAliases.get(node.nodeId);
+      if (compactedInto !== undefined) {
+        return yield* wrapOp(failInvalid(compactedNodeMessage(node.nodeId, compactedInto)));
+      }
       if (nodes.some((n) => n.nodeId === node.nodeId)) {
         return yield* wrapOp(failInvalid(`Node "${node.nodeId}" already exists in this plan.`));
       }
@@ -571,6 +677,9 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
           );
         }
         return yield* wrapOp(failInvalid("Use decision_add to create decision nodes."));
+      }
+      if ((node.kind as PlanNodeKind) === "milestone") {
+        return yield* wrapOp(failInvalid(MILESTONE_ADD_FORBIDDEN));
       }
       if (node.reviewSlot !== null && node.kind !== "review") {
         return yield* wrapOp(
@@ -590,6 +699,8 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
         }
       }
       const resolvedSortKey = node.sortKey ?? nextSortKey(nodes);
+      const reviewPending = !REVIEW_EXEMPT_KINDS.has(node.kind);
+      if (reviewPending) reviewDelta.add(node.nodeId);
       const draftRow: PlanNodeRow = {
         planId: plan.planId,
         nodeId: node.nodeId,
@@ -631,6 +742,8 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
         updatedAt: plan.updatedAt,
         startedAt: null,
         finishedAt: null,
+        reviewPending,
+        compactedInto: null,
       };
       nodes.push(draftRow);
       for (const dep of node.dependsOn) {
@@ -658,6 +771,7 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
           ...(node.sortKey === undefined ? {} : { sortKey: node.sortKey }),
           reviewSlot: node.reviewSlot,
           exclusiveResource: node.exclusiveResource,
+          reviewPending,
         },
         deps: node.dependsOn,
         opIndex: index,
@@ -676,10 +790,24 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
       }
       const nodeIndex = nodes.findIndex((n) => n.nodeId === op.nodeId);
       if (nodeIndex === -1) {
-        return yield* wrapOp(failNotFound(`Node "${op.nodeId}" not found.`));
+        const compactedInto = compactedAliases.get(op.nodeId);
+        return yield* wrapOp(
+          compactedInto === undefined
+            ? failNotFound(`Node "${op.nodeId}" not found.`)
+            : failInvalid(compactedNodeMessage(op.nodeId, compactedInto)),
+        );
       }
       const node = nodes[nodeIndex]!;
-      const { patch } = op;
+      if (node.kind === "milestone") {
+        return yield* wrapOp(failInvalid(MILESTONE_READ_ONLY));
+      }
+      const patch: NormalizedPatch =
+        op.patch.dependsOn === undefined
+          ? op.patch
+          : {
+              ...op.patch,
+              dependsOn: resolveCompactedDeps(op.patch.dependsOn, compactedAliases),
+            };
 
       if (node.kind === "decision") {
         if (patch.dependsOn !== undefined) {
@@ -809,6 +937,7 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
       }
 
       let depsChanged = false;
+      let depsLost = false;
       if (patch.dependsOn !== undefined) {
         const existingIds = new Set(nodes.map((n) => n.nodeId));
         for (const dep of patch.dependsOn) {
@@ -819,12 +948,14 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
             return yield* wrapOp(failInvalid(`Dependency "${dep}" does not exist in this plan.`));
           }
         }
-        const currentDeps = [
-          ...new Set(edges.filter((e) => e.nodeId === node.nodeId).map((e) => e.dependsOn)),
-        ].toSorted(compareUtf8);
+        const currentDeps = resolveCompactedDeps(
+          [...new Set(edges.filter((e) => e.nodeId === node.nodeId).map((e) => e.dependsOn))],
+          compactedAliases,
+        ).toSorted(compareUtf8);
         const nextDepSet = new Set(patch.dependsOn);
         for (const removedDep of currentDeps) {
           if (nextDepSet.has(removedDep)) continue;
+          depsLost = true;
           const depNode = nodes.find((n) => n.nodeId === removedDep);
           if (depNode?.kind === "decision") {
             const dec = decisions.find((d) => d.nodeId === removedDep);
@@ -856,6 +987,16 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
         sortKey: patch.sortKey ?? node.sortKey,
         revision: node.revision + 1,
       };
+      if (
+        !REVIEW_EXEMPT_KINDS.has(node.kind) &&
+        !amendingRunningOwned &&
+        isReviewRelevantDiff(node, nextNode, depsLost)
+      ) {
+        reviewDelta.add(node.nodeId);
+        nodes[nodeIndex] = { ...nextNode, reviewPending: true };
+      } else {
+        nodes[nodeIndex] = nextNode;
+      }
       if (isNodeStructuralDiff(node, nextNode) || depsChanged) {
         structural = true;
       }
@@ -867,7 +1008,6 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
       ) {
         graphTopologyTouched = true;
       }
-      nodes[nodeIndex] = nextNode;
       if (patch.dependsOn !== undefined) {
         edges = [
           ...edges.filter((e) => e.nodeId !== node.nodeId),
@@ -918,10 +1058,18 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
     }
     const node = nodes.find((n) => n.nodeId === op.nodeId);
     if (node === undefined) {
-      return yield* wrapOp(failNotFound(`Node "${op.nodeId}" not found.`));
+      const compactedInto = compactedAliases.get(op.nodeId);
+      return yield* wrapOp(
+        compactedInto === undefined
+          ? failNotFound(`Node "${op.nodeId}" not found.`)
+          : failInvalid(compactedNodeMessage(op.nodeId, compactedInto)),
+      );
     }
     if (node.kind === "decision") {
       return yield* wrapOp(failForbidden(DECISION_ONLY_OWNER));
+    }
+    if (node.kind === "milestone") {
+      return yield* wrapOp(failInvalid(MILESTONE_READ_ONLY));
     }
     if (node.status === "running" || node.status === "done") {
       return yield* wrapOp(failInvalid(`Cannot remove ${node.status} node "${node.nodeId}".`));
@@ -964,6 +1112,7 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
     }
     nodes = nodes.filter((n) => n.nodeId !== node.nodeId);
     edges = edges.filter((e) => e.nodeId !== node.nodeId && e.dependsOn !== node.nodeId);
+    reviewDelta.delete(node.nodeId);
     structural = true;
     graphTopologyTouched = true;
     const touchedIdx = touchedOrder.indexOf(node.nodeId);
@@ -983,13 +1132,19 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
       toGateNodes(snap.nodes),
       toGateEdges(snap.edges),
       toGateFindings(snap.findings),
-      { ambientFiles: snap.plan.ambientFiles },
+      { ambientFiles: snap.plan.ambientFiles, landedProducers: snap.landedProducers },
     );
     const afterGate = validatePlanGate1(
       toGateNodes(nodes),
       toGateEdges(edges),
       toGateFindings(findings),
-      { ambientFiles: plan.ambientFiles },
+      {
+        ambientFiles: plan.ambientFiles,
+        landedProducers:
+          input.landedProducers === undefined
+            ? snap.landedProducers
+            : new Map([...snap.landedProducers, ...input.landedProducers]),
+      },
     );
     // Run before enforceGateWrite so running-lane file overlap keeps its specific message.
     for (const amendedId of amendedRunningNodeIds) {
@@ -1025,5 +1180,6 @@ export const applyShapeOps = Effect.fn("PlanShape.applyShapeOps")(function* (
     touched: touchedOrder,
     removed: removedOrder,
     draft: { plan, nodes, edges, findings, decisions },
+    reviewDelta,
   };
 });

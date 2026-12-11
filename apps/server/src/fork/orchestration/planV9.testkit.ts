@@ -125,7 +125,17 @@ const V16_TN8_TRIGGER =
     statement.startsWith("CREATE TRIGGER fork_orch_plan_nodes_tn8 "),
   ) ?? "missing fork_orch_plan_nodes_tn8";
 
+const V24_TO_V23_STATEMENTS: ReadonlyArray<string> = [
+  "DROP TABLE IF EXISTS fork_orch_plan_landed_interfaces",
+  "DROP INDEX IF EXISTS fork_orch_plan_findings_active",
+  "DROP INDEX IF EXISTS fork_orch_plan_findings_closed_node",
+  "DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn21",
+  "ALTER TABLE fork_orch_plans DROP COLUMN compacted_count",
+  "PRAGMA user_version = 23",
+];
+
 const V23_TO_V22_STATEMENTS: ReadonlyArray<string> = [
+  ...V24_TO_V23_STATEMENTS,
   "DROP INDEX fork_orch_reservations_live_resource",
   "ALTER TABLE fork_orch_reservations DROP COLUMN exclusive_resource",
   `UPDATE fork_orch_role_guidelines SET text = ${sqlText(GUIDELINES_V18["fanout-orchestrator"])}, revision = revision - 1

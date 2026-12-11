@@ -70,6 +70,8 @@ export function planNodeTone(
   ready = false,
 ): PlanNodeTone {
   if (kind === "decision" && status === "pending") return TONE_QUESTION;
+  if (kind === "milestone") return TONE_SUCCESS;
+  if (kind === "hotfix" && (status === "pending" || status === "running")) return TONE_WARNING;
   switch (status) {
     case "done":
       return TONE_SUCCESS;
@@ -84,7 +86,25 @@ export function planNodeTone(
   }
 }
 
-/** Pending, non-decision nodes whose direct and decision-transitive prerequisites are done, whose review slot and exclusive resource are free and that have launches left. */
+const REVIEW_EXEMPT_KINDS: ReadonlySet<PlanNodeKind> = new Set([
+  "review",
+  "decision",
+  "hotfix",
+  "milestone",
+]);
+
+/** True when the node still awaits a delta review before it may launch. */
+const isPlanNodeAwaitingReview = (node: PlanNodeView): boolean =>
+  node.reviewPending === true && !REVIEW_EXEMPT_KINDS.has(node.kind);
+
+/** True when some unfinished work node is covered by the current approval. */
+export const hasApprovedActivePlanWork = (plan: PlanView): boolean =>
+  plan.nodes.some(
+    (node) =>
+      node.status !== "done" && !REVIEW_EXEMPT_KINDS.has(node.kind) && node.reviewPending !== true,
+  );
+
+/** Pending, non-decision nodes that are not awaiting delta review, whose direct and decision-transitive prerequisites are done, whose review slot and exclusive resource are free and that have launches left. */
 export function readyPlanNodeIds(plan: PlanView): ReadonlySet<PlanNodeId> {
   const nodeById = new Map<PlanNodeId, PlanNodeView>();
   const depsById = new Map<PlanNodeId, Array<PlanNodeId>>();
@@ -116,6 +136,7 @@ export function readyPlanNodeIds(plan: PlanView): ReadonlySet<PlanNodeId> {
   const ready = new Set<PlanNodeId>();
   for (const node of plan.nodes) {
     if (node.status !== "pending" || node.kind === "decision") continue;
+    if (isPlanNodeAwaitingReview(node)) continue;
     if (hasIncompletePrereq(node.nodeId)) continue;
     if (node.launchCount >= PLAN_LIMITS.maxLaunchesPerNode) continue;
     if (findExclusiveHolder(plan.nodes, node) !== null) continue;
@@ -147,7 +168,7 @@ export function planStatusLabel(node: PlanNodeView, ready: boolean): string {
 }
 
 export interface PlanCardChip {
-  readonly key: "findings" | "slot" | "resource" | "files";
+  readonly key: "findings" | "compacted" | "review" | "slot" | "resource" | "files";
   readonly text: string;
   readonly width: number;
 }
@@ -169,6 +190,12 @@ export function planCardChips(
 ): ReadonlyArray<PlanCardChip> {
   const candidates: Array<Omit<PlanCardChip, "width">> = [];
   if (openFindings > 0) candidates.push({ key: "findings", text: `${openFindings} open` });
+  if (node.kind === "milestone" && node.compactedCount !== undefined) {
+    candidates.push({ key: "compacted", text: `✓ ${node.compactedCount}` });
+  }
+  if (node.reviewPending === true && node.status !== "done") {
+    candidates.push({ key: "review", text: "review" });
+  }
   if (node.reviewSlot !== undefined && node.reviewSlot !== null) {
     const slot = node.reviewSlot.length > 10 ? `${node.reviewSlot.slice(0, 9)}…` : node.reviewSlot;
     candidates.push({ key: "slot", text: `slot ${slot}` });
@@ -192,6 +219,20 @@ export function planCardChips(
     chips.push({ ...candidate, width });
   }
   return chips;
+}
+
+/** Drops done nodes (keeping milestone anchors) and their edges; counts, review and findings stay whole-plan. */
+export function hideDonePlanView(plan: PlanView): PlanView {
+  const hidden = new Set<PlanNodeId>();
+  for (const node of plan.nodes) {
+    if (node.status === "done" && node.kind !== "milestone") hidden.add(node.nodeId);
+  }
+  if (hidden.size === 0) return plan;
+  return {
+    ...plan,
+    nodes: plan.nodes.filter((node) => !hidden.has(node.nodeId)),
+    edges: plan.edges.filter((edge) => !hidden.has(edge.nodeId) && !hidden.has(edge.dependsOn)),
+  };
 }
 
 const RANK_GAP = 56;

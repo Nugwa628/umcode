@@ -292,6 +292,54 @@ describe("renderPlanBrief", () => {
   });
 });
 
+describe("renderPlanBrief hotfix and compacted producers", () => {
+  const brief = (overrides: Partial<PlanBriefInput> & { readonly kind?: "hotfix" | "lane" }) =>
+    renderPlanBrief({
+      planId: "plan_alpha",
+      planTitle: "Plan",
+      nodeId: "target",
+      nodes: [
+        makeNode("target", {
+          kind: overrides.kind ?? "lane",
+          ownedFiles: ["src/t.ts"],
+          consumes: ["Wire"],
+        }),
+      ],
+      edges: [],
+      findings: [],
+      policy: { rules: [], builtins: [] },
+      ...(overrides.compactedProducers === undefined
+        ? {}
+        : { compactedProducers: overrides.compactedProducers }),
+    });
+
+  it("adds the hotfix guidance line only for hotfix nodes", () => {
+    const line =
+      "Hotfix: an urgent fix outside the reviewed plan; keep the change minimal and inside owned_files.";
+    expect(brief({ kind: "hotfix" })).toContain(line);
+    expect(brief({ kind: "lane" })).not.toContain("Hotfix:");
+  });
+
+  it("lists landed compacted producers for consumed interfaces without live producers", () => {
+    const rendered = brief({
+      compactedProducers: [
+        {
+          nodeId: "old-seam",
+          title: "Old seam",
+          produces: ["Wire", "Other"],
+          notes: "Landed in abc123.",
+        },
+        { nodeId: "old-b", title: "Old B", produces: ["Wire"], notes: null },
+      ],
+    });
+    expect(rendered).toContain(
+      "- `Wire`: producer: old-b (Old B, landed, compacted); producer: old-seam (Old seam, landed, compacted, notes: Landed in abc123.)",
+    );
+    expect(rendered).not.toContain("producer: (none)");
+    expect(brief({})).toContain("- `Wire`: producer: (none)");
+  });
+});
+
 describe("renderPlanBrief exclusive resource", () => {
   const line =
     "Exclusive resource: gpu. No other node of this plan runs while you hold it; release it by finishing.";
@@ -354,10 +402,10 @@ describe("renderPlanTree and renderPlanStatusLine", () => {
       ],
     };
 
-    const tree = renderPlanTree(input);
+    const tree = renderPlanTree({ ...input, includeDone: true });
     expect(tree).toContain("Plan: Rollout (plan_tree rev 4)");
     expect(tree).toContain(
-      "Fronts: running=1 ready=2 blocked=1 pending=3 done=2 failed=0 | pendingDecisions=1 | openFindings=3 (P0=1, unassigned=1)",
+      "Fronts: running=1 ready=2 blocked=1 pending=3 done=2 failed=0 | pendingDecisions=1 | openFindings=3 (P0=1, unassigned=1) | pendingReview=0",
     );
     expect(tree).toContain("seam-1 (seam) [done] Contracts");
     expect(tree).toContain("├── lane-a (lane) [running] Alpha {findings:1, base:unknown}");
@@ -533,6 +581,170 @@ describe("renderPlanTree and renderPlanStatusLine", () => {
     expect(brief({}, { path: "/work/lane" })).toContain("commit: pending");
     expect(brief({ verifiedHeadSha: sha("2") })).not.toContain("shared_workspace");
     expect(brief({ verifiedHeadSha: sha("2") })).toContain("commit: 222222222222");
+  });
+
+  const doneTreeNodes: PlanTreeInput["nodes"] = [
+    { nodeId: "seam-1", title: "Contracts", kind: "seam", status: "done", sortKey: 1 },
+    { nodeId: "ms-1", title: "Milestone", kind: "milestone", status: "done", sortKey: 2 },
+    { nodeId: "lane-a", title: "Alpha", kind: "lane", status: "running", sortKey: 3 },
+    { nodeId: "lane-b", title: "Beta", kind: "lane", status: "pending", sortKey: 4 },
+  ];
+  const doneTreeEdges: PlanTreeInput["edges"] = [
+    { nodeId: "lane-a", dependsOn: "seam-1" },
+    { nodeId: "lane-b", dependsOn: "seam-1" },
+    { nodeId: "lane-b", dependsOn: "ms-1" },
+  ];
+
+  it("hides done and milestone nodes by default and promotes their children to roots", () => {
+    const tree = renderPlanTree({
+      planId: "plan_done",
+      title: "Done",
+      nodes: doneTreeNodes,
+      edges: doneTreeEdges,
+      counts: makeCounts({ done: 1, compacted: 5 }),
+    });
+    expect(tree).not.toContain("seam-1");
+    expect(tree).not.toContain("(milestone)");
+    expect(tree).toContain("\nlane-a (lane) [running] Alpha");
+    expect(tree).toContain("\nlane-b (lane) [pending] Beta");
+    expect(tree).not.toContain("├──");
+    expect(tree).not.toContain("└──");
+    const lines = tree.split("\n");
+    expect(lines[2]).toBe(
+      "✓ 1 done nodes hidden; 5 compacted into ms-1 (includeDone:true lists live done nodes)",
+    );
+  });
+
+  it("renders only the rollup variants that apply", () => {
+    expect(
+      renderPlanTree({
+        planId: "plan_done",
+        title: "Done",
+        nodes: doneTreeNodes,
+        edges: doneTreeEdges,
+        counts: makeCounts(),
+      }).split("\n")[2],
+    ).toBe("✓ 1 done nodes hidden (includeDone:true lists live done nodes)");
+    expect(
+      renderPlanTree({
+        planId: "plan_done",
+        title: "Done",
+        nodes: [
+          { nodeId: "ms-1", title: "Milestone", kind: "milestone", status: "done", sortKey: 1 },
+          { nodeId: "lane-a", title: "Alpha", kind: "lane", status: "pending", sortKey: 2 },
+        ],
+        edges: [],
+        counts: makeCounts({ compacted: 7 }),
+      }).split("\n")[2],
+    ).toBe("✓ 7 compacted into ms-1");
+  });
+
+  it("includeDone lists live done nodes and still notes compacted nodes", () => {
+    const tree = renderPlanTree({
+      planId: "plan_done",
+      title: "Done",
+      nodes: doneTreeNodes,
+      edges: doneTreeEdges,
+      counts: makeCounts({ compacted: 5 }),
+      includeDone: true,
+    });
+    expect(tree).toContain("seam-1 (seam) [done] Contracts");
+    expect(tree).toContain("(milestone) [done] Milestone");
+    expect(tree).toContain("✓ 5 compacted into ms-1");
+    expect(tree).not.toContain("done nodes hidden");
+  });
+
+  it("keeps all active nodes untruncated at scale when done nodes collapse", () => {
+    const doneNodes = Array.from({ length: 200 }, (_, i) => ({
+      nodeId: `done-${String(i).padStart(3, "0")}`,
+      title: `Finished work item number ${i}`,
+      kind: "lane" as const,
+      status: "done" as const,
+      sortKey: i,
+    }));
+    const activeNodes = Array.from({ length: 20 }, (_, i) => ({
+      nodeId: `act-${String(i).padStart(2, "0")}`,
+      title: `Active work item ${i}`,
+      kind: "lane" as const,
+      status: "pending" as const,
+      sortKey: 1000 + i,
+    }));
+    const input: PlanTreeInput = {
+      planId: "plan_scale",
+      title: "Scale",
+      nodes: [...doneNodes, ...activeNodes],
+      edges: activeNodes.map((n) => ({ nodeId: n.nodeId, dependsOn: "done-000" })),
+      counts: makeCounts({ done: 200, pending: 20, compacted: 780 }),
+    };
+    const tree = renderPlanTree(input);
+    expect(Buffer.byteLength(tree, "utf8")).toBeLessThan(PLAN_LIMITS.maxPlanTreeBytes / 2);
+    expect(tree).not.toContain("truncated");
+    for (const node of activeNodes) expect(tree).toContain(`${node.nodeId} (lane)`);
+    expect(tree).not.toContain("done-");
+    expect(tree).toContain("✓ 200 done nodes hidden; 780 compacted (includeDone");
+
+    const expanded = renderPlanTree({ ...input, includeDone: true });
+    expect(expanded).toContain("done-000 (lane) [done]");
+    expect(expanded).toContain("8 KB cap");
+  });
+
+  it("shows pendingReview in the header and {review} only on pending-review nodes", () => {
+    const tree = renderPlanTree({
+      planId: "plan_review",
+      title: "Review",
+      nodes: [
+        {
+          nodeId: "n1",
+          title: "Needs",
+          kind: "lane",
+          status: "pending",
+          sortKey: 1,
+          reviewPending: true,
+        },
+        {
+          nodeId: "n2",
+          title: "Approved",
+          kind: "lane",
+          status: "pending",
+          sortKey: 2,
+          reviewPending: false,
+        },
+        {
+          nodeId: "n3",
+          title: "Urgent",
+          kind: "hotfix",
+          status: "pending",
+          sortKey: 3,
+          reviewPending: true,
+        },
+        {
+          nodeId: "n4",
+          title: "Landed",
+          kind: "lane",
+          status: "done",
+          sortKey: 4,
+          reviewPending: true,
+        },
+      ],
+      edges: [],
+      counts: makeCounts(),
+      readyNodeIds: ["n1", "n2", "n3"],
+    });
+    expect(tree).toContain("| pendingReview=1");
+    expect(tree).toContain("n1 (lane) [pending] Needs {review}");
+    expect(tree).toContain("n2 (lane) [ready] Approved");
+    expect(tree).not.toContain("Approved {");
+    expect(tree).toContain("n3 (hotfix) [ready] Urgent");
+    expect(tree).not.toContain("Urgent {");
+
+    const fromCounts = renderPlanTree({
+      planId: "plan_review",
+      title: "Review",
+      nodes: [],
+      edges: [],
+      counts: makeCounts({ pendingReview: 4 }),
+    });
+    expect(fromCounts).toContain("| pendingReview=4");
   });
 
   it("caps renderPlanStatusLine at 220 characters", () => {

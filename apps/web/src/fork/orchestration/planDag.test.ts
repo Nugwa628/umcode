@@ -4,6 +4,7 @@ import {
   PLAN_NODE_HEIGHT,
   PLAN_NODE_WIDTH,
   buildPlanTree,
+  hideDonePlanView,
   layoutPlanDag,
   planCardChips,
   planCompletion,
@@ -989,6 +990,16 @@ describe("readyPlanNodeIds", () => {
     expect([...readyPlanNodeIds(released)].toSorted()).toEqual(["other", "waiting"]);
   });
 
+  it("excludes pending-review work nodes but keeps approved siblings and exempt kinds", () => {
+    const plan = makePlan([
+      { ...makeNode("pending", 0), reviewPending: true },
+      { ...makeNode("approved", 1), reviewPending: false },
+      makeNode("legacy", 2),
+      { ...makeNode("hf", 3, "hotfix"), reviewPending: true },
+    ]);
+    expect([...readyPlanNodeIds(plan)].toSorted()).toEqual(["approved", "hf", "legacy"]);
+  });
+
   it("ignores edges that reference missing nodes", () => {
     const plan = makePlan([makeNode("a", 0)], [makeEdge("ghost", "a")]);
     expect([...readyPlanNodeIds(plan)]).toEqual(["a"]);
@@ -1013,6 +1024,80 @@ describe("readyPlanNodeIds", () => {
       runningPlan.edges,
     );
     expect([...readyPlanNodeIds(donePlan)]).toEqual(["release"]);
+  });
+});
+
+describe("hideDonePlanView", () => {
+  const withStatus = (node: PlanNodeView, status: PlanNodeView["status"]): PlanNodeView => ({
+    ...node,
+    status,
+  });
+  const plan = {
+    ...makePlan(
+      [
+        withStatus(makeNode("d1", 0), "done"),
+        withStatus(makeNode("d2", 1), "done"),
+        withStatus(makeNode("ms", 2, "milestone"), "done"),
+        withStatus(makeNode("run", 3), "running"),
+        makeNode("pend", 4),
+        withStatus(makeNode("blk", 5), "blocked"),
+        withStatus(makeNode("fail", 6), "failed"),
+      ],
+      [
+        makeEdge("d1", "d2"),
+        makeEdge("d2", "ms"),
+        makeEdge("d2", "run"),
+        makeEdge("ms", "run"),
+        makeEdge("ms", "pend"),
+        makeEdge("run", "pend"),
+        makeEdge("pend", "blk"),
+        makeEdge("blk", "fail"),
+      ],
+    ),
+    counts: { ...emptyPlanView().counts, done: 3, running: 1, pending: 1, blocked: 1, failed: 1 },
+  };
+
+  it("drops done nodes and their edges but keeps the milestone anchor and active nodes", () => {
+    const view = hideDonePlanView(plan);
+    expect(view.nodes.map((node) => node.nodeId)).toEqual(["ms", "run", "pend", "blk", "fail"]);
+    expect(view.edges.map((edge) => [edge.dependsOn, edge.nodeId])).toEqual([
+      ["ms", "run"],
+      ["ms", "pend"],
+      ["run", "pend"],
+      ["pend", "blk"],
+      ["blk", "fail"],
+    ]);
+  });
+
+  it("leaves counts and the rest of the plan intact", () => {
+    const view = hideDonePlanView(plan);
+    expect(view).not.toBe(plan);
+    expect(view).toEqual({ ...plan, nodes: view.nodes, edges: view.edges });
+    expect(view.counts).toBe(plan.counts);
+  });
+
+  it("returns the same plan when nothing is done", () => {
+    const active = makePlan(
+      [makeNode("a", 0), makeNode("m", 1, "milestone")],
+      [makeEdge("a", "m")],
+    );
+    expect(hideDonePlanView(active)).toBe(active);
+    const milestoneOnly = makePlan([withStatus(makeNode("m", 0, "milestone"), "done")]);
+    expect(hideDonePlanView(milestoneOnly)).toBe(milestoneOnly);
+  });
+
+  it("still lays out and builds a tree once done nodes are gone", () => {
+    const view = hideDonePlanView(plan);
+    for (const orientation of ORIENTATIONS) {
+      const layout = layoutPlanDag(view, orientation);
+      assertValidLayout(layout, 5);
+      expect(layout.edges).toHaveLength(5);
+      expect(forwardEdgesThroughCards(layout)).toEqual([]);
+    }
+    const tree = buildPlanTree(view);
+    expect(tree.nodeCount).toBe(5);
+    expect(tree.roots.map((root) => root.nodeId)).toEqual(["ms"]);
+    expect(collectPrimaryIds(tree.roots).toSorted()).toEqual(["blk", "fail", "ms", "pend", "run"]);
   });
 });
 
@@ -1054,6 +1139,25 @@ describe("planCompletion and card chips", () => {
     expect(long.map((chip) => chip.text)).toEqual(["res a-very-lo…"]);
     const short = planCardChips({ ...makeNode("y"), exclusiveResource: "gpu" }, "pending", 0);
     expect(short.map((chip) => [chip.key, chip.text])).toEqual([["resource", "res gpu"]]);
+  });
+
+  it("adds a review chip while a review is pending and the node is not done", () => {
+    const pending = { ...makeNode("x"), reviewPending: true };
+    expect(planCardChips(pending, "pending", 0).map((chip) => [chip.key, chip.text])).toEqual([
+      ["review", "review"],
+    ]);
+    expect(planCardChips({ ...pending, status: "done" }, "done", 0)).toEqual([]);
+    expect(planCardChips({ ...makeNode("x"), reviewPending: false }, "pending", 0)).toEqual([]);
+  });
+
+  it("adds a compacted count chip on milestones only", () => {
+    const milestone = { ...makeNode("m", 0, "milestone"), status: "done" as const };
+    expect(planCardChips({ ...milestone, compactedCount: 42 }, "done", 0)).toMatchObject([
+      { key: "compacted", text: "✓ 42" },
+    ]);
+    expect(planCardChips({ ...milestone, compactedCount: 0 }, "done", 0)[0]?.text).toBe("✓ 0");
+    expect(planCardChips(milestone, "done", 0)).toEqual([]);
+    expect(planCardChips({ ...makeNode("x"), compactedCount: 3 }, "pending", 0)).toEqual([]);
   });
 
   it("keeps chips in priority order and drops those that do not fit", () => {
@@ -1100,6 +1204,23 @@ describe("planNodeTone", () => {
     expect(ready).not.toEqual(waiting);
     expect(planNodeTone("running", "lane", true)).toEqual(planNodeTone("running", "lane"));
     expect(planNodeTone("pending", "decision", true).accent).toBe("fill-purple-500");
+  });
+
+  it("tones hotfix warning while pending or running, then by status", () => {
+    const warning = planNodeTone("blocked", "lane");
+    expect(planNodeTone("pending", "hotfix")).toEqual(warning);
+    expect(planNodeTone("pending", "hotfix", true)).toEqual(warning);
+    expect(planNodeTone("running", "hotfix")).toEqual(warning);
+    expect(planNodeTone("done", "hotfix")).toEqual(planNodeTone("done", "lane"));
+    expect(planNodeTone("failed", "hotfix").accent).toBe("fill-destructive");
+    expect(planNodeTone("blocked", "hotfix")).toEqual(warning);
+  });
+
+  it("tones milestone success in every status", () => {
+    const success = planNodeTone("done", "lane");
+    for (const status of ["pending", "running", "done", "failed", "blocked"] as const) {
+      expect(planNodeTone(status, "milestone")).toEqual(success);
+    }
   });
 
   it("marks pending decisions bright purple", () => {

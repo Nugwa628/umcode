@@ -17,6 +17,7 @@ import { resolveMembership } from "./membership.ts";
 import { deliver } from "./outbox.ts";
 import {
   clearPlanThreadsForRoot,
+  enforcePlanViewByteBudget,
   failConflict,
   failInvalid,
   failNotFound,
@@ -31,7 +32,13 @@ import {
   type PlanError,
 } from "./plan.ts";
 import { compareUtf8, readySet, validatePlanGate1 } from "./planGate.ts";
-import { buildPlanView, parsePlanBatchDecisions, type PlanDecisionRow } from "./planStore.ts";
+import {
+  isNodeApproved,
+  parsePlanBatchDecisions,
+  planFindingsLimitOf,
+  type PlanDecisionRow,
+  type PlanSnapshot,
+} from "./planStore.ts";
 import {
   ArchivePlanRequest,
   PLAN_API_VERSION,
@@ -209,8 +216,16 @@ const planFailure = (action: string) => (error: PlanError) => {
       return fail(422, "bad_request", error.message);
     case "PlanForbidden":
       return fail(403, "forbidden", error.message);
-    case "OrchStoreError":
-      return fail(500, "internal", `Could not ${action}.`);
+    case "OrchStoreError": {
+      const limit = planFindingsLimitOf(error);
+      return limit === null
+        ? fail(500, "internal", `Could not ${action}.`)
+        : fail(
+            409,
+            "conflict",
+            `Cannot ${action}: ${limit.reactivatingCount} more active findings would exceed the ${limit.limit}-finding limit (${limit.activeCount} active). Close some findings first.`,
+          );
+    }
   }
 };
 
@@ -345,6 +360,21 @@ const formatBatchDecisionOutboxText = (input: {
   return truncateOutboxText(lines.join("\n"));
 };
 
+/** Same launchable set as `buildPlanView`: gate-ready and not waiting on plan review. */
+const approvedReadyIds = (snap: PlanSnapshot): ReadonlyArray<string> => {
+  const gateNodes = toGateNodes(snap.nodes);
+  const gateEdges = toGateEdges(snap.edges);
+  const gate = validatePlanGate1(gateNodes, gateEdges, toGateFindings(snap.findings), {
+    ambientFiles: snap.plan.ambientFiles,
+    landedInterfaces: snap.landedInterfaces,
+    landedProducers: snap.landedProducers,
+  });
+  const nodeById = new Map(snap.nodes.map((node) => [node.nodeId, node] as const));
+  return readySet(gateNodes, gateEdges, gate).ready.filter((nodeId) =>
+    isNodeApproved(nodeById.get(nodeId)!),
+  );
+};
+
 const deliverDecisionOutbox = Effect.fn("OrchPlan.deliverDecisionOutbox")(function* (
   store: OrchStore["Service"],
   outboxRows: ReadonlyArray<OutboxRow>,
@@ -403,17 +433,7 @@ const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function
             return yield* failInvalid(parsedAnswer.message);
           }
           const { answerText, optionId } = parsedAnswer;
-
-          const beforeGate = validatePlanGate1(
-            toGateNodes(beforeSnap.nodes),
-            toGateEdges(beforeSnap.edges),
-            toGateFindings(beforeSnap.findings),
-            { ambientFiles: beforeSnap.plan.ambientFiles },
-          );
-          const beforeReady = new Set(
-            readySet(toGateNodes(beforeSnap.nodes), toGateEdges(beforeSnap.edges), beforeGate)
-              .ready,
-          );
+          const beforeReady = new Set(approvedReadyIds(beforeSnap));
 
           const openLinked = input.deferLinkedFindings
             ? decision.linkedFindingIds.filter((fid) => {
@@ -429,19 +449,12 @@ const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function
             resolvedBy: proof.sessionId,
           }))!;
 
-          const afterSnap = (yield* store.plans.getSnapshot(plan.planId))!;
-          const afterGate = validatePlanGate1(
-            toGateNodes(afterSnap.nodes),
-            toGateEdges(afterSnap.edges),
-            toGateFindings(afterSnap.findings),
-            { ambientFiles: afterSnap.plan.ambientFiles },
+          const budget = yield* enforcePlanViewByteBudget(
+            store,
+            (yield* store.plans.getSnapshot(plan.planId))!,
+            [decision.nodeId],
           );
-          const afterReady = readySet(
-            toGateNodes(afterSnap.nodes),
-            toGateEdges(afterSnap.edges),
-            afterGate,
-          ).ready;
-          const newlyReady = afterReady.filter((id) => !beforeReady.has(id));
+          const newlyReady = approvedReadyIds(budget.snap).filter((id) => !beforeReady.has(id));
 
           const rev = resolved.decision.revision;
           const encPlan = encodeURIComponent(plan.planId);
@@ -494,12 +507,13 @@ const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function
             }
           }
 
-          const view = buildPlanView(afterSnap);
-          const decisionView = view.decisions.find((d) => d.decisionId === decision.decisionId)!;
+          const decisionView = budget.view.decisions.find(
+            (d) => d.decisionId === decision.decisionId,
+          )!;
           return {
             response: {
               version: PLAN_API_VERSION,
-              planRevision: afterSnap.plan.revision,
+              planRevision: budget.snap.plan.revision,
               decision: decisionView,
               newlyReady,
               notified,
@@ -590,16 +604,7 @@ const ownerResolveDecisionsBatch = Effect.fn("OrchPlan.ownerResolveDecisionsBatc
             });
           }
 
-          const beforeGate = validatePlanGate1(
-            toGateNodes(beforeSnap.nodes),
-            toGateEdges(beforeSnap.edges),
-            toGateFindings(beforeSnap.findings),
-            { ambientFiles: beforeSnap.plan.ambientFiles },
-          );
-          const beforeReady = new Set(
-            readySet(toGateNodes(beforeSnap.nodes), toGateEdges(beforeSnap.edges), beforeGate)
-              .ready,
-          );
+          const beforeReady = new Set(approvedReadyIds(beforeSnap));
 
           const deferredFindingSet = new Set<string>();
           const deferredFindingIds: Array<string> = [];
@@ -638,21 +643,14 @@ const ownerResolveDecisionsBatch = Effect.fn("OrchPlan.ownerResolveDecisionsBatc
             });
           }
 
-          const afterSnap = (yield* store.plans.getSnapshot(plan.planId))!;
-          const afterGate = validatePlanGate1(
-            toGateNodes(afterSnap.nodes),
-            toGateEdges(afterSnap.edges),
-            toGateFindings(afterSnap.findings),
-            { ambientFiles: afterSnap.plan.ambientFiles },
+          const budget = yield* enforcePlanViewByteBudget(
+            store,
+            (yield* store.plans.getSnapshot(plan.planId))!,
+            validated.map(({ decision }) => decision.nodeId),
           );
-          const afterReady = readySet(
-            toGateNodes(afterSnap.nodes),
-            toGateEdges(afterSnap.edges),
-            afterGate,
-          ).ready;
-          const newlyReady = afterReady.filter((id) => !beforeReady.has(id));
+          const newlyReady = approvedReadyIds(budget.snap).filter((id) => !beforeReady.has(id));
 
-          const planRev = afterSnap.plan.revision;
+          const planRev = budget.snap.plan.revision;
           const encPlan = encodeURIComponent(plan.planId);
           const subjectId = `${plan.planId}/batch:${planRev}`;
           const outboxRows: Array<OutboxRow> = [];
@@ -718,16 +716,15 @@ const ownerResolveDecisionsBatch = Effect.fn("OrchPlan.ownerResolveDecisionsBatc
             }
           }
 
-          const view = buildPlanView(afterSnap);
           return {
             response: {
               version: PLAN_API_VERSION,
-              planRevision: afterSnap.plan.revision,
+              planRevision: planRev,
               resolvedDecisionIds,
               deferredFindingIds,
               newlyReady,
               notified,
-              view,
+              view: budget.view,
             } satisfies ResolveDecisionsBatchResponse,
             outboxRows,
           };
@@ -851,17 +848,7 @@ const ownerReopenDecision = Effect.fn("OrchPlan.ownerReopenDecision")(function* 
             }
 
             if (survivingByThread.size > 0) {
-              const afterGate = validatePlanGate1(
-                toGateNodes(afterSnap.nodes),
-                toGateEdges(afterSnap.edges),
-                toGateFindings(afterSnap.findings),
-                { ambientFiles: afterSnap.plan.ambientFiles },
-              );
-              const afterReady = readySet(
-                toGateNodes(afterSnap.nodes),
-                toGateEdges(afterSnap.edges),
-                afterGate,
-              ).ready;
+              const afterReady = approvedReadyIds(afterSnap);
               const planRev = afterSnap.plan.revision;
               const encPlan = encodeURIComponent(plan.planId);
               const subjectId = `${plan.planId}/batch:${planRev}`;
@@ -913,12 +900,14 @@ const ownerReopenDecision = Effect.fn("OrchPlan.ownerReopenDecision")(function* 
             }
           }
 
-          const view = buildPlanView(afterSnap);
-          const decisionView = view.decisions.find((d) => d.decisionId === decision.decisionId)!;
+          const budget = yield* enforcePlanViewByteBudget(store, afterSnap, [decision.nodeId]);
+          const decisionView = budget.view.decisions.find(
+            (d) => d.decisionId === decision.decisionId,
+          )!;
           return {
             response: {
               version: PLAN_API_VERSION,
-              planRevision: afterSnap.plan.revision,
+              planRevision: budget.snap.plan.revision,
               decision: decisionView,
               reopenedFindings: [...reopened.reopenedFindingIds],
             } satisfies ReopenDecisionResponse,

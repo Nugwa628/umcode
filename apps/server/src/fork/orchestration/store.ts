@@ -23,6 +23,7 @@ import {
   PLAN_MIGRATION,
   PLAN_NODES_V15_MIGRATION,
   PLAN_REVIEW_MIGRATION,
+  PLAN_SCALE_V24_MIGRATION,
   PLAN_V2_MIGRATION,
   planOutboxPrefixRange,
   type PlanQueries,
@@ -840,7 +841,7 @@ export const MID_LARGE_LEAD_MIGRATION: ReadonlyArray<string> = (["lead", "specce
       AND text = ${sqlText(GUIDELINES_V21[slug])}`,
 );
 
-const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
+export const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [
     1,
     [
@@ -1097,6 +1098,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
         AND text = ${sqlText(GUIDELINES_V18["fanout-orchestrator"])}`,
     ],
   ],
+  [24, PLAN_SCALE_V24_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];

@@ -17,7 +17,7 @@ const PROXY_DIRECT_TOOLS: ReadonlySet<string> = new Set([...DIRECT_TOOLS, TOOL_C
 
 const MAX_RESULTS = 10;
 // Antigravity caps inline MCP tool results around 10 KB; stay comfortably under it so JSON schemas never truncate.
-const MAX_PROXY_SCHEMA_BYTES = 8_000;
+export const MAX_PROXY_SCHEMA_BYTES = 8_000;
 // Sessions that ended are never reported here, so keep only the newest.
 const MAX_SESSIONS = 256;
 
@@ -74,6 +74,38 @@ const utf8Bytes = (value: unknown): number => {
   }
 };
 
+const DESCRIPTION_TRUNCATED = " (description truncated; inputSchema complete)";
+
+/** An exact name match always carries its whole inputSchema; only the description gives way to the budget. */
+const withCompleteSchema = (
+  accepted: ReadonlyArray<ListedTool>,
+  tool: SearchableTool,
+): ListedTool => {
+  const build = (description: string): ListedTool => ({
+    name: tool.name,
+    description,
+    inputSchema: tool.inputSchema,
+  });
+  const fits = (candidate: ListedTool) =>
+    utf8Bytes({ tools: [...accepted, candidate] }) <= MAX_PROXY_SCHEMA_BYTES;
+  const full = build(tool.description);
+  if (fits(full)) return full;
+  const truncated = (length: number) => {
+    let head = tool.description.slice(0, length);
+    // A cut inside a surrogate pair would leave an unpaired surrogate.
+    if (/[\uD800-\uDBFF]$/u.test(head)) head = head.slice(0, -1);
+    return build(`${head.trimEnd()}${DESCRIPTION_TRUNCATED}`.trimStart());
+  };
+  let low = 0;
+  let high = tool.description.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(truncated(middle))) low = middle;
+    else high = middle - 1;
+  }
+  return truncated(low);
+};
+
 export const make = (
   tools: () => ReadonlyArray<SearchableTool>,
   announceListChanged: () => Effect.Effect<void>,
@@ -115,7 +147,17 @@ export const make = (
         .map((match) => match.tool);
       if (options?.mode === "deferred-proxy") {
         const results: Array<ListedTool> = [];
-        for (const tool of found) {
+        const trimmedQuery = query.trim().toLowerCase();
+        const isExact = (tool: SearchableTool) => {
+          const name = tool.name.toLowerCase();
+          return name === trimmedQuery || terms.includes(name);
+        };
+        const ordered = [...found.filter(isExact), ...found.filter((tool) => !isExact(tool))];
+        for (const tool of ordered) {
+          if (tool.name.toLowerCase() === trimmedQuery) {
+            results.push(withCompleteSchema(results, tool));
+            continue;
+          }
           const withSchema: ListedTool = {
             name: tool.name,
             description: tool.description,

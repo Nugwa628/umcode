@@ -21,6 +21,7 @@ import {
 
 const ENVIRONMENT = "environment-plan" as EnvironmentId;
 const API = "/api/fork/orchestration";
+const HIDE_DONE_KEY = "umcode:orch:plan-hide-done";
 const ref = (threadId: string) => scopeThreadRef(ENVIRONMENT, threadId as ThreadId);
 
 const state = vi.hoisted(() => ({ operate: true, confirm: async (_message: string) => true }));
@@ -179,6 +180,7 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
     },
   };
   localStorage.clear();
+  localStorage.setItem(HIDE_DONE_KEY, "false");
   state.operate = true;
   state.confirm = async () => true;
   useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
@@ -1650,6 +1652,27 @@ describe("PlanTab DAG default and v10 plan surfaces", () => {
     expect(localStorage.getItem("umcode:orch:plan-view")).toContain("tree");
   });
 
+  it("does not tint a pending-review node as ready while its approved sibling is", async () => {
+    using _stub = installStub(
+      activePlan({
+        nodes: [
+          node("a", { status: "pending", sortKey: 1 }),
+          node("c", { status: "pending", reviewPending: true, sortKey: 2 }),
+        ],
+      }),
+    );
+    await using _screen = await mountPlan(nextThread("dag-review-pending-ready"));
+
+    const accent = (nodeId: string) =>
+      document
+        .querySelector(`[data-umcode-plan-dag-node="${nodeId}"] [data-umcode-plan-node-accent]`)
+        ?.getAttribute("data-umcode-plan-node-accent");
+    expect(accent("a")).toBe("ready");
+    expect(dagStatus("a")).toBe("ready");
+    expect(accent("c")).toBe("pending");
+    expect(dagStatus("c")).toBe("pending");
+  });
+
   it("paints pending decision nodes and cards bright purple in the DAG, Tree, and decision list", async () => {
     const plan = activePlan({
       nodes: [
@@ -2365,6 +2388,94 @@ describe("PlanTab review bar", () => {
     await expect.element(page.getByText("Unreviewed", { exact: true })).toBeVisible();
   });
 
+  const deltaPlan = (
+    review: PlanReviewView,
+    pendingReview: number | undefined,
+    nodes: PlanView["nodes"],
+  ): PlanView => {
+    const base = reviewedPlan(review);
+    return {
+      ...base,
+      nodes,
+      counts: { ...base.counts, ...(pendingReview === undefined ? {} : { pendingReview }) },
+    };
+  };
+  const survivingNodes = [
+    node("a", { status: "pending", sortKey: 1 }),
+    node("c", { status: "pending", reviewPending: true, sortKey: 2 }),
+  ];
+
+  it.each([
+    ["changed", reviewOf({ state: "unreviewed", reason: "changed", reviewRevision: 2 })],
+    ["in review", reviewOf({ state: "in_review", reviewerThreadId: "thread:spec-1" })],
+    ["rejected", reviewOf({ state: "unreviewed", reason: "rejected", note: "Fix it" })],
+  ] as const)(
+    "offers Approve and Revoke while the delta is %s and approved lanes survive",
+    async (name, review) => {
+      using stub = installStub(deltaPlan({ ...review, reviewGeneration: 4 }, 1, survivingNodes));
+      stub.mutationResponse = {
+        status: 200,
+        body: {
+          version: 1,
+          planId: "plan_1",
+          planRevision: 2,
+          review: reviewOf({ reason: "revoked", reviewGeneration: 5 }),
+        },
+      };
+      const threadId = nextThread(`review-revoke-surviving-${name.replace(" ", "-")}`);
+      await using _screen = await mountReview(threadId);
+      await expect
+        .element(page.getByRole("button", { name: "Approve / Skip review" }))
+        .toBeVisible();
+      await press("Revoke approval");
+      await expect
+        .poll(() => stub.posts)
+        .toEqual([
+          {
+            path: `/threads/${threadId}/plans/plan_1/review`,
+            body: { action: "revoke", expectedStructuralRevision: 3, expectedReviewGeneration: 4 },
+          },
+        ]);
+    },
+  );
+
+  it("hides Revoke on never-approved plans and when every active lane awaits review", async () => {
+    const neverApproved = [
+      node("a", { status: "pending", reviewPending: true, sortKey: 1 }),
+      node("c", { status: "pending", reviewPending: true, sortKey: 2 }),
+    ];
+    const cases: ReadonlyArray<readonly [string, PlanReviewView]> = [
+      ["unreviewed", reviewOf({ state: "unreviewed" })],
+      ["changed", reviewOf({ state: "unreviewed", reason: "changed", reviewRevision: 2 })],
+      ["in-review", reviewOf({ state: "in_review", reviewerThreadId: "thread:spec-1" })],
+      ["rejected", reviewOf({ state: "unreviewed", reason: "rejected", note: "Fix it" })],
+    ];
+    for (const [name, review] of cases) {
+      using _stub = installStub(deltaPlan(review, 2, neverApproved));
+      await using _screen = await mountReview(nextThread(`review-no-revoke-${name}`));
+      await expect
+        .element(page.getByRole("button", { name: "Approve / Skip review" }))
+        .toBeVisible();
+      expect(page.getByRole("button", { name: "Revoke approval" }).elements()).toHaveLength(0);
+    }
+  });
+
+  it("hides Revoke on older-server payloads without delta-review counts", async () => {
+    const cases: ReadonlyArray<readonly [string, PlanReviewView]> = [
+      ["unreviewed", reviewOf({ state: "unreviewed" })],
+      ["changed", reviewOf({ state: "unreviewed", reason: "changed", reviewRevision: 2 })],
+      ["in-review", reviewOf({ state: "in_review", reviewerThreadId: "thread:spec-1" })],
+    ];
+    for (const [name, review] of cases) {
+      using _stub = installStub(
+        deltaPlan(review, undefined, [node("a", { status: "pending", sortKey: 1 })]),
+      );
+      await using _screen = await mountReview(nextThread(`review-no-revoke-legacy-${name}`));
+      await expect.element(page.getByText("rev 3", { exact: true })).toBeVisible();
+      expect(page.getByRole("button", { name: "Revoke approval" }).elements()).toHaveLength(0);
+    }
+  });
+
   it("shows the stale message and refreshes", async () => {
     using stub = installStub(reviewedPlan(reviewOf()));
     stub.mutationResponse = {
@@ -2401,5 +2512,153 @@ describe("PlanTab review bar", () => {
     await using _screen = await mountReview(nextThread("review-absent"));
     await expect.element(page.getByText("Implementation Plan")).toBeVisible();
     expect(document.querySelector(REVIEW_SELECTOR)).toBeNull();
+  });
+
+  it("shows the delta-review count and omits it when approved, zero or undefined", async () => {
+    const counted = (review: PlanReviewView, pendingReview?: number): PlanView => {
+      const base = reviewedPlan(review);
+      return {
+        ...base,
+        counts: { ...base.counts, ...(pendingReview === undefined ? {} : { pendingReview }) },
+      };
+    };
+    const cases: ReadonlyArray<readonly [PlanView, string | null]> = [
+      [counted(reviewOf({ state: "unreviewed" }), 3), "3 nodes pending review"],
+      [counted(reviewOf({ state: "unreviewed" }), 1), "1 node pending review"],
+      [counted(reviewOf({ state: "approved", reviewRevision: 3 }), 0), null],
+      [counted(reviewOf({ state: "approved", reviewRevision: 3 })), null],
+    ];
+    for (const [view, label] of cases) {
+      using _stub = installStub(view);
+      await using _screen = await mountReview(nextThread("review-delta"));
+      await expect.element(page.getByText("rev 3", { exact: true })).toBeVisible();
+      const text = document.querySelector("[data-umcode-plan-pending-review]")?.textContent ?? null;
+      expect(text).toBe(label);
+    }
+  });
+});
+
+describe("PlanTab hide done, hotfix, milestone and review chips", () => {
+  const HIDE_PLAN = () =>
+    activePlan({
+      nodes: [
+        node("d1", { status: "done", sortKey: 1 }),
+        node("d2", { status: "done", sortKey: 2 }),
+        node("ms", { kind: "milestone", status: "done", compactedCount: 7, sortKey: 3 }),
+        node("run", { status: "running", sortKey: 4 }),
+      ],
+      edges: [{ nodeId: "run", dependsOn: "d1" }],
+    });
+  const dagNodeIds = () =>
+    [...document.querySelectorAll("[data-umcode-plan-dag-node]")].map((el) =>
+      el.getAttribute("data-umcode-plan-dag-node"),
+    );
+
+  it("hides live done nodes by default, keeps the milestone, and expands from the rollup chip", async () => {
+    using _stub = installStub(HIDE_PLAN());
+    localStorage.removeItem(HIDE_DONE_KEY);
+    await using _screen = await mountPlan(nextThread("hide-done"));
+
+    await expect.element(page.getByText("✓ 2 done")).toBeVisible();
+    expect(dagNodeIds().toSorted()).toEqual(["ms", "run"]);
+    expect(
+      document.querySelector(
+        '[data-umcode-plan-dag-node="ms"] [data-umcode-plan-node-chip=compacted]',
+      )?.textContent,
+    ).toBe("✓ 7");
+
+    await press("Show 2 done nodes");
+    expect(dagNodeIds().toSorted()).toEqual(["d1", "d2", "ms", "run"]);
+    expect(document.querySelector("[data-umcode-plan-done-rollup]")).toBeNull();
+    expect(localStorage.getItem(HIDE_DONE_KEY)).toBe("false");
+
+    await press("Hide done");
+    expect(dagNodeIds().toSorted()).toEqual(["ms", "run"]);
+    expect(localStorage.getItem(HIDE_DONE_KEY)).toBe("true");
+  });
+
+  it("applies hide done to the Tree view and reads the stored preference", async () => {
+    using _stub = installStub(HIDE_PLAN());
+    localStorage.setItem(HIDE_DONE_KEY, "true");
+    await using _screen = await mountPlan(nextThread("hide-done-tree"));
+    await press("Tree");
+    await expect.element(page.getByRole("tree", { name: "Plan nodes" })).toBeVisible();
+    const rows = () =>
+      [...document.querySelectorAll("[data-umcode-plan-tree-row]")].map((el) =>
+        el.getAttribute("data-umcode-plan-tree-row"),
+      );
+    expect(rows().toSorted()).toEqual(["ms", "run"]);
+    expect(
+      document.querySelector('[data-umcode-plan-tree-row="ms"] [data-umcode-node-compacted]')
+        ?.textContent,
+    ).toContain("✓ 7");
+    await press("Hide done");
+    expect(rows().toSorted()).toEqual(["d1", "d2", "ms", "run"]);
+  });
+
+  it("shows a one-click summary when every node is done and hidden", async () => {
+    using _stub = installStub(
+      activePlan({
+        nodes: [node("d1", { status: "done" }), node("d2", { status: "done", sortKey: 2 })],
+      }),
+    );
+    localStorage.removeItem(HIDE_DONE_KEY);
+    await using _screen = await mountPlan(nextThread("all-done"));
+    await expect.element(page.getByText("All 2 nodes are done and hidden.")).toBeVisible();
+    expect(dagNodeIds()).toEqual([]);
+    await press("Show 2 done nodes");
+    expect(dagNodeIds().toSorted()).toEqual(["d1", "d2"]);
+  });
+
+  it("renders hotfix and milestone cards, the review chip and the drawer details", async () => {
+    using _stub = installStub(
+      activePlan({
+        nodes: [
+          node("hf", { kind: "hotfix", status: "pending", reviewPending: true, sortKey: 1 }),
+          node("ms", { kind: "milestone", status: "done", compactedCount: 4, sortKey: 2 }),
+        ],
+      }),
+    );
+    localStorage.removeItem(HIDE_DONE_KEY);
+    await using _screen = await mountPlan(nextThread("kinds"));
+
+    const card = (id: string) => document.querySelector(`[data-umcode-plan-dag-node="${id}"]`)!;
+    expect(card("hf").textContent).toContain("hotfix · hf");
+    expect(card("hf").querySelector("[data-umcode-plan-node-chip=review]")?.textContent).toBe(
+      "review",
+    );
+    expect(card("ms").textContent).toContain("milestone · ms");
+    expect(card("ms").querySelector("[data-umcode-plan-node-chip=compacted]")?.textContent).toBe(
+      "✓ 4",
+    );
+
+    await clickDagNode("hf");
+    expect(
+      document.querySelector('[data-umcode-plan-drawer="hf"] [data-umcode-drawer-review-pending]')
+        ?.textContent,
+    ).toBe("Pending review");
+    await clickDagNode("ms");
+    expect(
+      document.querySelector('[data-umcode-plan-drawer="ms"] [data-umcode-drawer-compacted]')
+        ?.textContent,
+    ).toContain("4 completed nodes compacted");
+  });
+
+  it("renders older-server views without the new optional fields", async () => {
+    using _stub = installStub(
+      activePlan({
+        nodes: [
+          node("ms", { kind: "milestone", status: "done", sortKey: 1 }),
+          node("hf", { kind: "hotfix", status: "running", sortKey: 2 }),
+        ],
+      }),
+    );
+    localStorage.removeItem(HIDE_DONE_KEY);
+    await using _screen = await mountPlan(nextThread("old-optional"));
+    expect(dagNodeIds().toSorted()).toEqual(["hf", "ms"]);
+    expect(document.querySelector("[data-umcode-plan-node-chip=compacted]")).toBeNull();
+    expect(document.querySelector("[data-umcode-plan-node-chip=review]")).toBeNull();
+    expect(document.querySelector("[data-umcode-plan-done-rollup]")).toBeNull();
+    expect(document.querySelector("[data-umcode-plan-pending-review]")).toBeNull();
   });
 });
