@@ -155,18 +155,26 @@ const movedTouched = (flag: FlagRow, rows: ReadonlyMap<string, TodoRow | null>) 
     return row === null || row === undefined ? true : row.revision > moved.revision;
   });
 
-/** Runs after any agent write to a list: clears restart markers and silent exits the parent has now handled. */
-export const afterAgentWrite = Effect.fn("OrchTodos.afterAgentWrite")(function* (
+const clearFlagsAfterAgentWrite = Effect.fn("OrchTodos.clearFlagsAfterAgentWrite")(function* (
   store: Store,
   threadId: string,
   todoIds: ReadonlyArray<string>,
+  options?: { readonly requireMatchedMoved?: boolean },
 ) {
+  const touchedIds = new Set(todoIds);
   for (const todoId of todoIds) {
     yield* store.todos.clearFlags({ threadId, kind: "needs_recheck", todoId });
   }
   for (const flag of yield* store.todos.silentExitsFor(threadId)) {
+    const movedList = flag.detail.moved ?? [];
+    if (
+      options?.requireMatchedMoved === true &&
+      !movedList.some((moved) => moved.threadId === threadId && touchedIds.has(moved.id))
+    ) {
+      continue;
+    }
     const rows = new Map<string, TodoRow | null>();
-    for (const moved of flag.detail.moved ?? []) {
+    for (const moved of movedList) {
       rows.set(
         recheckKey(moved.threadId, moved.id),
         yield* store.todos.get(moved.threadId, moved.id),
@@ -180,6 +188,15 @@ export const afterAgentWrite = Effect.fn("OrchTodos.afterAgentWrite")(function* 
       });
     }
   }
+});
+
+/** Runs after any agent write to a list: clears restart markers and silent exits the parent has now handled. */
+export const afterAgentWrite = Effect.fn("OrchTodos.afterAgentWrite")(function* (
+  store: Store,
+  threadId: string,
+  todoIds: ReadonlyArray<string>,
+) {
+  yield* clearFlagsAfterAgentWrite(store, threadId, todoIds);
   yield* publishTodoChange(store, threadId);
 });
 
@@ -519,6 +536,82 @@ export const logTodo = (store: Store, threadId: string, id: string, line: string
       );
     }),
   );
+
+/** A todo is untouched while its newest journal line is still the system's handed-up note. */
+export const handedUpUntouched = (row: TodoRow) => {
+  const last = row.journal.at(-1);
+  return last !== undefined && last.by === "system" && last.text.startsWith("handed up from ");
+};
+
+const ACKNOWLEDGED = "acknowledged handed-up todo";
+
+const withSortedTodoLocks = <A, E>(
+  store: Store,
+  threadId: string,
+  ids: ReadonlyArray<string>,
+  effect: Effect.Effect<A, E>,
+): Effect.Effect<A, E> =>
+  ids.reduceRight((acc, id) => store.withTodoLock(threadId, id, acc), effect);
+
+/** Marks handed-up todos as seen without changing status; `ids` scopes it, omitted means every untouched one. */
+export const ackHandedUp = Effect.fn("OrchTodos.ackHandedUp")(function* (
+  store: Store,
+  threadId: string,
+  ids: ReadonlyArray<string> | undefined,
+) {
+  const targets = new Set<string>();
+  if (ids === undefined) {
+    for (const row of yield* store.todos.list(threadId)) {
+      if (isOpenTodo(row) && handedUpUntouched(row)) targets.add(row.id);
+    }
+  } else {
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const row = yield* store.todos.get(threadId, id);
+      if (row === null || isHandedUpTombstone(row)) {
+        return yield* new TodoNotFound({ todoId: id });
+      }
+      if (isOpenTodo(row) && handedUpUntouched(row)) targets.add(id);
+    }
+  }
+  if (targets.size === 0) return [];
+  const orderedIds = [...targets].sort();
+  const acked = yield* withSortedTodoLocks(
+    store,
+    threadId,
+    orderedIds,
+    store.transaction(
+      Effect.gen(function* () {
+        const written: Array<TodoRow> = [];
+        for (const id of orderedIds) {
+          const row = yield* store.todos.get(threadId, id);
+          if (row === null || !isOpenTodo(row) || !handedUpUntouched(row)) continue;
+          const at = yield* now;
+          written.push(
+            yield* commit(
+              store,
+              { ...row, journal: withJournal(row.journal, at, "agent", ACKNOWLEDGED) },
+              at,
+            ),
+          );
+        }
+        if (written.length > 0) {
+          yield* clearFlagsAfterAgentWrite(
+            store,
+            threadId,
+            written.map((row) => row.id),
+            { requireMatchedMoved: true },
+          );
+        }
+        return written;
+      }),
+    ),
+  );
+  if (acked.length > 0) yield* publishTodoChange(store, threadId);
+  return acked;
+});
 
 /** The agent's retire of an open front (t3_fronts retire/remove); null when it is not an open front. */
 export const retireFrontByAgent = (

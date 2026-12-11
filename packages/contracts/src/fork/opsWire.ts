@@ -267,8 +267,9 @@ const todoChecklistText = Schema.String.check(Schema.isMaxLength(TODO_CHECKLIST_
 );
 
 export const TodosToolInput = Schema.Struct({
-  action: Schema.Literals(["list", "upsert", "status", "front", "assign", "log"]),
+  action: Schema.Literals(["list", "upsert", "status", "front", "assign", "log", "ack_handed_up"]),
   id: Schema.optionalKey(TodoId),
+  ids: Schema.optionalKey(Schema.Array(TodoId).check(Schema.isMaxLength(200))),
   title: Schema.optionalKey(todoText(120)),
   doneCondition: Schema.optionalKey(Schema.NullOr(todoText(300))),
   ref: Schema.optionalKey(Schema.NullOr(todoText(300))),

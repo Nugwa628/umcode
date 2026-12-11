@@ -7,26 +7,61 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { requestBubble } from "./bubbleQueue.ts";
 import { installStatusHook, linkOf, type ContextNote } from "./context.ts";
-import { STATUS_NOTE_KEY, statusNote } from "./instructions.ts";
+import { STATUS_NOTE_KEY, STATUS_NOTE_MAX_BYTES, statusNote } from "./instructions.ts";
 import { membershipOf, rootModeOf } from "./membershipCache.ts";
 import { ForkOrchHub } from "./opsHub.ts";
 import { renderPlanStatusLine } from "./planBrief.ts";
 import { OrchStore } from "./store.ts";
-import { isOpenTodo, type FlagRow, type TodoRow } from "./todoStore.ts";
-import { openCountOf } from "./todos.ts";
+import { isOpenTodo, type FlagRow } from "./todoStore.ts";
+import { handedUpUntouched, openCountOf } from "./todos.ts";
 
 const MAX_TITLES = 3;
+const utf8Encoder = new TextEncoder();
+const utf8Bytes = (text: string) => utf8Encoder.encode(text).length;
 
-const titles = (rows: ReadonlyArray<{ readonly title: string }>) => {
-  const shown = rows.slice(0, MAX_TITLES).map((row) => `"${row.title.slice(0, 50)}"`);
-  return rows.length > MAX_TITLES
-    ? `${shown.join(", ")} +${rows.length - MAX_TITLES} more`
+const titles = (
+  rows: ReadonlyArray<{ readonly title: string }>,
+  maxLen = 50,
+  maxCount = MAX_TITLES,
+) => {
+  const shown = rows.slice(0, maxCount).map((row) => `"${row.title.slice(0, maxLen)}"`);
+  return rows.length > maxCount
+    ? `${shown.join(", ")} +${rows.length - maxCount} more`
     : shown.join(", ");
 };
 
-const handedUpUntouched = (row: TodoRow) => {
-  const last = row.journal.at(-1);
-  return last !== undefined && last.by === "system" && last.text.startsWith("handed up from ");
+const formatHandedUpLine = (
+  handed: ReadonlyArray<{ readonly title: string }>,
+  maxBytes: number,
+): string => {
+  const prefix = `Handed up to you, not touched yet: ${handed.length}`;
+  const suffix = ". Clear with t3_todos ack_handed_up (all, or ids).";
+  const shortSuffix = ". Clear with t3_todos ack_handed_up.";
+  const tryFit = (tail: string): string | undefined => {
+    for (const [maxCount, maxLen] of [
+      [MAX_TITLES, 50],
+      [MAX_TITLES, 24],
+      [2, 20],
+      [1, 20],
+      [1, 10],
+    ] as const) {
+      const candidate = `${prefix} (${titles(handed, maxLen, maxCount)})${tail}`;
+      if (utf8Bytes(candidate) <= maxBytes) return candidate;
+    }
+    const bare = `${prefix}${tail}`;
+    return utf8Bytes(bare) <= maxBytes ? bare : undefined;
+  };
+  const compactBare = `${prefix} (t3_todos ack_handed_up).`;
+  const minimalBare = `${handed.length} handed up. t3_todos ack_handed_up.`;
+  return (
+    tryFit(suffix) ??
+    tryFit(shortSuffix) ??
+    (utf8Bytes(compactBare) <= maxBytes
+      ? compactBare
+      : utf8Bytes(minimalBare) <= maxBytes
+        ? minimalBare
+        : `${prefix}.`)
+  );
 };
 
 const quietMinutes = (flag: FlagRow, nowMs: number) => {
@@ -86,8 +121,8 @@ export const statusNoteFor = Effect.fn("OrchStatus.note")(function* (threadId: s
     for (const flag of recheck) times.push(flag.raisedAt);
   }
   const handed = rows.filter(handedUpUntouched);
-  if (handed.length > 0)
-    lines.push(`Handed up to you, not touched yet: ${handed.length} (${titles(handed)}).`);
+  const handedInsertAt = handed.length > 0 ? lines.length : -1;
+  if (handed.length > 0) lines.push("");
   const stuck = (yield* store.todos.listForThreads(childIds, null, 1_000)).filter(
     (row) => isOpenTodo(row) && row.handedUpFrom === threadId,
   );
@@ -129,6 +164,17 @@ export const statusNoteFor = Effect.fn("OrchStatus.note")(function* (threadId: s
         : ` Tree holds: ${holds.running.length} running, ${holds.waiting.length} waiting.`
     }`,
   );
+  if (handedInsertAt >= 0) {
+    const lineIndex = handedInsertAt + 1;
+    const usedBefore = lines
+      .slice(0, lineIndex)
+      .reduce((sum, line) => sum + utf8Bytes(`${line}\n`), 0);
+    const trailing = lines.length - 1 - lineIndex;
+    const reserve = trailing > 0 ? utf8Bytes(`+${trailing + 1} more; see the Ops dock.`) : 0;
+    // Account for the trailing newline statusNote counts per line.
+    const available = Math.max(0, STATUS_NOTE_MAX_BYTES - usedBefore - reserve - 1);
+    lines[lineIndex] = formatHandedUpLine(handed, available);
+  }
   return {
     key: STATUS_NOTE_KEY,
     text: statusNote(lines),

@@ -16,10 +16,12 @@ import { unparkOnly } from "./frontsFacade.ts";
 import { deliver } from "./outbox.ts";
 import { applyMode } from "./membership.ts";
 import { member, Phase3World, scopeFor, seedTodos } from "./phase3.testkit.ts";
-import { OrchStore } from "./store.ts";
+import { OrchStore, OrchStoreError } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
 import {
+  ackHandedUp,
   dropDeletedThread,
+  handedUpUntouched,
   logTodo,
   ownerTodoAction,
   setFront,
@@ -819,6 +821,142 @@ it.effect(
           Effect.catch((error) => Effect.succeed(String(error))),
         );
         expect(tooLong).not.toContain('"changed"');
+      }),
+    ),
+);
+
+const handUp = (id: string) =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const row = yield* upsertTodo(store, ROOT, { id, title: `Handed ${id}` });
+    yield* store.todos.write({
+      ...row,
+      revision: row.revision + 1,
+      journal: [
+        { at: row.updatedAt, by: "system", text: `handed up from thread ${CHILD}: child ended` },
+      ],
+    });
+  });
+
+const untouchedIds = Effect.gen(function* () {
+  const store = yield* OrchStore;
+  return (yield* store.todos.list(ROOT)).filter(handedUpUntouched).map((row) => row.id);
+});
+
+it.effect("ack_handed_up acknowledges one id or every untouched todo without closing them", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      for (const id of ["a", "b", "c"]) yield* handUp(id);
+      yield* call({ action: "upsert", id: "own", title: "Own work" });
+      expect(yield* untouchedIds).toEqual(["a", "b", "c"]);
+
+      const single = yield* call({ action: "ack_handed_up", ids: ["a"] });
+      expect(yield* untouchedIds).toEqual(["b", "c"]);
+      const a = single.items.find((item: Reply) => item.id === "a");
+      expect(a).toMatchObject({ status: "pending", closedAt: null });
+      expect(a.journal.at(-1)).toMatchObject({ by: "agent", text: "acknowledged handed-up todo" });
+      expect(a.revision).toBe(3);
+
+      yield* call({ action: "ack_handed_up", ids: ["a"] });
+      const replayed = yield* call({ action: "list" });
+      expect(replayed.items.find((item: Reply) => item.id === "a").revision).toBe(3);
+
+      yield* call({ action: "ack_handed_up" });
+      expect(yield* untouchedIds).toEqual([]);
+      const listed = yield* call({ action: "list" });
+      expect(listed.items.map((item: Reply) => [item.id, item.status])).toEqual([
+        ["a", "pending"],
+        ["b", "pending"],
+        ["c", "pending"],
+        ["own", "pending"],
+      ]);
+      expect(listed.items.find((item: Reply) => item.id === "own").journal).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("ack_handed_up refuses an unknown id and acknowledges nothing", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      yield* handUp("a");
+      const error = yield* call({ action: "ack_handed_up", ids: ["a", "missing"] }).pipe(
+        Effect.map((value) => JSON.stringify(value)),
+        Effect.catch((failure) => Effect.succeed(String(failure))),
+      );
+      expect(error).toContain('No todo \\"missing\\".');
+      expect(yield* untouchedIds).toEqual(["a"]);
+    }),
+  ),
+);
+
+it.effect("ack_handed_up treats singular id as a one-item selection and rejects id+ids", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      for (const id of ["a", "b"]) yield* handUp(id);
+      yield* call({ action: "ack_handed_up", id: "a" });
+      expect(yield* untouchedIds).toEqual(["b"]);
+
+      const conflict = yield* call({ action: "ack_handed_up", id: "b", ids: ["b"] }).pipe(
+        Effect.map((value) => JSON.stringify(value)),
+        Effect.catch((failure) => Effect.succeed(String(failure))),
+      );
+      expect(conflict).toContain("ack_handed_up takes ids or id, not both.");
+      expect(yield* untouchedIds).toEqual(["b"]);
+    }),
+  ),
+);
+
+it.effect(
+  "ack_handed_up skips already-closed todos in ids while still acknowledging open ones",
+  () =>
+    run(freshWorld(), (call) =>
+      Effect.gen(function* () {
+        for (const id of ["a", "b"]) yield* handUp(id);
+        yield* call({ action: "status", id: "a", status: "done" });
+        yield* call({ action: "ack_handed_up", ids: ["a", "b"] });
+        expect(yield* untouchedIds).toEqual([]);
+      }),
+    ),
+);
+
+it.effect(
+  "ack_handed_up leaves unrelated silent_exit flags intact on empty or unrelated acks and rolls back batch failures",
+  () =>
+    run(freshWorld(), (call) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        for (const id of ["a", "b"]) yield* handUp(id);
+        yield* store.todos.raiseFlag({
+          threadId: CHILD,
+          kind: "silent_exit",
+          episode: "ep-unmoved",
+          detail: { parentThreadId: ROOT, count: 2, moved: [] },
+        });
+        // Empty selection and acknowledging unrelated todos must not clear a silent_exit with no matched moved todo.
+        yield* call({ action: "ack_handed_up", ids: [] });
+        expect(yield* store.todos.silentExitsFor(ROOT)).toHaveLength(1);
+        yield* call({ action: "ack_handed_up", ids: ["a"] });
+        expect(yield* store.todos.silentExitsFor(ROOT)).toHaveLength(1);
+
+        // Batch write failure rolls back earlier writes in the same transaction.
+        yield* handUp("c");
+        let writes = 0;
+        const flakyStore: typeof store = {
+          ...store,
+          todos: {
+            ...store.todos,
+            write: (row) => {
+              writes += 1;
+              if (writes === 2) {
+                return Effect.fail(new OrchStoreError({ message: "injected batch write failure" }));
+              }
+              return store.todos.write(row);
+            },
+          },
+        };
+        const failed = yield* ackHandedUp(flakyStore, ROOT, ["b", "c"]).pipe(Effect.flip);
+        expect(message(failed)).toContain("injected batch write failure");
+        expect(yield* untouchedIds).toEqual(["b", "c"]);
       }),
     ),
 );
